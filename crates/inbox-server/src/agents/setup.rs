@@ -118,6 +118,9 @@ pub(super) async fn run_command(served: &Served, agents: &Agents, caller: &Calle
     if super::tiers::agent_forbidden(name) {
         return Ok(refusal("AI keys and AI settings are changed in the person's own app."));
     }
+    if let Some(why) = super::tiers::only_in_the_app(name) {
+        return Ok(refusal(why));
+    }
     let tier = command_tier(name);
     if matches!(tier, Tier::Send | Tier::Manage) && !agents.clients.allows(&caller.client, tier) {
         return Ok(denied(caller, tier));
@@ -141,6 +144,9 @@ pub(super) async fn run_command(served: &Served, agents: &Agents, caller: &Calle
     };
     if command.agent_forbidden() {
         return Ok(refusal("AI keys and AI settings are changed in the person's own app."));
+    }
+    if super::tiers::sends_elsewhere(&command) {
+        return Ok(refusal(super::tiers::OUTGOING_IN_THE_APP));
     }
     if matches!(command, Command::ConnectOpenCode { address: Some(_), .. } | Command::ConnectOpenCode { password: Some(_), .. }) {
         return Ok(refusal("Connect the local OpenCode registration, or set another server in Aplos Mail."));

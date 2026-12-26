@@ -187,7 +187,10 @@ impl Worker {
         if at_ms <= submission::now() + 10_000 {
             return Err(Fault::Invalid);
         }
-        let d = self.store.draft(id)?;
+        let d = self
+            .store
+            .draft(id)
+            .map_err(|e| self.missing_draft_fault(id, e))?;
         if d.revision != revision {
             return Err(Fault::Stale);
         }

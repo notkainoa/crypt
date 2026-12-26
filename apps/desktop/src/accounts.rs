@@ -303,6 +303,8 @@ pub struct Form {
     pub reauth: Option<String>,
     /// And its id: another account can have that name.
     pub reauth_id: Option<String>,
+    /// What is asked for is its outgoing server's own password.
+    pub outgoing: bool,
     /// That account's address, for saying which account Google must sign in as (7R5).
     pub reauth_address: Option<String>,
     /// A sign-in that didn't finish the last time Inbox ran: the address step says so once, until
@@ -457,6 +459,7 @@ impl Default for Form {
             discovery: None,
             reauth: None,
             reauth_id: None,
+            outgoing: false,
             reauth_address: None,
             unfinished: None,
             modify: None,
@@ -938,6 +941,8 @@ pub fn outgoing(f: Fault) -> Option<Fault> {
         "smtpOffline" | "smtpNotPublic" => Fault::Offline,
         "smtpRefused" => Fault::ServerRefused,
         "smtpNoAnswer" => Fault::Provider(inbox_api::ProviderFailure { reason: "noAnswer", ..p }),
+        // Not asked at all: the form says why under the field (`form_sentence`).
+        "smtpOnlyOnTheMac" => Fault::Provider(p),
         _ => return None,
     })
 }
@@ -1159,6 +1164,10 @@ pub struct Accounts {
     pub sign_in_too: std::collections::HashMap<String, String>,
     /// And the message being written is its, with no other account to go on from.
     pub confirm_writing: bool,
+    /// And so many emails that wait to be sent.
+    pub confirm_unsent: usize,
+    /// Subjects of emails whose send outcome is in doubt, when no other account can keep them.
+    pub confirm_unsure: Vec<String>,
     /// Accounts with a Sync now in flight.
     pub busy: Vec<String>,
     /// Accounts with a Remove in flight; removing one cancels its Sync now.
@@ -1203,6 +1212,9 @@ pub struct Accounts {
     /// The last change to an account that didn't work (its id, and the sentence), said in Settings
     /// where it was asked for, until the next thing done there.
     pub not_done: Option<(String, String)>,
+    /// What became of a removed account's emails while Settings stayed open (also waits as a
+    /// notice if Settings closes).
+    pub removed_note: Option<String>,
     /// The client whose More is open in Settings (Copy ID, Rename, Remove).
     pub client_more: Option<String>,
     /// The last sign-in's failure (the engine's) has been looked at, once a run.

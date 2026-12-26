@@ -1497,13 +1497,15 @@ impl Imap {
             if exists == 0 && here == 0 {
                 return Ok(s::ChangePage { changes: vec![], end: s::PageEnd::Complete(format!("{generation}:0")) });
             }
-            if r.progress.continuation.is_none() && here == exists as usize
+            let no_cursor = r.progress.continuation.is_none()
+                || r.progress.continuation.as_deref() == Some("retry");
+            if no_cursor && here == exists as usize
                 && let (Some(m), Some(ck)) = (modseq, r.progress.checkpoint.as_ref())
                 && ck.split(':').next().and_then(|g| g.parse::<u32>().ok()) == Some(generation)
                 && ck.split(':').nth(2).and_then(|s| s.parse::<u64>().ok()) == Some(m) {
                 return Ok(s::ChangePage { changes: vec![], end: s::PageEnd::Complete(ck.clone()) });
             }
-            let anchor = r.progress.continuation.as_deref().or(r.progress.checkpoint.as_deref())
+            let anchor = r.progress.continuation.as_deref().filter(|s| *s != "retry").or(r.progress.checkpoint.as_deref())
                 .and_then(|p| p.split_once(':')).and_then(|(g, tail)| {
                     (g.parse::<u32>().ok()? == generation).then(|| tail.split(':').next()?.parse::<u32>().ok()).flatten()
                 }).unwrap_or(0);
@@ -1511,7 +1513,7 @@ impl Imap {
             // While the first pass is incomplete a newer UID may be an old copy, and
             // a recent arrival may have a lower UID than the last page. Only a completed
             // snapshot has a high-water mark suitable for the freshness filter.
-            let floor = if r.progress.continuation.is_none() { anchor } else { 0 };
+            let floor = if no_cursor { anchor } else { 0 };
             let since = imap_day(now - s::download::RECENT_MS);
             let query = if floor == 0 { format!("UID SEARCH SINCE {since}") }
                 else { format!("UID SEARCH UID {}:* SINCE {since}", floor.saturating_add(1)) };
@@ -1524,7 +1526,7 @@ impl Imap {
             let changes = ids.iter().filter_map(|u| fetched.remove(u)).flatten().collect();
             // A folder read to its end stays so: its checkpoint still says from where the next
             // whole round goes on (what came by this look is told apart there).
-            if !more && !self.gmail() && r.progress.continuation.is_none() && let Some(ck) = r.progress.checkpoint.as_ref()
+            if !more && !self.gmail() && no_cursor && let Some(ck) = r.progress.checkpoint.as_ref()
                 && ck.split(':').next().and_then(|g| g.parse::<u32>().ok()) == Some(generation) {
                 return Ok(s::ChangePage { changes, end: s::PageEnd::Complete(ck.clone()) });
             }
@@ -1545,7 +1547,7 @@ impl Imap {
             Some(_) => return Err(Error::InvalidCheckpoint),
             None => {
                 let quick = match (modseq, r.progress.checkpoint.as_deref()) {
-                    (Some(_), Some(ck)) if r.progress.continuation.is_none() => {
+                    (Some(_), Some(ck)) if r.progress.continuation.is_none() || r.progress.continuation.as_deref() == Some("retry") => {
                         self.quick_plan(state, &r.stream, generation, &mut exists, &mut modseq, ck).await?
                     }
                     _ if r.progress.checkpoint.is_none() && r.progress.continuation.is_none() => {
@@ -4448,6 +4450,92 @@ mod vanished_reconcile_tests {
                 s::Change::Flags { entry, unread: true, starred: true }
                     if entry == &format!("{inbox}:1:2")
             )));
+            imap.logout().await;
+            task.abort();
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn metered_new_only_after_retry_preserves_saved_checkpoint()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(async {
+            let inbox = inbox_stream();
+            let msgs: BTreeMap<u32, MockMsg> = [1u32, 2]
+                .into_iter()
+                .map(|u| (u, plain_msg(u, 500, false, false)))
+                .collect();
+            let known: Known = [1u32, 2]
+                .into_iter()
+                .map(|u| (inbox.clone(), format!("{inbox}:1:{u}"), true, false, None))
+                .collect();
+            let state = Arc::new(StdMutex::new(MockState {
+                caps: "IMAP4rev1 CONDSTORE ENABLE".into(),
+                folders: BTreeMap::from([(
+                    "INBOX".into(),
+                    MockFolder {
+                        name: "INBOX".into(),
+                        attrs: r"\HasNoChildren".into(),
+                        uidvalidity: 1,
+                        highestmodseq: 500,
+                        msgs,
+                    },
+                )]),
+                phantom_changedsince_fetch: None,
+                post_examine_silent_swap: None,
+                esearch_quirk: EsearchQuirk::Normal,
+                esearch_quirk_once: false,
+                commands: vec![],
+                connections: 0,
+            }));
+            let (cfg, task) = start_mock(state.clone()).await?;
+            let imap = Imap::connect(&cfg, "pw", known).await?;
+
+            // 1. Unchanged folder after a deferred failure (`continuation = Some("retry")`):
+            //    metered `new_only` must preserve `1:2:500` as Complete, not overwrite with Window.
+            let unchanged = s::Source::pull(
+                &imap,
+                s::PullRequest {
+                    stream: inbox.clone(),
+                    progress: s::Progress { checkpoint: Some("1:2:500".into()), continuation: Some("retry".into()) },
+                    page_size: 32,
+                    new_only: true,
+                },
+            )
+            .await?;
+            assert!(
+                matches!(&unchanged.end, s::PageEnd::Complete(ck) if ck == "1:2:500"),
+                "unchanged metered recovery after retry must keep saved checkpoint"
+            );
+
+            // 2. One new arrival while recovering on a metered link: fetches UID 3 AND keeps
+            //    the saved checkpoint `1:2:500` (not `PageEnd::Window("partial:...")`).
+            {
+                let mut st = state.lock().unwrap();
+                let f = st.folders.get_mut("INBOX").unwrap();
+                f.highestmodseq = 505;
+                f.msgs.insert(3, plain_msg(3, 505, false, false));
+            }
+            let arrived = s::Source::pull(
+                &imap,
+                s::PullRequest {
+                    stream: inbox.clone(),
+                    progress: s::Progress { checkpoint: Some("1:2:500".into()), continuation: Some("retry".into()) },
+                    page_size: 32,
+                    new_only: true,
+                },
+            )
+            .await?;
+            assert!(
+                arrived.changes.iter().any(|c| matches!(c, s::Change::Entry(e) if e.key == format!("{inbox}:1:3"))),
+                "must still fetch newly arrived UID 3 on metered recovery"
+            );
+            assert!(
+                matches!(&arrived.end, s::PageEnd::Complete(ck) if ck == "1:2:500"),
+                "metered recovery with <=32 arrivals after retry must preserve saved checkpoint"
+            );
+
             imap.logout().await;
             task.abort();
             Ok(())

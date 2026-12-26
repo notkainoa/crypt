@@ -138,10 +138,15 @@ impl App {
         Self::add(folder, server, poll, false)
     }
     fn add(folder: &Folder, server: &Server, poll: Duration, sends: bool) -> Self {
-        let port = |name: &str| u16::try_from(server.ports[name].as_u64().expect("port")).expect("port");
         let mut app = Self { engine: None, profile: folder.0.join("profile"), account: String::new(), poll, peers: None };
         app.start();
-        app.ask(Command::Add(AccountInput::Imap(ImapInput {
+        app.join(server, sends);
+        app
+    }
+    /// Its one account: this server's.
+    fn join(&mut self, server: &Server, sends: bool) {
+        let port = |name: &str| u16::try_from(server.ports[name].as_u64().expect("port")).expect("port");
+        self.ask(Command::Add(AccountInput::Imap(ImapInput {
             name: "bea".into(),
             host: "127.0.0.1".into(),
             user: USER.into(),
@@ -154,9 +159,8 @@ impl App {
             receive_only: !sends,
         })))
         .expect("added");
-        let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
-        app.account = d.accounts.first().expect("the account").info.id.clone();
-        app
+        let Ok(Answer::Directory(d)) = self.ask(Command::Directory) else { panic!("no directory") };
+        self.account = d.accounts.first().expect("the account").info.id.clone();
     }
     fn start(&mut self) {
         let mut options = Options::new(&self.profile);
@@ -456,6 +460,163 @@ fn a_folder_that_cannot_be_opened_is_told_apart() {
     }
 }
 
+/// A non-Inbox folder whose SEARCH/FETCH fails (not just EXAMINE refused) must keep its saved
+/// checkpoint, mark the round incomplete, back off with growing pauses instead of hammering on
+/// every round, and surface that folder as not updating until a retry succeeds.
+#[test]
+fn non_inbox_folder_error_is_incomplete_named_and_backs_off() {
+    let folder = Folder::new("deferred-folder");
+    let Some(mut server) = Server::start(&folder, 1, Some("-IDLE")) else { return };
+    server.ask(json!({"do": "folder", "user": USER, "make": "Receipts"}));
+    server.ask(json!({"do": "put", "user": USER, "in": "Receipts", "raw":
+        "From: Shop <shop@mail.test>\r\nTo: bea@mail.test\r\nSubject: Receipt 1\r\nMessage-ID: <rcpt-1@mail.test>\r\nDate: {now}\r\n\r\nFirst receipt\r\n"
+    }));
+    let mut app = App::added(&folder, &server, Duration::from_millis(800));
+    app.in_step(&mut server, Duration::from_secs(30), "initial sync");
+
+    let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
+    let receipts_id = d.boxes.iter().find(|b| b.name == "Receipts").expect("Receipts box").id.clone();
+    let cp_before = app.store().progress(&app.account, &receipts_id).expect("progress before");
+    assert!(cp_before.checkpoint.as_deref().is_some_and(|c| c.contains(':')), "expected valid checkpoint: {cp_before:?}");
+
+    // Deliver a 2nd message in Receipts and deny UID SEARCH UID 2: so only Receipts hits
+    // PageEnd::Deferred with serverRefused (while INBOX and snippet fetches stay unaffected).
+    server.ask(json!({"do": "put", "user": USER, "in": "Receipts", "raw":
+        "From: Shop <shop@mail.test>\r\nTo: bea@mail.test\r\nSubject: Receipt 2\r\nMessage-ID: <rcpt-2@mail.test>\r\nDate: {now}\r\n\r\nSecond receipt\r\n"
+    }));
+    server.ask(json!({"do": "deny", "asked": "UID SEARCH UID 2:"}));
+
+    // Round 1 fails Receipts: round must NOT report complete, and checkpoint must be preserved.
+    let Ok(Answer::Synced(d1)) = app.ask(Command::Sync(app.account.clone())) else { panic!("sync 1") };
+    assert!(!d1.complete, "round with a failed non-Inbox folder must not claim complete");
+    let cp_after = app.store().progress(&app.account, &receipts_id).expect("progress after");
+    assert_eq!(cp_after.checkpoint, cp_before.checkpoint, "Deferred must not overwrite saved checkpoint");
+    assert_eq!(cp_after.continuation.as_deref(), Some("retry"));
+    assert_eq!(server.made("denied"), 1, "expected Receipts command to be denied once");
+
+    // Let the engine's own background rounds run: after the 800ms pause, fail #2 surfaces
+    // Receipts as not updating (and its pause doubles to 1.6s, so the next 800ms round skips it).
+    let refused_names = |app: &mut App| {
+        let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
+        d.boxes.iter().filter(|b| b.refused).map(|b| b.name.clone()).collect::<Vec<_>>()
+    };
+    let until = Instant::now() + Duration::from_secs(12);
+    while refused_names(&mut app) != vec!["Receipts".to_owned()] {
+        assert!(Instant::now() < until, "Receipts was never surfaced as not updating: {:?}", refused_names(&mut app));
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let denied_2 = server.made("denied");
+    assert_eq!(denied_2, 2, "expected exactly 2 denied attempts before surfacing");
+    // Wait longer than one 800ms poll round (1.0s), shorter than the 1.6s doubled pause:
+    // background polling must skip Receipts during its growing pause.
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(server.made("denied"), denied_2, "folder should wait in its doubled pause instead of retrying every round");
+
+    // Now clear the server fault and press Try again (`Command::Sync`), which must clear the
+    // pause and recover Receipts immediately from its preserved checkpoint.
+    server.ask(json!({"do": "deny", "asked": null}));
+    let Ok(Answer::Synced(d3)) = app.ask(Command::Sync(app.account.clone())) else { panic!("sync 3") };
+    assert!(d3.complete, "Command::Sync (Try again) must clear folder backoff and complete once recovered");
+    assert_eq!(refused_names(&mut app), Vec::<String>::new());
+    app.in_step(&mut server, Duration::from_secs(15), "Receipts recovered with Receipt 2");
+}
+
+/// Pressing Try again (`Command::Sync`) or Check now (`Command::CheckNow`) while a background
+/// round is already under way and has already skipped a deferred folder must run one follow-up
+/// round immediately instead of waiting for the next poll / backoff.
+#[test]
+fn try_again_mid_round_after_skipped_folder_runs_a_follow_up_round() {
+    let folder = Folder::new("deferred-mid-round");
+    let Some(mut server) = Server::start(&folder, 1, Some("-IDLE")) else { return };
+    server.ask(json!({"do": "folder", "user": USER, "make": "Receipts"}));
+    server.ask(json!({"do": "folder", "user": USER, "make": "Zebra"}));
+    server.ask(json!({"do": "put", "user": USER, "in": "Receipts", "raw":
+        "From: Shop <shop@mail.test>\r\nTo: bea@mail.test\r\nSubject: Receipt 1\r\nMessage-ID: <mr-rcpt-1@mail.test>\r\nDate: {now}\r\n\r\nFirst receipt\r\n"
+    }));
+    server.ask(json!({"do": "put", "user": USER, "in": "Zebra", "raw":
+        "From: Zoo <zoo@mail.test>\r\nTo: bea@mail.test\r\nSubject: Zebra 1\r\nMessage-ID: <mr-zebra-1@mail.test>\r\nDate: {now}\r\n\r\nFirst zebra\r\n"
+    }));
+    server.ask(json!({"do": "put", "user": USER, "in": "Zebra", "raw":
+        "From: Zoo <zoo@mail.test>\r\nTo: bea@mail.test\r\nSubject: Zebra 2\r\nMessage-ID: <mr-zebra-2@mail.test>\r\nDate: {now}\r\n\r\nSecond zebra\r\n"
+    }));
+    let mut app = App::added(&folder, &server, Duration::from_secs(1));
+    app.in_step(&mut server, Duration::from_secs(30), "initial sync");
+
+    let refused_names = |app: &mut App| {
+        let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
+        d.boxes.iter().filter(|b| b.refused).map(|b| b.name.clone()).collect::<Vec<_>>()
+    };
+
+    // Fail Receipts three times so its backoff pause is 4s (well past the 1s poll interval)
+    // and it is surfaced as not updating.
+    server.ask(json!({"do": "put", "user": USER, "in": "Receipts", "raw":
+        "From: Shop <shop@mail.test>\r\nTo: bea@mail.test\r\nSubject: Receipt 2\r\nMessage-ID: <mr-rcpt-2@mail.test>\r\nDate: {now}\r\n\r\nSecond receipt\r\n"
+    }));
+    server.ask(json!({"do": "deny", "asked": "UID SEARCH UID 2:"}));
+    for n in 1..=3 {
+        let Ok(Answer::Synced(d)) = app.ask(Command::Sync(app.account.clone())) else { panic!("fail {n}") };
+        assert!(!d.complete, "fail {n} must be incomplete");
+    }
+    assert_eq!(server.made("denied"), 3);
+    assert_eq!(refused_names(&mut app), vec!["Receipts".to_owned()]);
+
+    // Put a 3rd message in Zebra (UID 3, alphabetically after Receipts so it neither matches
+    // `UID SEARCH UID 2:` nor runs before Receipts) and hold Zebra's UID SEARCH so the next
+    // automatic background round is guaranteed to skip Receipts first and then pause in Zebra.
+    server.ask(json!({"do": "put", "user": USER, "in": "Zebra", "raw":
+        "From: Zoo <zoo@mail.test>\r\nTo: bea@mail.test\r\nSubject: Zebra 3\r\nMessage-ID: <mr-zebra-3@mail.test>\r\nDate: {now}\r\n\r\nThird zebra\r\n"
+    }));
+    server.ask(json!({"do": "hold", "asked": r"^UID SEARCH", "in": "Zebra", "user": USER}));
+    let until = Instant::now() + Duration::from_secs(10);
+    while server.made("held") == 0 {
+        assert!(Instant::now() < until, "background round never reached Zebra");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(server.made("denied"), 3, "in-flight round must have skipped paused Receipts");
+
+    // Clear the server fault and press Try again while the round is still held in Zebra.
+    server.ask(json!({"do": "deny", "asked": null}));
+    let (sync_id, dir_id) = {
+        let engine = app.engine.as_mut().expect("running");
+        let sync_id = engine.submit(Command::Sync(app.account.clone())).expect("submit Sync");
+        let dir_id = engine.submit(Command::Directory).expect("submit Directory barrier");
+        (sync_id, dir_id)
+    };
+    // Wait for the Directory barrier so Worker has definitely handled Command::Sync before let_go.
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut sync_reply = None;
+    loop {
+        assert!(Instant::now() < until, "Directory barrier timed out");
+        match app.engine.as_mut().expect("running").try_event() {
+            Some(Event::Reply { id, result }) if id == dir_id => {
+                assert!(result.is_ok(), "Directory barrier failed: {result:?}");
+                break;
+            }
+            Some(Event::Reply { id, result }) if id == sync_id => {
+                sync_reply = Some(result);
+            }
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+    assert!(sync_reply.is_none(), "Sync must still be waiting on the held round");
+
+    server.ask(json!({"do": "let_go"}));
+    let until = Instant::now() + Duration::from_secs(15);
+    let answer = loop {
+        assert!(Instant::now() < until, "Try again never answered after let_go");
+        match app.engine.as_mut().expect("running").try_event() {
+            Some(Event::Reply { id, result }) if id == sync_id => break result,
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(2)),
+        }
+    };
+    let Ok(Answer::Synced(d)) = answer else { panic!("Try again failed: {answer:?}") };
+    assert!(d.complete, "Try again pressed mid-round after a skipped folder must run a follow-up round and complete");
+    assert_eq!(refused_names(&mut app), Vec::<String>::new());
+    app.in_step(&mut server, Duration::from_secs(15), "Receipts recovered after mid-round Try again");
+}
+
 /// The server says no to the inbox at first and opens the other folders. The account is not whole
 /// for that, and says something is wrong; once the inbox opens, its mail is here and all is well.
 #[test]
@@ -675,6 +836,83 @@ fn a_send_that_is_put_off_holds_up_no_mail() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(server.sent(&mid), 1);
+}
+
+/// An account removed while an email of it is on its way out takes that along: the older mail of an
+/// account added afterwards still comes in, all of it. (It gives way to a send for as long as there is
+/// one, and waited for this one until the next start.)
+#[test]
+fn an_account_removed_in_the_middle_of_a_send_holds_up_no_other() {
+    let (folder, second) = (Folder::new("removed"), Folder::new("removed-other"));
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let Some(mut other) = Server::start(&second, 2, None) else { return };
+    other.ask(json!({"do": "deliver", "user": USER, "n": 600}));
+    let mut app = App::add(&folder, &server, Duration::from_millis(500), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    let op = app.send("On its way");
+    // Each answer takes three seconds now: the email is a good while on its way.
+    server.ask(json!({"do": "chaos", "slow_ms": 3000}));
+    let until = Instant::now() + Duration::from_secs(60);
+    while app.sending(op).0 != "submitting" {
+        assert!(Instant::now() < until, "it never went out: {:?}", app.sending(op));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let removed = app.ask(Command::Remove(app.account.clone()));
+    assert!(matches!(removed, Ok(Answer::Removed)), "{removed:?}");
+    app.join(&other, false);
+    app.in_step(&mut other, Duration::from_secs(60), "the older mail of the other account");
+}
+
+/// The store is found damaged and repaired while an email is on its way out, of which nothing has left:
+/// it waits again and goes, once, and nobody is asked whether it went. In a process of its own, since
+/// damage is noted for the whole process.
+#[test]
+fn a_repair_in_the_middle_of_a_send_leaves_it_waiting() {
+    const OWN: &str = "HOSTILE_REPAIR";
+    if std::env::var_os(OWN).is_none() {
+        let own = Program::new(std::env::current_exe().expect("this program"))
+            .args(["a_repair_in_the_middle_of_a_send_leaves_it_waiting", "--exact", "--nocapture"])
+            .env(OWN, "1")
+            .output()
+            .expect("a process of its own");
+        assert!(own.status.success(), "{}{}", String::from_utf8_lossy(&own.stdout), String::from_utf8_lossy(&own.stderr));
+        return;
+    }
+    let folder = Folder::new("repaired");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_millis(500), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    let op = app.send("On its way");
+    server.ask(json!({"do": "chaos", "slow_ms": 3000}));
+    let until = Instant::now() + Duration::from_secs(60);
+    while app.sending(op).0 != "submitting" {
+        assert!(Instant::now() < until, "it never went out: {:?}", app.sending(op));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    inbox_api::state::note_damage();
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
+        if d.repaired.is_some() && !d.repairing {
+            break;
+        }
+        assert!(Instant::now() < until, "never repaired");
+        // (Asked of the engine's worker, which repairs on its next turn: a directory is read beside it.)
+        let _state = app.sending(op);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    server.ask(json!({"do": "calm"}));
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (state, mid) = app.sending(op);
+        assert!(!matches!(state.as_str(), "uncertain" | "unconfirmed"), "asked about: {state}");
+        if state == "accepted" {
+            assert_eq!(server.sent(&mid), 1);
+            break;
+        }
+        assert!(Instant::now() < until, "it never went: {state}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Over a connection that drops, before the message is taken or after, nothing goes twice, what
@@ -1109,6 +1347,29 @@ fn send_again_sends_nothing_when_the_look_fails() {
     server.deny_nothing();
     assert_eq!(app.check_again(op), "accepted");
     assert_eq!(server.went(), 1);
+}
+
+/// "Send again" of one that may have gone, taken back before it goes: the first one may still have gone,
+/// so the draft says so, and Send asks.
+#[test]
+fn send_again_taken_back_may_still_have_gone() {
+    let folder = Folder::new("again-back");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_millis(300), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    server.ask(json!({"do": "smtp", "new_id": true, "late": true}));
+    let op = app.send("Once");
+    app.comes_to(op, "unconfirmed", Duration::from_secs(60));
+    let again = app.send_again(op);
+    assert!(again.is_ok(), "{again:?}");
+    let back = app.ask(Command::UndoSend(op));
+    let Ok(Answer::Draft(d)) = back else { panic!("not taken back: {back:?}") };
+    assert_eq!(d.went.as_deref(), Some(""));
+    let Ok(Answer::Draft(kept)) = app.ask(Command::GetDraft(d.id.clone())) else { panic!("no draft") };
+    assert_eq!(kept.went.as_deref(), Some(""), "kept with it");
+    let Ok(Answer::Submission(o)) = app.ask(Command::SendDraft { id: d.id, revision: d.revision }) else { panic!("not taken") };
+    app.comes_to(o.id, "rejected", Duration::from_secs(60));
+    assert_eq!(server.went(), 1, "it went a second time without a question");
 }
 
 /// "Send again" finds nothing, and in the ten seconds before it goes the copy comes: it isn't sent.
@@ -2020,12 +2281,12 @@ fn a_new_password_goes_to_the_account_it_was_given_for() {
     server.ask(json!({"do": "same_name", "mailbox": mailbox, "account": "ant", "name": first}));
     app.start();
     // (Not the one it has: a connection signed in with that may answer, and no sign-in is seen.)
-    let refused = app.ask(Command::SetImapPassword { account: first.clone(), password: Zeroizing::new("not-the-password".into()) });
+    let refused = app.ask(Command::SetImapPassword { account: first.clone(), password: Zeroizing::new("not-the-password".into()), outgoing: None });
     assert!(refused.is_err(), "{refused:?}");
     let tried = server.ask(json!({"do": "stats"}))["wrong"].clone();
     assert!(tried.as_array().is_some_and(|t| !t.is_empty() && t.iter().all(|who| who == USER)), "it went to the other one's server: {tried}");
     // By the name alone nobody can tell which: it is asked for by its id.
-    assert!(app.ask(Command::SetImapPassword { account: "ant".into(), password: Zeroizing::new("app-pass-1234".into()) }).is_ok());
+    assert!(app.ask(Command::SetImapPassword { account: "ant".into(), password: Zeroizing::new("app-pass-1234".into()), outgoing: None }).is_ok());
 }
 
 /// Microsoft's token page: whoever comes with a code is this address.
@@ -2167,7 +2428,7 @@ fn a_late_no_to_the_old_password_says_nothing_of_the_new_one() {
     let folder = Folder::new("late-no");
     let Some(mut server) = Server::start(&folder, 1, None) else { return };
     let mut app = App::pressed_and_waiting(&folder, &mut server);
-    app.ask(Command::SetImapPassword { account: app.account.clone(), password: Zeroizing::new("app-pass-1234".into()) }).expect("the new password");
+    app.ask(Command::SetImapPassword { account: app.account.clone(), password: Zeroizing::new("app-pass-1234".into()), outgoing: None }).expect("the new password");
     let until = Instant::now() + Duration::from_secs(7);
     while Instant::now() < until {
         let (state, trouble, _) = app.state();

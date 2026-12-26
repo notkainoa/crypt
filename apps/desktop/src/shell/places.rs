@@ -994,7 +994,7 @@ pub fn troubles(mail: &crate::mail::Mail) -> Vec<Trouble> {
     let dir = mail.directory();
     let own: Vec<&inbox_api::Account> = dir.accounts.iter().filter(|a| a.info.kind != "synthetic").collect();
     let mut out = Vec::new();
-    for a in &own {
+    for a in own.iter().filter(|a| !crate::words::only_sending(a.trouble.as_ref())) {
         let Some((words, needs)) = crate::parts::accounts::trouble_words(mail, a) else { continue };
         // What only the person can fix names its account even where there is one: a notice says it
         // far from any name ("Needs to be signed in again." of what?).

@@ -867,6 +867,7 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
             cl.ask(e::Command::SetImapPassword {
                 account: (*a).into(),
                 password: super::imap::password()?,
+                outgoing: None,
             })?;
             println!("verified=true password_replaced=true");
         }

@@ -38,6 +38,9 @@ impl Worker {
                 w.state = SyncState::Idle;
             }
         }
+        // Emails that were cut off with nothing of them gone wait again, once there is a sound store to
+        // write that in.
+        let unsent = self.stop_sends(None);
         for (_, h) in std::mem::take(&mut self.heads) {
             h.abort.abort();
             for id in h.wait {
@@ -58,6 +61,9 @@ impl Worker {
         };
         crate::api::clear_damage();
         setup(&self.store)?;
+        for op in unsent {
+            crate::log::ok_or_note("store: requeue_send failed", self.store.requeue_send(op, submission::now()));
+        }
         *self.meta.store.lock().unwrap_or_else(|p| p.into_inner()) = Some(Store::open(&self.dir, false)?);
         *self.meta.store_ui.lock().unwrap_or_else(|p| p.into_inner()) = Some(Store::open(&self.dir, false)?);
         self.store.enable_projection(self.clock.offset_s)?;

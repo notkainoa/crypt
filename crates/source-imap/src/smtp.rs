@@ -152,7 +152,9 @@ impl Smtp {
             Err(e) => Err(classify(e)),
         }
     }
-    pub async fn submit(&self, from: &str, to: &[String], raw: &[u8]) -> Result<()> {
+    /// `leaves` is asked once the server is ready for the message, right before any of it goes: with
+    /// a no, nothing does (NotSent).
+    pub async fn submit(&self, from: &str, to: &[String], raw: &[u8], leaves: &(dyn Fn() -> bool + Sync)) -> Result<()> {
         let env = Envelope::new(
             Some(from.parse().map_err(|_| Error::Protocol)?),
             to.iter()
@@ -172,6 +174,10 @@ impl Smtp {
                 });
             }
         };
+        // (The connection is dropped in the middle of its DATA: a server keeps nothing of that.)
+        if !leaves() {
+            return Err(Error::NotSent);
+        }
         let taken = c.message(&delivery).await;
         let _ended = c.quit().await; // the message is accepted or refused already
         taken.map(|_| ()).map_err(submission_error)

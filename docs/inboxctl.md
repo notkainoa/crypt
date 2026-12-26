@@ -454,10 +454,11 @@ inboxctl help Accounts
 inboxctl --profile "$P" control get_appearance
 inboxctl --profile "$P" control set_density '{"value":"compact"}'
 inboxctl --profile "$P" control set_account_role '{"account":"ACCOUNT_ID","role":"archive","mailbox":"FOLDER_ID"}'
-inboxctl --profile "$P" control remove_account '{"account":"ACCOUNT_ID","confirm":true}'
 ```
 
 The Dock badge accepts `important` (the default), `all_unread`, or `off`. For example: `inboxctl control set_badge '{"value":"all_unread"}'`. `get_badge` returns the selected value.
+
+An account is removed, and the server its mail goes out through is set, only in the app: `remove_account` says where, and `run_command` refuses both.
 
 Reading and organizing need no additional grant. A desktop, view or account change needs **Manage**; sending and unsubscribing need **Send**. A destructive tool also needs `"confirm":true`. The terminal's older destructive commands (including `account remove`, `label delete`, and `mail draft-discard`) take a final `--confirm`. Agent grants, OS approvals, executable automation setup, pairing codes and credential display remain owner operations.
 

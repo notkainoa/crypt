@@ -126,6 +126,12 @@ no TLS assertion or conflicting protocol headers is refused before the body or s
 upgrade. Proxies must overwrite forwarding headers. Peers replicating mail cannot submit
 account commands or receive credentials.
 
+A paired device adds an IMAP account with `Add` (it signs in first and keeps the account only if
+that works) and replaces a refused password with `SetImapPassword`, which goes only to the
+account's own saved servers. Send `Add` with a `key`: asked again with it after a lost answer, it
+answers the same and does nothing twice; `Stale` means the service stopped or is still at it, so
+read `Directory`. The request's key and answer are written down, never the command.
+
 For OAuth, keep the WebSocket that started the request. Request paste mode when the browser
 is on another computer. The service sends the authorization URL to that connection; it
 keeps state and the PKCE verifier. A remote web page takes the full loopback return address
@@ -418,6 +424,12 @@ Local-only commands:
 - `PrepareImap` when its connection names a path (`test_ca` or `fixture_secret_file`).
 - `Test` and `Add` when their `AccountInput` names a path (a Google config, a certificate, a credential file).
 
+Three more are refused to a client that is not local, a paired phone, a web page and the service password alike:
+
+- `Remove`: Provider `onlyOnTheMac`.
+- `TestSmtp` for another server than the one the account sends through, or for an account that has none: Provider `onlyOnTheMac`. The password of the login that is kept may be rotated.
+- `Add` and `PrepareImap` with an outgoing server marked `chosen` that isn't on the mail server's own domain: Provider `smtpOnlyOnTheMac`. One the service finds itself needs no naming.
+
 Local-only routes: `PUT /api/remote`, `GET` and `POST /api/password`, `GET` and `PUT /api/hosts`, `POST /api/service/stop`, and everything under `/api/mesh/` (not `GET /api/mesh` itself).
 
 The `service.json` secret is not a way around this: on the tunnel or an allowed host it is refused as a credential, and any forwarded request (`X-Forwarded-For`, `X-Forwarded-Host`, `Forwarded` or `Via`) is refused it too.
@@ -708,7 +720,7 @@ MCP `tools/list` and `inboxctl help GROUP --json` are projections of the same re
 | `send_draft` | send | sends a draft: held about ten seconds first |
 | `undo_send` | organize | takes a held send back to a draft |
 | `status` | read | each account's state, OpenCode, the Macs, and what this agent may do |
-| `run_command` | by command | any engine command, in this document's shape; each needs the tier of what it does |
+| `run_command` | by command | any engine command, in this document's shape; each needs the tier of what it does. Never `Remove`, `TestSmtp`, or an outgoing server marked `chosen` that isn't on the mail server's own domain: those are done in the app |
 | `service` | by route | the routes Settings uses for Macs, remote access and devices; never `/api/password` or `/api/agents` |
 | `add_account` | manage | Microsoft, and Google with `CRYPT_GOOGLE_SIGN_IN=1` or for an account already signed in with Google: answers the sign-in link for the person to open, at once. Otherwise Google answers the app-password route (`add_imap_account` with Gmail's servers) |
 | `sign_in_status` | read | how that sign-in went |

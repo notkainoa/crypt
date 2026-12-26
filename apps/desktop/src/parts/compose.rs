@@ -2171,7 +2171,7 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     } else {
         fields
     };
-    let doc = doc.children(server_bar::<S>(k, d)).children(line_top.map(|(line, _)| text(line.clone()).key("compose-line").role("status").font(ty::META).color(i.muted).wrap().w_full().pb(6.0))).child(fields).child(rule()).child(writing);
+    let doc = doc.children(server_bar::<S>(k, mail, c, d)).children(line_top.map(|(line, _)| text(line.clone()).key("compose-line").role("status").font(ty::META).color(i.muted).wrap().w_full().pb(6.0))).child(fields).child(rule()).child(writing);
     // Send stays with the writing, just under it as it grows, and holds to the pane's foot once
     // the message reaches it.
     // Why it didn't send, in full, with Send where the eye already is: the foot holds to the
@@ -2327,27 +2327,37 @@ pub const LAUNCH: rune::Spring = rune::Spring::new(0.15, 0.0);
 /// Where the account has this draft, when something happened to it elsewhere (round 8's draft
 /// sync): changed on another device (both kept; neither choice loses a word), deleted there, or
 /// sent from there while it was open here (it can't be sent again). One line, above the fields.
-fn server_bar<S: Host>(k: &Kit, d: &crate::compose::Draft) -> Option<El> {
+fn server_bar<S: Host>(k: &Kit, mail: &Mail, c: &crate::compose::Composer, d: &crate::compose::Draft) -> Option<El> {
     use inbox_api::DraftServer as Ds;
     let i = theme::ink(k.dark);
-    let (words, buttons): (&str, Vec<El>) = match &d.server {
-        Ds::Conflict { .. } => (
-            crate::words::DRAFT_CHANGED_ELSEWHERE,
-            vec![
-                small_button::<S>(k, "draft-keep-this", "Keep this one", |s: &mut S, _| s.compose_keep_this()),
-                small_button::<S>(k, "draft-open-other", "Open the other", |s: &mut S, tx| s.compose_open_other(tx)),
-            ],
-        ),
-        Ds::DeletedElsewhere => (if d.went { crate::words::MAY_HAVE_GONE } else { crate::words::DRAFT_DELETED_ELSEWHERE }, vec![small_button::<S>(k, "draft-keep-it", "Keep it", |s: &mut S, _| s.compose_keep_this())]),
-        Ds::SentElsewhere => (crate::words::DRAFT_SENT_ELSEWHERE, vec![]),
-        _ if d.went => (crate::words::MAY_HAVE_GONE, vec![]),
-        _ => return None,
+    let (words, buttons): (String, Vec<El>) = if let Some(sending) = c.outbox.sending_elsewhere(&d.id) {
+        let line = match sending {
+            crate::compose::ElsewhereSend::Sending => crate::words::DRAFT_SENDING_ELSEWHERE.to_owned(),
+            crate::compose::ElsewhereSend::Scheduled { due_ms } => crate::words::draft_scheduled_elsewhere(&mail.clock().when(*due_ms)),
+            crate::compose::ElsewhereSend::Maybe => crate::words::MAY_HAVE_GONE.to_owned(),
+            crate::compose::ElsewhereSend::Gone => crate::words::DRAFT_ALREADY_SENT_ELSEWHERE.to_owned(),
+        };
+        (line, vec![])
+    } else {
+        match &d.server {
+            Ds::Conflict { .. } => (
+                crate::words::DRAFT_CHANGED_ELSEWHERE.to_owned(),
+                vec![
+                    small_button::<S>(k, "draft-keep-this", "Keep this one", |s: &mut S, _| s.compose_keep_this()),
+                    small_button::<S>(k, "draft-open-other", "Open the other", |s: &mut S, tx| s.compose_open_other(tx)),
+                ],
+            ),
+            Ds::DeletedElsewhere => ((if d.went { crate::words::MAY_HAVE_GONE } else { crate::words::DRAFT_DELETED_ELSEWHERE }).to_owned(), vec![small_button::<S>(k, "draft-keep-it", "Keep it", |s: &mut S, _| s.compose_keep_this())]),
+            Ds::SentElsewhere => (crate::words::DRAFT_SENT_ELSEWHERE.to_owned(), vec![]),
+            _ if d.went => (crate::words::MAY_HAVE_GONE.to_owned(), vec![]),
+            _ => return None,
+        }
     };
     Some(
         row()
             .key("compose-server")
             .role("status")
-            .label(words.to_owned())
+            .label(words.clone())
             .w_full()
             .min_h(40.0)
             .py(6.0)

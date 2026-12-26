@@ -28,8 +28,12 @@ impl Worker {
             None => self.accounts.keys().cloned().collect(),
         };
         for a in list {
+            let had_waits = self.meta.clear_folder_waits(&a);
             if let Some(w) = self.accounts.get_mut(&a) {
                 if !w.cooldown.lock().unwrap_or_else(|p| p.into_inner()).remaining().is_zero() { continue; }
+                if had_waits && w.job.is_some() {
+                    w.retry_folders = true;
+                }
                 w.attempt = 0;
                 w.sends.clear();
                 w.changes.clear();

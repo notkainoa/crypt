@@ -873,8 +873,11 @@ impl Store {
                 tx.execute("INSERT INTO checkpoints VALUES(?1,?2,?3,?4) ON CONFLICT(a,stream) DO UPDATE SET checkpoint=excluded.checkpoint,continuation=excluded.continuation", params![a,stream,receipt,cursor])?;
                 false
             }
-            s::PageEnd::Deferred(problem) => {
-                tx.execute("INSERT INTO checkpoints VALUES(?1,?2,?3,'retry') ON CONFLICT(a,stream) DO UPDATE SET checkpoint=excluded.checkpoint,continuation=coalesce(continuation,'retry')", params![a,stream,problem.reason_at()])?;
+            s::PageEnd::Deferred(_) => {
+                tx.execute(
+                    "INSERT INTO checkpoints(a,stream,continuation) VALUES(?1,?2,'retry') ON CONFLICT(a,stream) DO UPDATE SET continuation=coalesce(continuation,'retry')",
+                    params![a, stream],
+                )?;
                 false
             }
             s::PageEnd::Complete(p) => {
@@ -1160,5 +1163,48 @@ fn role_code(value: s::Role) -> &'static str {
         s::Role::Category => "category",
         s::Role::System => "system",
         s::Role::Custom => "custom",
+    }
+}
+
+#[cfg(test)]
+mod deferred_checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn deferred_page_preserves_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("inbox-deferred-cp-{}", inbox_mail::new_id()));
+        let mut st = Store::create(&dir, None, true).expect("create store");
+        st.register(&s::Discovery {
+            account: "acct1".into(),
+            name: "iCloud".into(),
+            source_kind: "imap".into(),
+            identity: s::Actor { name: "Owner".into(), endpoint: Some("owner@icloud.test".into()) },
+            mark_hue: 0.5,
+            filing: s::Filing::Folders,
+            capabilities: vec![],
+            stream: "acct1:box:SU5CT1g".into(),
+            collections: vec![
+                s::Collection { key: "acct1:box:SU5CT1g".into(), name: "INBOX".into(), role: s::Role::Inbox },
+                s::Collection { key: "acct1:box:UmVjZWlwdHM".into(), name: "Receipts".into(), role: s::Role::Custom },
+            ],
+            label_colors: vec![],
+        })
+        .expect("register");
+
+        let stream = "acct1:box:UmVjZWlwdHM";
+        st.ingest("acct1", stream, s::ChangePage { changes: vec![], end: s::PageEnd::Complete("7:1:2".into()) })
+            .expect("complete");
+        let before = st.progress("acct1", stream).expect("progress before");
+        assert_eq!(before.checkpoint.as_deref(), Some("7:1:2"));
+        assert_eq!(before.continuation, None);
+
+        let err = s::ProviderFailure::local(s::FailureKind::Refused, "serverRefused");
+        st.ingest("acct1", stream, s::ChangePage { changes: vec![], end: s::PageEnd::Deferred(err) })
+            .expect("deferred");
+        let after = st.progress("acct1", stream).expect("progress after");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(after.checkpoint.as_deref(), Some("7:1:2"), "Deferred must not overwrite the folder checkpoint");
+        assert_eq!(after.continuation.as_deref(), Some("retry"));
     }
 }

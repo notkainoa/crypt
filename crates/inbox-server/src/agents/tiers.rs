@@ -2,6 +2,7 @@
 //! (`Tier`), or never. By name, not by an exhaustive match: a command added later is Manage until
 //! it's placed here, so nothing new reaches an agent by default.
 
+use inbox_api::{AccountInput, Command, ImapInput};
 use serde_json::Value;
 
 use super::Tier;
@@ -31,6 +32,32 @@ const FORBIDDEN: &[&str] = &["AiKeySet", "AiKeyClear", "AiConfigSet"];
 /// Whether no agent may use this command at all, whatever its tier.
 pub(crate) fn agent_forbidden(name: &str) -> bool {
     FORBIDDEN.contains(&name)
+}
+
+/// Said instead of removing an account: only the app takes back first what it hasn't sent.
+pub(crate) const REMOVED_IN_THE_APP: &str = "Accounts are removed in Aplos Mail itself, on the Mac the mail is on: Settings › Accounts. Nothing was changed.";
+/// And instead of saying where an account's mail goes out.
+pub(crate) const OUTGOING_IN_THE_APP: &str = "The server an account's mail goes out through is set in Aplos Mail itself, on the Mac the mail is on: Settings › Accounts. Nothing was changed.";
+
+/// Why no agent may use this command, whatever its tier: the person does it, in the app.
+pub(crate) fn only_in_the_app(name: &str) -> Option<&'static str> {
+    match name {
+        "Remove" => Some(REMOVED_IN_THE_APP),
+        "TestSmtp" => Some(OUTGOING_IN_THE_APP),
+        _ => None,
+    }
+}
+
+/// Whether an account to be added names an outgoing server that isn't its mail server's: the password
+/// would go there.
+pub(crate) fn sends_elsewhere(command: &Command) -> bool {
+    let (Command::Add(input) | Command::Test(input)) = command else {
+        return matches!(command, Command::PrepareImap { connection, .. } if elsewhere(connection));
+    };
+    matches!(input, AccountInput::Imap(i) | AccountInput::ImapWithIdentity { connection: i, .. } if elsewhere(i))
+}
+fn elsewhere(i: &ImapInput) -> bool {
+    i.smtp.as_ref().is_some_and(|s| s.chosen && !inbox_engine::same_server(&s.host, &i.host))
 }
 
 /// What leaves this Mac as mail: a send, a test send, an unsubscribe, an answer to an invitation.
@@ -110,5 +137,5 @@ pub(crate) fn scrub(value: &mut Value) {
 
 /// Destructive setup changes and discards require explicit caller intent on both APIs.
 pub(super) fn requires_confirmation(name: &str) -> bool {
-    matches!(name, "Remove" | "RemoveGoogleClient" | "DeleteLabel" | "DeleteRule" | "RunRule" | "DisconnectOpenCode" | "KeepOldGrant" | "RemoveAttachment" | "CleanDrafts" | "DiscardDraft" | "DiscardHeldSend" | "RevokeOldGrant" | "TrashMessages")
+    matches!(name, "RemoveGoogleClient" | "DeleteLabel" | "DeleteRule" | "RunRule" | "DisconnectOpenCode" | "KeepOldGrant" | "RemoveAttachment" | "CleanDrafts" | "DiscardDraft" | "DiscardHeldSend" | "RevokeOldGrant" | "TrashMessages")
 }

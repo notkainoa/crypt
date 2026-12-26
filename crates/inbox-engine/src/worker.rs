@@ -25,6 +25,7 @@ mod pacing;
 mod reconnect;
 mod scheduling;
 mod submission;
+pub use submission::same_server;
 mod outfiles;
 mod outgoing;
 mod labels;
@@ -188,12 +189,17 @@ struct Watch {
     /// The kept password's refusals in a row (signin.rs).
     refusals: u8,
     refused_at: Option<Instant>,
+    /// The outgoing server turned the password down, and mail comes in.
+    sending_refused: bool,
     /// The person has just asked for a refused password to be tried (signin.rs).
     asked: bool,
     /// What waits was left out of a round that only found out whether the password is taken.
     held_back: bool,
     /// The folders its server won't open, as last told.
     refused: BTreeSet<String>,
+    /// Try again / Check now arrived while a round was already under way and may have passed a
+    /// deferred folder: run one follow-up round when it ends if any deferred folder is still ready.
+    retry_folders: bool,
     /// A send that failed, and changes that did: each goes again in its own time, and mail comes
     /// in meanwhile (outgoing.rs).
     sends: outgoing::Held,
@@ -574,7 +580,11 @@ enum Done {
         a: String,
         epoch: u64,
         password: zeroize::Zeroizing<String>,
-        result: Result<()>,
+        /// The outgoing server whose own password this is, not the account's.
+        own: Option<inbox_store::submission::SmtpSettings>,
+        /// The outgoing server to let go: it turned the new password down, and is found again by itself. Or
+        /// whether one that had refused before still does.
+        result: Result<(Option<inbox_store::submission::SmtpSettings>, bool)>,
     },
     Body {
         id: u64,
@@ -928,6 +938,10 @@ attach::clean_partial(&o.profile);
     let(push,incoming)=mpsc::channel(32);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),clean_held:Default::default(),snooze_held:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),adding:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
       auto:o.automatic_sync,prefetch:o.prefetch,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),rereading:Default::default(),invitations:Default::default(),reread_waiting:vec![],reread_fixed:0,
       jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),sure:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).map_or(true,|v|v.trim()!="0"),next_signin_cache:std::cell::Cell::new(None),pending_change:None,coalescing:false,heads_read:Default::default(),resorts:Default::default(),triage:Default::default(),chat_runs:Default::default(),chat_asks:Default::default()};
+    #[cfg(test)]
+    {
+        *LAST_META.lock().unwrap_or_else(|p| p.into_inner()) = Some(w.meta.clone());
+    }
     w.meta.told_path.store(read::path_code(o.network_path),std::sync::atomic::Ordering::Relaxed);
     // Copies of attached files nothing names any more (sent, discarded, removed).
     crate::log::ok_or_note("store: collect_blobs failed", w.store.collect_blobs(&w.dir));
@@ -1152,6 +1166,26 @@ pub(super) fn came_meanwhile() -> Fault {
     Fault::Provider(s::ProviderFailure::local(s::FailureKind::InvalidRequest, "cameMeanwhile"))
 }
 impl Worker {
+    /// When a draft row is missing, check whether another device has it held/scheduled
+    /// (`draftSending`) or already committed/gone out (`sentElsewhere`, past the 128-row
+    /// `ListOutgoing` limit) instead of reporting a generic storage fault.
+    pub(super) fn missing_draft_fault(&self, id: &str, err: inbox_store::Error) -> Fault {
+        if err.is_not_found() {
+            if self.store.draft_sending(id).unwrap_or(false) {
+                return Fault::Provider(s::ProviderFailure::local(
+                    s::FailureKind::NotFound,
+                    "draftSending",
+                ));
+            }
+            if self.store.draft_gone_out(id).unwrap_or(false) {
+                return Fault::Provider(s::ProviderFailure::local(
+                    s::FailureKind::NotFound,
+                    "sentElsewhere",
+                ));
+            }
+        }
+        err.into()
+    }
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     fn start_network_monitor(&mut self) {
         if self.native_network && self.monitor.is_none() {
@@ -1264,9 +1298,11 @@ impl Worker {
                 changes: outgoing::Held::default(),
                 batch_max: batch::MOST,
                 refused_at: None,
+                sending_refused: false,
                 asked: false,
                 held_back: false,
                 refused: BTreeSet::new(),
+                retry_folders: false,
                 front_due: true,
                 head_ms: 0,
                 fresh_ms: 0,
@@ -1597,6 +1633,10 @@ impl Worker {
                         // When the backoff tries next (on a return of the path, at once).
                         next_attempt_ms: (!offline).then(|| at(s.due)),
                     })
+                }
+                _ if s.sending_refused => {
+                    let own = self.store.smtp(a).ok().flatten().is_some_and(|s| s.credential.is_some());
+                    Some(Trouble { kind: TroubleKind::SignIn, since_ms: now, attempts: 0, next_attempt_ms: None, reason: Some(if own { "outgoingRefused" } else { "sendingRefused" }) })
                 }
                 _ => None,
             };
@@ -2341,13 +2381,11 @@ impl Worker {
                 fields,
                 quote,
                 from,
-            } => Answer::Draft(self.store.save_draft_parts(
-                &id,
-                revision,
-                fields,
-                from.as_deref(),
-                Some(quote),
-            )?),
+            } => Answer::Draft(
+                self.store
+                    .save_draft_parts(&id, revision, fields, from.as_deref(), Some(quote))
+                    .map_err(|e| self.missing_draft_fault(&id, e))?,
+            ),
             Command::UndoDiscardDraft { id, revision } => {
                 Answer::Draft(self.store.undo_discard(&id, revision, submission::now())?)
             }
@@ -2358,9 +2396,14 @@ impl Worker {
                 fields,
             } => Answer::Draft(
                 self.store
-                    .save_draft(&id, revision, fields, from.as_deref())?,
+                    .save_draft(&id, revision, fields, from.as_deref())
+                    .map_err(|e| self.missing_draft_fault(&id, e))?,
             ),
-            Command::GetDraft(id) => Answer::Draft(self.store.draft(&id)?),
+            Command::GetDraft(id) => Answer::Draft(
+                self.store
+                    .draft(&id)
+                    .map_err(|e| self.missing_draft_fault(&id, e))?,
+            ),
             Command::ListDrafts(a) => Answer::DraftIds(self.store.drafts(&self.account_id(&a)?)?),
             Command::Attachment { key, message, part } => {
                 if self.peers.is_some() && self.file_through_lead(id, &key, &message, &part, None)? {
@@ -2393,7 +2436,10 @@ impl Worker {
                 Answer::Removed
             }
             Command::SendDraft { id, revision } => {
-                let mut d = self.store.draft(&id)?;
+                let mut d = self
+                    .store
+                    .draft(&id)
+                    .map_err(|e| self.missing_draft_fault(&id, e))?;
                 if self.delivery_diagnostic {
                     d.action = Some(inbox_mail::DraftAction::DeliveryDiagnostic);
                 }
@@ -2416,6 +2462,7 @@ impl Worker {
                 Answer::Undone
             }
             Command::UndoSend(id) => {
+                self.cut_send(id)?;
                 let d = self.store.undo_send(id, submission::now())?;
                 self.changed(vec![d.account.clone()], vec![], true, false, false, false)?;
                 Answer::Draft(d)
@@ -2860,7 +2907,7 @@ impl Worker {
                 connection,
                 identity,
             } => {
-                self.dial(id, connection, DialMode::Prepare, identity, public)?;
+                self.dial(id, connection, DialMode::Prepare, identity, asker)?;
                 return Ok(());
             }
             Command::AddPrepared(ticket) => {
@@ -2880,8 +2927,8 @@ impl Worker {
                 self.prepared.remove(&ticket).ok_or(Fault::Stale)?;
                 Answer::Configured
             }
-            Command::SetImapPassword { account, password } => {
-                self.imap_password(id, &account, password)?;
+            Command::SetImapPassword { account, password, outgoing } => {
+                self.imap_password(id, &account, password, outgoing)?;
                 return Ok(());
             }
             Command::SetImapIdentity { account, identity } => {
@@ -2896,30 +2943,36 @@ impl Worker {
                 connection,
                 identity,
             }) => {
-                self.dial(id, connection, DialMode::Test, Some(identity), public)?;
+                self.dial(id, connection, DialMode::Test, Some(identity), asker)?;
                 return Ok(());
             }
             Command::Add(AccountInput::ImapWithIdentity {
                 connection,
                 identity,
             }) => {
-                self.dial(id, connection, DialMode::Add, Some(identity), public)?;
+                self.dial(id, connection, DialMode::Add, Some(identity), asker)?;
                 return Ok(());
             }
             Command::Test(AccountInput::Imap(i)) => {
-                self.dial(id, i, DialMode::Test, None, public)?;
+                self.dial(id, i, DialMode::Test, None, asker)?;
                 return Ok(());
             }
             Command::Add(AccountInput::Imap(i)) => {
-                self.dial(id, i, DialMode::Add, None, public)?;
+                self.dial(id, i, DialMode::Add, None, asker)?;
                 return Ok(());
             }
+            // It takes with it what is only on this computer (drafts, what waits to be sent): for whoever
+            // sits at it, not for a phone somebody picked up.
+            Command::Remove(_) if asker == Asker::AnotherDevice => return Err(submission::only_here()),
             Command::Remove(a) => {
                 let key = self.account_id(&a)?;
                 self.cancel_account_reads(&key);
                 if let Some(j) = self.idlers.remove(&key) {
                     j.abort();
                 }
+                // An email of it that is on its way out and hasn't begun doesn't begin any more, and nothing
+                // else waits for it. (The app takes back what it can before it asks for this.)
+                self.withdraw_sends(Some(&key));
                 // remove_imap queues a separate SMTP password for recovery across a crash.
                 // Also erase it on this request, before acknowledging the removal.
                 let smtp = self.store.smtp(&key)?;
@@ -2948,6 +3001,9 @@ impl Worker {
                     a
                 };
                 self.heads_read.remove(&a);
+                self.send_setup.forget(&a);
+                self.meta.trouble.write().unwrap_or_else(|p| p.into_inner()).remove(&a);
+                self.meta.refused.write().unwrap_or_else(|p| p.into_inner()).remove(&a);
                 if let Some(w) = self.accounts.remove(&a) {
                     if let Some(h) = w.job {
                         h.abort();
@@ -3519,6 +3575,13 @@ impl Worker {
             }
             Command::Sync(a) => {
                 let key = self.account_id(&a)?;
+                let had_waits = self.meta.clear_folder_waits(&key);
+                if had_waits
+                    && let Some(w) = self.accounts.get_mut(&key)
+                    && w.job.is_some()
+                {
+                    w.retry_folders = true;
+                }
                 if self.accounts.get(&key).is_some_and(|w| w.job.is_some())
                     && self.google_config(&key)?.is_some()
                 {
@@ -3645,9 +3708,20 @@ impl Worker {
         mut input: ImapInput,
         mode: DialMode,
         identity: Option<MailIdentity>,
-        public: bool,
+        asker: Asker,
     ) -> Result<()> {
         let add = mode != DialMode::Test;
+        let remote = asker == Asker::AnotherDevice;
+        // (As in `command`.)
+        let public = remote && !self.fixture;
+        // Another device names no outgoing server of its own choice but the mailbox's own: the password
+        // would go there, and so would the mail of an account that is here already as a copy.
+        if remote && let Some(h) = input.smtp.as_mut().filter(|h| h.chosen) {
+            if !submission::same_server(&h.host, &input.host) {
+                return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "smtpOnlyOnTheMac")));
+            }
+            h.chosen = false;
+        }
         if mode == DialMode::Prepare {
             self.prepared.retain(|_, p| p.expires > Instant::now());
             if self.prepared.len() >= 4 {
@@ -3792,6 +3866,7 @@ impl Worker {
         id: u64,
         a: &str,
         password: zeroize::Zeroizing<String>,
+        outgoing: Option<bool>,
     ) -> Result<()> {
         if password.is_empty() || password.len() > 4096 || password.contains(['\r', '\n']) {
             return Err(Fault::Invalid);
@@ -3803,13 +3878,30 @@ impl Worker {
         let a = c.name.clone();
         let epoch = self.accounts.get(&a).ok_or(Fault::Invalid)?.epoch;
         let fixture = self.fixture;
+        let sending = self.store.smtp(&a)?.filter(|s| s.credential.is_none());
+        // Its outgoing server has a password of its own and turned that one down: that is asked for.
+        let refused = self.accounts.get(&a).is_some_and(|w| w.sending_refused && w.state != SyncState::SignInNeeded);
+        // (Who asked says which it was: the state may be another by now.)
+        let its = outgoing.unwrap_or_else(|| refused && self.accounts.get(&a).is_some_and(|w| matches!(w.state, SyncState::Idle | SyncState::Syncing { .. })));
+        let own = self.store.smtp(&a)?.filter(|s| its && s.credential.is_some());
+        if outgoing == Some(true) && own.is_none() {
+            return Err(Fault::Stale);
+        }
+        let its_own = own.clone();
+        let address = self.store.own_address(&a)?;
+        let dir = self.dir.clone();
         self.jobs.spawn(async move {
             let result = caught("signIn", async {
+                if let Some(s) = &its_own {
+                    let at = network::sending_server(&c, &s.host, s.port).await?;
+                    submission::smtp(&c, s, &dir, fixture, Some(password.as_str()), at)?.test_sign_in().await?;
+                    return Ok((None, false));
+                }
                 let cfg = Config {
                     at: network::mail_server(&c).await?,
-                    name: c.name,
-                    user: c.user,
-                    host: c.host,
+                    name: c.name.clone(),
+                    user: c.user.clone(),
+                    host: c.host.clone(),
                     port: c.port,
                     tls: if c.tls == "implicit" {
                         Tls::Implicit
@@ -3817,15 +3909,21 @@ impl Worker {
                         Tls::Starttls
                     },
                     fixture,
-                    test_ca: c.ca.map(PathBuf::from),
+                    test_ca: c.ca.clone().map(PathBuf::from),
                     xoauth2: false,
                     writes: false,
                 };
                 match Imap::connect(&cfg, &password, vec![]).await {
-                    Ok(_) => Ok(()),
-                    Err(e) if !cfg.at.is_empty() => Err(e.into()),
-                    Err(e) => Err(diagnose::explained(e.into(), &cfg.host, cfg.port).await),
+                    Ok(_) => {}
+                    Err(e) if !cfg.at.is_empty() => return Err(e.into()),
+                    Err(e) => return Err(diagnose::explained(e.into(), &cfg.host, cfg.port).await),
                 }
+                Ok(match sending {
+                    // It refused already: another way to send isn't looked for, the person is told.
+                    Some(server) if refused => (None, sending::refuses(&c, &server, &dir, fixture, &password).await),
+                    Some(server) if sending::lets_go(&c, &server, address.as_deref(), &dir, fixture, &password).await => (Some(server), false),
+                    _ => (None, false),
+                })
             })
             .await;
             Done::Password {
@@ -3833,6 +3931,7 @@ impl Worker {
                 a,
                 epoch,
                 password,
+                own,
                 result,
             }
         });
@@ -3988,6 +4087,7 @@ impl Worker {
         let self_visible = self.auto || self.path == NetworkPath::Unmetered;
         let front_due = self.accounts.get(a).is_some_and(|w| w.front_due);
         let fronting = gmail && self.fronting(a)?;
+        let poll = self.poll;
         let meta = self.meta.clone();
         meta.path.store(read::path_code(self.path), std::sync::atomic::Ordering::Relaxed);
         let share = self.peers.as_ref().map(|_| self.mesh.share.clone());
@@ -4137,7 +4237,12 @@ impl Worker {
                     }
                 }
                 let mut paused = false;
+                let mut deferred_folder = false;
                 for stream in folders {
+                    if !gmail && inbox.as_ref() != Some(&stream) && meta.folder_waiting(&a1, &stream, Instant::now()) {
+                        deferred_folder = true;
+                        continue;
+                    }
                     let mut progress = db.progress(&a1, &stream)?;
                     let mut first =
                         progress.continuation.is_none() && progress.checkpoint.is_none();
@@ -4250,23 +4355,31 @@ impl Worker {
                         if ends_page {
                             pages += 1;
                         }
-                        if !gmail {
-                            meta.folder_asked(&a1, &stream, matches!(&page.end, s::PageEnd::Deferred(p) if p.reason == "folderRefused"));
-                        }
+                        let non_inbox = !gmail && inbox.as_ref() != Some(&stream);
                         let done = match &page.end {
                             s::PageEnd::Deferred(p) => {
-                                if gmail || inbox.as_ref() == Some(&stream) {
-                                    folder_problem.get_or_insert(*p);
-                                } else {
+                                if non_inbox {
+                                    meta.folder_asked(&a1, &stream, true, poll);
+                                    deferred_folder = true;
                                     crate::log::note("a folder couldn't be read", format!("{a1}: {}", p.reason_at()));
+                                } else {
+                                    folder_problem.get_or_insert(*p);
                                 }
                                 true
                             }
                             s::PageEnd::More(next) | s::PageEnd::Window(next) => {
+                                if non_inbox {
+                                    meta.folder_asked(&a1, &stream, false, poll);
+                                }
                                 progress.continuation = Some(next.clone());
                                 false
                             }
-                            s::PageEnd::Complete(_) => true,
+                            s::PageEnd::Complete(_) => {
+                                if non_inbox {
+                                    meta.folder_asked(&a1, &stream, false, poll);
+                                }
+                                true
+                            }
                         };
                         let (tx, rx) = oneshot::channel();
                         pace.progress.stage("commit", None);
@@ -4317,7 +4430,7 @@ impl Worker {
                 let _closed = src.close().await;
                 match folder_problem {
                     Some(p) => Err(Fault::Provider(p)),
-                    None => Ok(!paused),
+                    None => Ok(!paused && !deferred_folder),
                 }
               };
               let result = source_imap::HISTORY.scope(progress.clone(), source_gmail::HISTORY.scope(progress.clone(), source_imap::INVENTORY_READ.scope(None, round))).await;
@@ -4701,6 +4814,17 @@ impl Worker {
         });
         self.scanning.insert(a.to_owned(), job);
     }
+    /// Whether every healthy folder of `a` is caught up (ignoring non-Inbox folders that failed
+    /// to sync), so linked Macs, Sent confirmation, auto-triage, arrivals and count checks keep
+    /// running while `delta.complete` stays false.
+    fn caught_up_except_failed_folders(&self, a: &str, complete: bool) -> bool {
+        complete
+            || (!self.google_clients.contains_key(a)
+                && !self.mesh_rests()
+                && !self.meta.paused.read().unwrap_or_else(|p| p.into_inner()).contains(a)
+                && self.accounts.get(a).is_none_or(|w| w.limit.is_none())
+                && self.meta.folders(&self.store, a).is_ok_and(|(n, _, done)| done >= n))
+    }
     fn sync_end(&mut self, a: &str, r: Result<bool>) {
         self.snoozes_settle();
         // Asked before the difference goes: from here on both are a server that can't be reached.
@@ -4710,7 +4834,8 @@ impl Worker {
         if r.is_ok() && self.peers.is_some() {
             self.provider_answered(a);
         }
-        if r.as_ref().is_ok_and(|complete| *complete) {
+        let caught_up = r.as_ref().is_ok_and(|complete| self.caught_up_except_failed_folders(a, *complete));
+        if caught_up {
             self.scan_attachments(a);
             if self.fetches(a) {
                 self.read_earlier_invitations(a);
@@ -4758,7 +4883,7 @@ impl Worker {
         w.job = None;
         match r {
             Ok(complete) => {
-                if complete {
+                if caught_up {
                     crate::log::ok_or_note("store: arrivals_from failed", self.store.arrivals_from(a, submission::now()));
                 }
                 w.delta.complete = complete;
@@ -4865,8 +4990,24 @@ impl Worker {
                 }
             }
         }
+        let retry_folders = std::mem::take(&mut w.retry_folders);
         let req = w.request.take();
         let delta = w.delta.clone();
+        let rerun = r.as_ref().is_ok_and(|complete| !*complete)
+            && retry_folders
+            && self.meta.has_ready_folder_waits(a, Instant::now());
+        if rerun {
+            if let Err(f) = self.start_sync(a, req, None) {
+                if let Some(w) = self.accounts.get_mut(a) {
+                    w.due = Instant::now();
+                }
+                self.notify_account(a);
+                if let Some(id) = req {
+                    self.reply(id, Err(f));
+                }
+            }
+            return;
+        }
         self.notify_account(a);
         // An IMAP account's previews come on any path but none (warm); its bodies on an unmetered one.
         if r.is_ok() && !self.google_clients.contains_key(a) && self.path != NetworkPath::Offline
@@ -5546,7 +5687,7 @@ impl Worker {
                         w.tries.let_in();
                     }
                     let paused = matches!(result, Ok(false)) && (self.mesh_rests() || self.meta.paused.read().unwrap_or_else(|p| p.into_inner()).contains(&a));
-                    let caught_up = matches!(result, Ok(true));
+                    let caught_up = result.as_ref().is_ok_and(|c| self.caught_up_except_failed_folders(&a, *c));
                     self.sync_end(&a, result);
                     // A folder the server won't open any more, or opens again: the places say so.
                     let refused = self.meta.refused_in(&a);
@@ -5615,19 +5756,51 @@ impl Worker {
                 a,
                 epoch,
                 password,
+                own,
                 result,
             } => {
-                let r = result.and_then(|()| {
+                let r = result.and_then(|(refused, still)| {
                     if !self.accounts.get(&a).is_some_and(|w| w.epoch == epoch) {
                         return Err(Fault::Stale);
                     }
                     let c = self.config(&a)?;
-                    secrets::open(&self.dir, &c.credential, &c.host, self.fixture, c.file)
+                    if own.is_some() && self.store.smtp(&a)? != own {
+                        return Err(Fault::Stale);
+                    }
+                    let (key, host, file) = own.as_ref().and_then(|s| Some((s.credential.as_ref()?, &s.host, self.fixture))).unwrap_or((&c.credential, &c.host, c.file));
+                    secrets::open(&self.dir, key, host, self.fixture, file)
                         .and_then(|v| v.replace(&password))
                         .map_err(|_| Fault::Credentials)?;
+                    // (Reading goes on as it was.)
+                    if own.is_some() {
+                        if let Some(w) = self.accounts.get_mut(&a) {
+                            w.sending_refused = false;
+                        }
+                        self.notify_account(&a);
+                        self.changed(vec![a.clone()], vec![], true, false, false, false)?;
+                        return Ok(Answer::Configured);
+                    }
+                    // An outgoing server that turned its own password down still does.
+                    let still = still || self.accounts.get(&a).is_some_and(|w| w.sending_refused) && self.store.smtp(&a)?.is_some_and(|s| s.credential.is_some());
+                    // An email on its way out is cut off with the account's job: one of which nothing
+                    // has left waits again.
+                    if let Some(w) = self.accounts.get_mut(&a)
+                        && let Some(h) = w.job.take()
+                    {
+                        h.abort();
+                        w.run = 0;
+                        w.writing = false;
+                    }
+                    self.withdraw_sends(Some(&a));
                     self.store.interrupt_writes(&a)?;
                     self.store.set_imap_signin_needed(&a, false)?;
-                    self.store.reset_linked_submission(&a)?;
+                    // Its outgoing server signs in with this same password and stays, as what waits to be
+                    // sent does. (Not one that was saved while this one was asked.)
+                    let gone = refused.is_some() && self.store.smtp(&a)? == refused;
+                    if gone {
+                        self.store.reset_linked_submission(&a)?;
+                    }
+                    self.send_setup.afresh(&a);
                     if let Some(w) = self.accounts.remove(&a) {
                         if let Some(h) = w.job {
                             h.abort();
@@ -5640,7 +5813,16 @@ impl Worker {
                     // (A look still out with the old password says nothing of this one.)
                     self.mesh.reach.remove(&a);
                     self.track(a.clone());
+                    if let Some(w) = self.accounts.get_mut(&a) {
+                        w.sending_refused = still;
+                    }
                     self.notify_account(&a);
+                    if gone {
+                        self.changed(vec![a.clone()], vec![], true, false, false, false)?;
+                    }
+                    if still && self.store.smtp(&a)?.is_some_and(|s| s.credential.is_none()) {
+                        return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "sendingStillRefused")));
+                    }
                     Ok(Answer::Configured)
                 });
                 self.reply(id, r);
@@ -5875,4 +6057,16 @@ async fn connect(
 /// What Discover knows without the network (a known provider, or nothing).
 fn futures_now(address: &str) -> source_gmail::discover::Discovery {
     source_gmail::discover::offline(address)
+}
+
+#[cfg(test)]
+static LAST_META: std::sync::Mutex<Option<Arc<read::Meta>>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn test_meta() -> Arc<read::Meta> {
+    LAST_META
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .expect("worker started")
 }

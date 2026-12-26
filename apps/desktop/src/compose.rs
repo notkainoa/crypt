@@ -613,6 +613,21 @@ pub enum SendState {
     Relayed { mac: String },
 }
 
+/// An email an account was sending as it is removed (`Outbox::take_sending`).
+pub struct Sending {
+    pub draft: Draft,
+    /// The engine's id for it, to be asked back by.
+    pub op: Option<i64>,
+    /// Its time has come: without the engine's word nobody can say that nothing of it has left.
+    pub may_have_begun: bool,
+    /// It answers an invitation, which offers its answers again: never a draft.
+    pub answer: bool,
+    /// Already in doubt in the engine (`NotFound`, `Unclear`, `Maybe`): never asked back with
+    /// UndoSend, moved to a remaining account's Drafts with `went: true` if removed, and left to
+    /// `ListOutgoing` if the removal fails.
+    pub in_doubt: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Outgoing {
     pub id: u64,
@@ -1520,6 +1535,16 @@ impl Ask {
     }
 }
 
+/// What another device is doing (or did) with a draft kept here. Never closes, locks,
+/// rereads, or overwrites an open draft: only shows one quiet line and guards Send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ElsewhereSend {
+    Sending,
+    Scheduled { due_ms: i64 },
+    Maybe,
+    Gone,
+}
+
 /// What the app should show for an engine answer.
 #[derive(Debug)]
 pub enum Happened {
@@ -1570,6 +1595,8 @@ pub enum Happened {
     FileRefused { id: String, token: Option<u64>, fault: Fault },
     /// Where a draft is saved changed (the engine's DraftChange).
     Server(String, inbox_api::DraftServer),
+    /// Another device began, scheduled, or canceled a send of this draft.
+    ElsewhereSend(String),
     /// "Keep this one": the other version was kept as its own draft (its subject).
     KeptOther(String),
     /// Already sent from elsewhere: its conversation (account, id) and the sent message, and
@@ -1605,7 +1632,8 @@ fn failure_words(f: Option<&inbox_api::SendFailure>) -> String {
     match f {
         Some(F::RecipientRefused) => "The server refused a recipient address.".to_owned(),
         Some(F::MessageTooLarge) => "The message is larger than the server allows.".to_owned(),
-        Some(F::SignInNeeded) => "Sign in to this account again in Settings › Accounts, then send it again.".to_owned(),
+        Some(F::SignInNeeded) => crate::words::SIGN_IN_TO_SEND.to_owned(),
+        Some(F::ServerSaidNo { code: None, text }) if text == inbox_api::PASSWORD_UNREAD => crate::mail::dir::sentence(Fault::Credentials).to_owned(),
         Some(F::SenderNotAllowed) => crate::words::SENDER_REFUSED.to_owned(),
         Some(F::SubmissionDisabled) => crate::words::MS_SMTP_OFF.to_owned(),
         Some(F::RateLimited { retry_after }) => crate::words::plural(retry_after.map_or(1, |s| s.div_ceil(60).max(1) as usize), "The server asked Aplos Mail to wait before sending more. Try again in a minute.", "The server asked Aplos Mail to wait before sending more. Try again in {n} minutes."),
@@ -1672,8 +1700,10 @@ pub struct Outbox {
     drop: HashSet<String>,
     /// The engine's newest send of each draft, as far as it said.
     subs: HashMap<String, i64>,
-    /// The engine's sends that weren't taken back or refused, by their id: the draft, and what it said.
+    /// The engine's sends that committed or went out, by their id: the draft, and what it said.
     gone_out: HashMap<i64, (String, u64)>,
+    /// Drafts currently held (10s undo window) or scheduled to send from another device.
+    sending_elsewhere: HashMap<String, (i64, ElsewhereSend)>,
     /// Replies and forwards begun before the mail they answer was read (`App::begin_waiting`).
     waits: HashSet<String>,
     /// Messages with something written that the engine couldn't begin.
@@ -1911,7 +1941,7 @@ impl Outbox {
         let kept: Vec<Kept> = serde_json::from_slice(&kept_now).unwrap_or_default();
         let named: Vec<Draft> = drafts.iter().chain(kept.iter().map(|k| &k.draft)).cloned().collect();
         tidy_pasted(dir.as_deref(), &files, &named);
-        Outbox { relays: HashMap::new(), file, dir, files, drafts, outgoing: Vec::new(), answers: HashMap::new(), sent_files: Vec::new(), discarded: None, seq: 0, queue: Vec::new(), comes_back: false, carry: HashSet::new(), copies: HashMap::new(), on: String::new(), held: HashMap::new(), sent_said: HashMap::new(), reread: HashSet::new(), known: HashMap::new(), confirmed: HashMap::new(), saving: HashSet::new(), again: HashSet::new(), keep: HashSet::new(), drop: HashSet::new(), subs: HashMap::new(), gone_out: HashMap::new(), waits: HashSet::new(), unbegun: HashSet::new(), untold: HashMap::new(), refused_at: HashMap::new(), kept, kept_now, unanswered: None, slow: false, begun: HashMap::new(), brought: HashSet::new(), crashed: None, came_back: HashMap::new(), unsent: HashSet::new(), asked_back: HashMap::new(), settled_for: HashSet::new(), lists: HashMap::new(), listed: HashSet::new(), retried: HashSet::new(), happened: Vec::new(), people: Vec::new(), people_query: String::new(), people_doubt: Vec::new(), named: Vec::new(), write_failed: std::cell::Cell::new(false), image_senders: None, images_changed: false, sent_counts: std::collections::BTreeMap::new(), flush_wanted: HashSet::new(), countdown: None, file_ops: Vec::new(), cancelled: HashSet::new(), files_done: HashSet::new(), told_sign_in: HashSet::new(), told_unfiled: HashSet::new(), told_unclear: HashSet::new(), told_refused: HashSet::new(), refusals, asked: Vec::new(), asked_before, asking_answers: HashSet::new(), token: 0 }
+        Outbox { relays: HashMap::new(), file, dir, files, drafts, outgoing: Vec::new(), answers: HashMap::new(), sent_files: Vec::new(), discarded: None, seq: 0, queue: Vec::new(), comes_back: false, carry: HashSet::new(), copies: HashMap::new(), on: String::new(), held: HashMap::new(), sent_said: HashMap::new(), reread: HashSet::new(), known: HashMap::new(), confirmed: HashMap::new(), saving: HashSet::new(), again: HashSet::new(), keep: HashSet::new(), drop: HashSet::new(), subs: HashMap::new(), gone_out: HashMap::new(), sending_elsewhere: HashMap::new(), waits: HashSet::new(), unbegun: HashSet::new(), untold: HashMap::new(), refused_at: HashMap::new(), kept, kept_now, unanswered: None, slow: false, begun: HashMap::new(), brought: HashSet::new(), crashed: None, came_back: HashMap::new(), unsent: HashSet::new(), asked_back: HashMap::new(), settled_for: HashSet::new(), lists: HashMap::new(), listed: HashSet::new(), retried: HashSet::new(), happened: Vec::new(), people: Vec::new(), people_query: String::new(), people_doubt: Vec::new(), named: Vec::new(), write_failed: std::cell::Cell::new(false), image_senders: None, images_changed: false, sent_counts: std::collections::BTreeMap::new(), flush_wanted: HashSet::new(), countdown: None, file_ops: Vec::new(), cancelled: HashSet::new(), files_done: HashSet::new(), told_sign_in: HashSet::new(), told_unfiled: HashSet::new(), told_unclear: HashSet::new(), told_refused: HashSet::new(), refusals, asked: Vec::new(), asked_before, asking_answers: HashSet::new(), token: 0 }
     }
 
     /// The profile folder, where pasted pictures go.
@@ -2001,6 +2031,22 @@ impl Outbox {
     }
     pub fn take_happened(&mut self) -> Vec<Happened> {
         std::mem::take(&mut self.happened)
+    }
+
+    /// Takes only pending `Happened::Began` events, leaving every other event in order for its
+    /// own pump (so adopting a detached draft never flushes unrelated notices early).
+    pub fn take_began(&mut self) -> Vec<Happened> {
+        let mut began = Vec::new();
+        let mut rest = Vec::with_capacity(self.happened.len());
+        for h in std::mem::take(&mut self.happened) {
+            if matches!(h, Happened::Began { .. }) {
+                began.push(h);
+            } else {
+                rest.push(h);
+            }
+        }
+        self.happened = rest;
+        began
     }
 
     /// A token for a file request.
@@ -2461,7 +2507,7 @@ impl Outbox {
     pub fn crash_left(&mut self, d: Draft) {
         self.crashed = Some(d.id.clone());
         match self.kept.iter_mut().find(|k| k.draft.id == d.id) {
-            Some(k) => k.draft = d,
+            Some(k) => k.draft = Draft { went: d.went || k.draft.went, ..d },
             None => self.kept.push(Kept { draft: d, sent: false, begun: None, known: Vec::new(), why: None }),
         }
     }
@@ -2605,6 +2651,53 @@ impl Outbox {
         back
     }
 
+    /// Detaches newer words typed on this Mac from a draft another device holds, planned, or sent:
+    /// clears every trace of the old id (`sending_elsewhere`, `saving`, `again`, `reread`, `carry`,
+    /// `confirmed`), and if the words aren't empty or verbatim what already went out, turns them
+    /// into a draft of their own with a new id and no send number of another device. `went`: marks
+    /// `d.went = true` so Send asks first (pass `false` only when taking back a future scheduled
+    /// send whose own `d.went` stands until the engine answers). When `begin` is true, queues
+    /// `BeginDraft` via `beside` now; when false (account removal), returns the detached draft for
+    /// `taken_on` or `keep_unsent`.
+    fn detach(&mut self, mut d: Draft, begin: bool, went: bool) -> Option<Draft> {
+        let old = d.id.clone();
+        self.drafts.retain(|x| x.id != old);
+        self.sending_elsewhere.remove(&old);
+        self.saving.remove(&old);
+        self.again.remove(&old);
+        self.reread.remove(&old);
+        self.carry.remove(&old);
+        self.confirmed.remove(&old);
+        self.forget_files(&old);
+        self.file_ops.retain(|(id, _)| id != &old);
+        let ours = said(&d.fields);
+        if d.is_empty()
+            || self.gone_out.values().any(|(id, s)| id == &old && *s == ours)
+            || self.stands_in(&old, ours).is_some()
+        {
+            return None;
+        }
+        d.went |= went;
+        let back = if begin {
+            self.beside(d, false)
+        } else {
+            self.seq += 1;
+            d.id = format!("pending-{}", self.seq);
+            d.server = inbox_api::DraftServer::Local;
+            (d.account_words, d.other) = (None, None);
+            if d.parent.is_none() {
+                d.mode = Mode::New;
+                d.thread = None;
+            }
+            d
+        };
+        if self.crashed.as_ref() == Some(&old) {
+            self.crashed = Some(back.id.clone());
+        }
+        self.happened.push(Happened::Began { local: old, draft: back.clone(), again: true });
+        Some(back)
+    }
+
     /// Asks the engine for a draft of the last run's that it doesn't list: it says if that one went out,
     /// and makes it again if it's only gone (`heard_back`).
     fn ask_back(&mut self, k: Kept) {
@@ -2652,33 +2745,43 @@ impl Outbox {
                 not_sent(self, back);
                 self.settled(id);
             }
+            Err(Fault::Provider(p)) if matches!(p.reason, "draftSending" | "sentElsewhere") => {
+                // Another device holds, scheduled, or sent `id`: detach newer words typed here as
+                // a draft of their own (new id, `went = true`, no `sending_elsewhere`).
+                if let Some(back) = self.detach(k.draft, true, true) {
+                    not_sent(self, back);
+                }
+            }
             result => {
-                let Some(at) = self.drafts.iter().position(|d| d.id == id) else { return };
-                self.drafts.remove(at);
-                self.carry.remove(id);
-                self.again.remove(id);
-                self.forget_files(id);
-                self.file_ops.retain(|(d, _)| d != id);
                 let Ok(Answer::Draft(d)) = result else {
+                    self.drafts.retain(|d| d.id != id);
+                    self.carry.remove(id);
+                    self.again.remove(id);
+                    self.forget_files(id);
+                    self.file_ops.retain(|(d, _)| d != id);
                     let back = self.beside(k.draft.clone(), false);
                     return not_sent(self, back);
                 };
                 // The words are left out only if these very ones went: from here, by what the engine lists as
-                // sent, or from elsewhere, by its comparing. In doubt they are a draft of their own, if the
-                // engine didn't make that; nothing sends it but the person.
+                // sent, or from elsewhere, by its comparing. In doubt they detach as a draft of their own
+                // with `went = true`, never as fresh.
                 let ours = said(&k.draft.fields);
                 let from_here: Vec<u64> = self.gone_out.values().filter(|(draft, _)| draft == id).map(|(_, said)| *said).collect();
-                if from_here.contains(&ours) {
-                    return;
-                }
                 let files = |a: &Attached| d.attachments.iter().any(|t| t.name == a.name);
-                let went = d.other_version.is_some() && k.draft.fields.attachments.iter().all(files);
-                if !went && self.stands_in(id, ours).is_none() {
-                    // (Sent from here, only the words that are new are left; from elsewhere, nobody knows.)
-                    let back = Draft { went: k.draft.went || from_here.is_empty(), ..k.draft.clone() };
-                    self.beside(back, false);
+                let went = from_here.contains(&ours) || (d.other_version.is_some() && k.draft.fields.attachments.iter().all(files));
+                if went {
+                    self.drafts.retain(|d| d.id != id);
+                    self.sending_elsewhere.remove(id);
+                    self.carry.remove(id);
+                    self.again.remove(id);
+                    self.forget_files(id);
+                    self.file_ops.retain(|(d, _)| d != id);
+                } else {
+                    let _ = self.detach(k.draft.clone(), true, true);
                 }
-                self.happened.push(Happened::Note(crate::words::went_before(named(&k.draft).as_deref(), !from_here.is_empty(), !went)));
+                if !from_here.contains(&ours) {
+                    self.happened.push(Happened::Note(crate::words::went_before(named(&k.draft).as_deref(), !from_here.is_empty(), !went)));
+                }
             }
         }
     }
@@ -2689,12 +2792,23 @@ impl Outbox {
     pub fn keep_words(&mut self, all: bool) -> bool {
         // What is written down stays there until the engine has the words themselves.
         let all = all || !self.kept_now.is_empty();
-        let only_here = |d: &Draft| d.engine && !d.is_empty() && (d.pending() || all && (self.saving.contains(&d.id) || self.again.contains(&d.id)));
+        let only_here = |d: &Draft| {
+            d.engine
+                && !d.is_empty()
+                && (d.pending()
+                    || all && (self.saving.contains(&d.id) || self.again.contains(&d.id))
+                    || self.has_unconfirmed(d)
+                        && (self.sending_elsewhere.contains_key(&d.id)
+                            || (all && self.confirmed.contains_key(&d.id))))
+        };
         let begun = |d: &Draft| (d.pending() && !self.waits.contains(&d.id)).then(|| self.begun_as(&d.id));
         let known = |d: &Draft| self.known.get(&d.id).map(|l| l.iter().copied().collect()).unwrap_or_default();
-        let kept = |d: &Draft, sent: bool| match self.asked_back.get(&d.id) {
-            Some(k) => Kept { draft: Draft { fields: d.fields.clone(), ..k.draft.clone() }, ..k.clone() },
-            None => Kept { draft: d.clone(), sent, begun: begun(d), known: known(d), why: self.came_back.get(&d.id).cloned() },
+        let kept = |d: &Draft, sent: bool| {
+            let went = d.went || self.sending_elsewhere.contains_key(&d.id);
+            match self.asked_back.get(&d.id) {
+                Some(k) => Kept { draft: Draft { fields: d.fields.clone(), went: went || k.draft.went, ..k.draft.clone() }, ..k.clone() },
+                None => Kept { draft: Draft { went, ..d.clone() }, sent, begun: begun(d), known: known(d), why: self.came_back.get(&d.id).cloned() },
+            }
         };
         let drafts = self.drafts.iter().filter(|d| only_here(d)).map(|d| kept(d, false));
         let sends = self.outgoing.iter().filter(|o| o.waiting && only_here(&o.draft)).map(|o| kept(&o.draft, true));
@@ -2739,30 +2853,202 @@ impl Outbox {
         }
     }
 
-    /// An account is being removed: what it hadn't sent (in the hold, waiting, or for later; not
-    /// what was already being handed over) comes out of here, as its drafts, with the engine's ids
-    /// of the sends to take back.
-    pub fn take_unsent(&mut self, account: &str) -> (Vec<Draft>, Vec<i64>) {
-        let unsent = |o: &Outgoing| {
-            let waits = o.why.as_ref().is_some_and(|(r, _)| r == "signIn");
-            o.draft.account == account && (!o.claimed || waits) && matches!(o.state, SendState::Held { .. } | SendState::Waiting | SendState::Scheduled { .. })
-        };
-        let (its, others): (Vec<Outgoing>, Vec<Outgoing>) = std::mem::take(&mut self.outgoing).into_iter().partition(unsent);
+    /// Send was asked of the engine for one of the account's, and it hasn't said yet that it has it: there
+    /// is nothing to ask it back by, and it will go.
+    pub fn being_handed_over(&self, account: &str) -> bool {
+        self.outgoing.iter().any(|o| {
+            o.draft.account == account && o.draft.engine && !o.waiting && o.engine.is_none() && matches!(o.state, SendState::Held { .. } | SendState::Waiting | SendState::Scheduled { .. })
+        })
+    }
+
+    /// How many of an account's emails wait to be sent.
+    pub fn unsent_of(&self, account: &str) -> usize {
+        let waits = |o: &&Outgoing| o.draft.account == account && o.away.is_none() && matches!(o.state, SendState::Held { .. } | SendState::Waiting | SendState::Scheduled { .. });
+        self.outgoing.iter().filter(waits).count()
+    }
+
+    /// Subjects of an account's emails whose send outcome is in doubt (`NotFound`, `Unclear`,
+    /// `Maybe`, or newer words typed here in an elsewhere-tracked draft), for the confirmation
+    /// question when no other account can keep them.
+    pub fn unsure_of(&self, account: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .outgoing
+            .iter()
+            .filter(|o| {
+                o.draft.account == account
+                    && o.away.is_none()
+                    && matches!(o.state, SendState::NotFound | SendState::Unclear | SendState::Maybe)
+            })
+            .map(|o| o.draft.fields.subject.clone())
+            .collect();
+        for d in &self.drafts {
+            if d.account == account
+                && self.sending_elsewhere.contains_key(&d.id)
+                && !d.is_empty()
+                && !self.gone_out.values().any(|(id, s)| id == &d.id && *s == said(&d.fields))
+                && self.stands_in(&d.id, said(&d.fields)).is_none()
+            {
+                out.push(d.fields.subject.clone());
+            }
+        }
+        out
+    }
+
+    /// An account is being removed: what it was sending comes out of here. First what waits, is on
+    /// its way, or is in doubt (`in_doubt: true`), then what is with another Mac: nobody here can
+    /// take that back.
+    pub fn take_sending(&mut self, account: &str, now_ms: i64) -> (Vec<Sending>, Vec<Draft>) {
+        let its = |o: &Outgoing| o.draft.account == account && !matches!(o.state, SendState::Sent | SendState::Failed(_));
+        let (its, others): (Vec<Outgoing>, Vec<Outgoing>) = std::mem::take(&mut self.outgoing).into_iter().partition(its);
         self.outgoing = others;
-        (its.iter().map(|o| o.draft.clone()).collect(), its.iter().filter_map(|o| o.engine).collect())
+        let (mut sending, mut left) = (Vec::new(), Vec::new());
+        for o in its {
+            let answer = o.engine.is_some_and(|e| self.answers.contains_key(&e));
+            match o.state {
+                SendState::Held { due_ms } => {
+                    if o.away.is_some() {
+                        left.push(o.draft);
+                        continue;
+                    }
+                    let had = o.draft.engine && !o.waiting;
+                    sending.push(Sending {
+                        may_have_begun: had && (o.claimed || due_ms <= now_ms),
+                        op: o.engine.filter(|_| had),
+                        answer,
+                        in_doubt: false,
+                        draft: o.draft,
+                    });
+                }
+                SendState::Waiting => {
+                    if o.away.is_some() {
+                        left.push(o.draft);
+                        continue;
+                    }
+                    let had = o.draft.engine && !o.waiting;
+                    sending.push(Sending {
+                        may_have_begun: had,
+                        op: o.engine.filter(|_| had),
+                        answer,
+                        in_doubt: false,
+                        draft: o.draft,
+                    });
+                }
+                SendState::Scheduled { at_ms } => {
+                    if o.away.is_some() {
+                        left.push(o.draft);
+                        continue;
+                    }
+                    let had = o.draft.engine && !o.waiting;
+                    sending.push(Sending {
+                        may_have_begun: had && (o.claimed || at_ms <= now_ms),
+                        op: o.engine.filter(|_| had),
+                        answer,
+                        in_doubt: false,
+                        draft: o.draft,
+                    });
+                }
+                SendState::NotFound | SendState::Unclear | SendState::Maybe => {
+                    if o.away.is_some() {
+                        left.push(o.draft);
+                        continue;
+                    }
+                    sending.push(Sending {
+                        may_have_begun: true,
+                        op: None,
+                        answer,
+                        in_doubt: true,
+                        draft: Draft { went: true, ..o.draft },
+                    });
+                }
+                SendState::Relayed { .. } => left.push(o.draft),
+                SendState::Sent | SendState::Failed(_) => {}
+            }
+        }
+        // Newer words typed here in a draft another device holds, planned, or sent: detach them
+        // as their own draft. A future scheduled send with a known id is still taken back by the
+        // engine (so it only counts as `went` if UndoSend is too late); everything else carries
+        // `went = true` without touching the other device's send.
+        let elsewhere: Vec<(Draft, Option<i64>, bool)> = self
+            .drafts
+            .iter()
+            .filter_map(|d| {
+                if d.account != account {
+                    return None;
+                }
+                let (sid, st) = self.sending_elsewhere.get(&d.id)?;
+                let future_sched = matches!(st, ElsewhereSend::Scheduled { due_ms } if *due_ms > now_ms) && *sid != 0;
+                Some((d.clone(), future_sched.then_some(*sid), !future_sched))
+            })
+            .collect();
+        for (d, op, may_have_begun) in elsewhere {
+            if let Some(back) = self.detach(d, false, may_have_begun) {
+                sending.push(Sending { may_have_begun, op, answer: false, in_doubt: false, draft: back });
+            }
+        }
+        (sending, left)
+    }
+
+    /// The account is still here: what was taken back is its drafts again, and what wasn't is listed anew.
+    pub fn keep_unsent(&mut self, account: &str, drafts: Vec<Draft>) {
+        self.queue.push((Command::ListOutgoing(account.to_owned()), Ask::ListOut));
+        for d in drafts {
+            if !self.drafts.iter().any(|x| x.id == d.id) {
+                if d.engine && d.pending() {
+                    let id = d.id.clone();
+                    self.keep.insert(id.clone());
+                    self.drafts.push(d);
+                    self.ask_to_begin(&id);
+                } else {
+                    self.drafts.push(d);
+                }
+            }
+        }
+        self.write();
+        self.keep_words(false);
+        self.relist();
+        self.relist_drafts();
+    }
+
+    #[cfg(test)]
+    pub fn sending_id(&self, draft: &str) -> Option<u64> {
+        self.outgoing.iter().find(|o| o.draft.id == draft).map(|o| o.id)
+    }
+
+    #[cfg(test)]
+    pub fn drafts(&self) -> &[Draft] {
+        &self.drafts
+    }
+
+    /// The engine has it, as `op` (none: Send is asked and not answered yet); `claimed`: and says that it
+    /// is handing it over.
+    #[cfg(test)]
+    pub fn on_its_way(&mut self, id: &str, op: impl Into<Option<i64>>, claimed: bool) {
+        let op = op.into();
+        for o in self.outgoing.iter_mut().filter(|o| o.draft.id == id) {
+            (o.engine, o.claimed, o.waiting, o.draft.engine) = (op, claimed, false, true);
+        }
     }
 
     /// An account was removed, its drafts with it.
     pub fn account_left(&mut self, account: &str) {
         self.outgoing.retain(|o| o.draft.account != account);
         let ids: Vec<String> = self.drafts.iter().filter(|d| d.account == account).map(|d| d.id.clone()).collect();
-        for id in ids {
-            self.drop_local(&id);
+        for id in &ids {
+            self.drop_local(id);
         }
         self.listed.remove(account);
         if self.discarded.as_ref().is_some_and(|(d, _)| d.account == account) {
             self.discarded = None;
         }
+        let live_out: Vec<u64> = self.outgoing.iter().map(|o| o.id).collect();
+        self.happened.retain(|h| match h {
+            Happened::Began { draft, .. } | Happened::Back(draft) | Happened::Failed(draft, _) | Happened::StillNotSent(draft, _) => draft.account != account,
+            Happened::NeedsSignIn { account: a, .. } | Happened::OpenOther { account: a, .. } => a != account,
+            Happened::SentElsewhere { thread: Some((a, _)), .. } => a != account,
+            Happened::Unclear(out) | Happened::TooLate(out) | Happened::HeldAgain(out, _) | Happened::Resumed(out, _) | Happened::Answered(out, _, _) => live_out.contains(out),
+            Happened::Without { id, .. } | Happened::Files { id, .. } | Happened::FileRefused { id, .. } | Happened::Server(id, _) | Happened::ElsewhereSend(id) => !ids.contains(id),
+            _ => true,
+        });
     }
 
     /// A draft the engine no longer has: forgotten here, with nothing asked of the engine.
@@ -2770,6 +3056,7 @@ impl Outbox {
         self.drafts.retain(|d| d.id != id);
         self.forget_files(id);
         self.file_ops.retain(|(d, _)| d != id);
+        self.sending_elsewhere.remove(id);
         self.again.remove(id);
         self.reread.remove(id);
         self.saving.remove(id);
@@ -2798,6 +3085,7 @@ impl Outbox {
     /// A new message moved to another account (From changed): the old draft goes, a new one
     /// keeps what was written.
     pub fn moved(&mut self, mut d: Draft, account: &str, from: String) -> Draft {
+        d.went |= self.sending_elsewhere.remove(&d.id).is_some();
         self.drop_draft(&d.id);
         d.account = account.to_owned();
         d.fields.from = from.clone();
@@ -2830,7 +3118,9 @@ impl Outbox {
         if let Some(kept) = self.drafts.iter().find(|x| x.id == d.id).cloned() {
             self.keep_files(&kept);
         }
-        if d.pending() {
+        if self.sending_elsewhere.contains_key(&d.id) {
+            self.keep_words(false);
+        } else if d.pending() {
             // One whose original can't be read isn't asked for with every word.
             if self.refused_at.get(&d.id).is_none_or(|at| now_ms() - at >= ASK_AGAIN_MS) {
                 self.begin_after_all(&d.id);
@@ -2878,11 +3168,17 @@ impl Outbox {
     }
 
     fn queue_save(&mut self, id: &str) {
+        if self.sending_elsewhere.contains_key(id) {
+            return;
+        }
         if self.saving.contains(id) {
             self.again.insert(id.to_owned());
             return;
         }
         let Some(d) = self.find_mut(id) else { return };
+        if d.server == inbox_api::DraftServer::SentElsewhere {
+            return;
+        }
         let from = (!d.fields.from.is_empty()).then(|| d.fields.from.clone());
         save_log(|| format!("send {}", d.fields.body.len()));
         let said = said(&d.fields);
@@ -2898,14 +3194,163 @@ impl Outbox {
         self.saving.insert(id.to_owned());
     }
 
-    /// Keeps the engine's newest send of each draft (`Outgoing::after`).
+    /// Whether this Mac has words in `d` that the service has not confirmed (and that were not
+    /// already sent verbatim from another device).
+    fn has_unconfirmed(&self, d: &Draft) -> bool {
+        if d.is_empty() {
+            return false;
+        }
+        let now = said(&d.fields);
+        self.confirmed.get(&d.id) != Some(&now)
+            && !self.gone_out.values().any(|(id, s)| id == &d.id && *s == now)
+    }
+
+    /// Drops a closed draft that was sent elsewhere ONLY if this Mac has no unconfirmed words
+    /// of its own in it. Returns whether it was removed.
+    pub fn drop_if_clean(&mut self, id: &str) -> bool {
+        let Some(at) = self.drafts.iter().position(|x| x.id == id) else { return false };
+        if self.has_unconfirmed(&self.drafts[at]) {
+            return false;
+        }
+        self.drafts.remove(at);
+        self.forget_files(id);
+        self.sending_elsewhere.remove(id);
+        self.saving.remove(id);
+        self.again.remove(id);
+        self.reread.remove(id);
+        true
+    }
+
+    /// Sends a draft whose original id was already sent elsewhere (or carries `d.went`) as a
+    /// brand-new draft after the person explicitly confirmed "Send anyway".
+    pub fn send_as_new(&mut self, id: &str, later: Option<i64>, now_ms: i64) -> Option<u64> {
+        let elsewhere = self.sending_elsewhere.remove(id);
+        let mut d = if elsewhere.is_some() {
+            let at = self.drafts.iter().position(|d| d.id == id)?;
+            let d = self.drafts.remove(at);
+            self.saving.remove(id);
+            self.again.remove(id);
+            self.reread.remove(id);
+            self.forget_files(id);
+            d
+        } else {
+            let d = self.draft(id)?.clone();
+            self.drop_draft(id);
+            d
+        };
+        if let Some((sid, ElsewhereSend::Maybe)) = elsewhere
+            && sid != 0
+        {
+            self.queue.push((Command::DiscardHeldSend(sid), Ask::Discard));
+        }
+        d.server = inbox_api::DraftServer::Local;
+        d.account_words = None;
+        d.other = None;
+        d.went = false;
+        let from = (!d.fields.from.is_empty()).then(|| d.fields.from.clone());
+        let fresh = self.again(d, from);
+        match later {
+            Some(at_ms) => self.send_later(&fresh.id, at_ms, now_ms),
+            None => self.send(&fresh.id, now_ms),
+        }
+    }
+
+    /// Asks the engine for `account`'s outgoing list again so a closed draft just removed from
+    /// `drafts` can be adopted into `outgoing` (Scheduled / Sending / Maybe).
+    pub fn refresh_outgoing(&mut self, account: &str) {
+        self.queue.push((Command::ListOutgoing(account.to_owned()), Ask::ListOut));
+    }
+
+    /// Whether another device currently has this draft held, scheduled, or already sent.
+    pub fn sending_elsewhere(&self, id: &str) -> Option<&ElsewhereSend> {
+        self.sending_elsewhere.get(id).map(|(_, st)| st)
+    }
+
+    /// Keeps the engine's newest send of each draft (`Outgoing::after`) and updates the quiet
+    /// elsewhere-send status without ever closing, rereading, or overwriting an open draft.
     fn sent_as(&mut self, s: &inbox_api::Outgoing) {
         let newest = self.subs.entry(s.draft.id.clone()).or_default();
         *newest = s.id.max(*newest);
-        if matches!(s.state.as_str(), "canceled" | "rejected") {
+        let rejected_sent = s.state == "rejected"
+            && matches!(
+                s.failure,
+                Some(inbox_api::SendFailure::SentElsewhere { .. } | inbox_api::SendFailure::MaybeSentElsewhere { .. })
+            );
+        let surely_sent = s.state == "accepted"
+            || (s.state == "rejected" && matches!(s.failure, Some(inbox_api::SendFailure::SentElsewhere { .. })));
+        if s.state == "canceled" || (s.state == "rejected" && !rejected_sent) {
             self.gone_out.remove(&s.id);
+            if self.sending_elsewhere.get(&s.draft.id).is_some_and(|(sid, _)| *sid == s.id || *sid == 0) {
+                self.sending_elsewhere.remove(&s.draft.id);
+                if self.drafts.iter().find(|d| d.id == s.draft.id).is_some_and(|d| self.has_unconfirmed(d)) {
+                    self.queue_save(&s.draft.id);
+                    self.keep_words(true);
+                }
+                self.happened.push(Happened::ElsewhereSend(s.draft.id.clone()));
+            }
+        } else if matches!(s.state.as_str(), "held" | "scheduled" | "submitting" | "relayed") {
+            self.gone_out.remove(&s.id);
+            if s.check_to.is_none() {
+                let st = if s.state == "scheduled" {
+                    ElsewhereSend::Scheduled { due_ms: s.due_ms }
+                } else {
+                    ElsewhereSend::Sending
+                };
+                self.record_elsewhere(&s.draft.id, s.id, st, false, false);
+            }
+        } else if surely_sent {
+            let sent_said = said(&from_engine(s.draft.clone(), None).fields);
+            self.gone_out.insert(s.id, (s.draft.id.clone(), sent_said));
+            if s.check_to.is_none() {
+                self.record_elsewhere(&s.draft.id, s.id, ElsewhereSend::Gone, false, false);
+            }
         } else {
-            self.gone_out.insert(s.id, (s.draft.id.clone(), said(&from_engine(s.draft.clone(), None).fields)));
+            // In doubt ("uncertain", "unconfirmed", or rejected with MaybeSentElsewhere): never
+            // claim "Already sent" and never quietly drop a closed draft.
+            if s.check_to.is_none() {
+                self.record_elsewhere(&s.draft.id, s.id, ElsewhereSend::Maybe, false, false);
+            }
+        }
+    }
+
+    /// Records what another device is doing (or did) with `id`, clears any in-flight saves so
+    /// autosave never clones, and when `return_outgoing` is true (simultaneous Send error),
+    /// returns that draft from `outgoing` back into `drafts` once so nothing wedges.
+    fn record_elsewhere(&mut self, id: &str, sid: i64, state: ElsewhereSend, return_outgoing: bool, ask_list: bool) {
+        let in_drafts = self.drafts.iter().any(|x| x.id == id);
+        let in_outgoing = return_outgoing && self.outgoing.iter().any(|o| o.draft.id == id && o.engine.is_none());
+        if !in_drafts && !in_outgoing {
+            return;
+        }
+        self.saving.remove(id);
+        self.again.remove(id);
+        self.reread.remove(id);
+        let prev = self.sending_elsewhere.get(id).cloned();
+        let entry = (if sid != 0 { sid } else { prev.as_ref().map_or(0, |(s, _)| *s) }, state.clone());
+        let changed = prev.as_ref() != Some(&entry);
+        self.sending_elsewhere.insert(id.to_owned(), entry);
+        // Simultaneous Send on this Mac: put the draft back into `drafts` exactly once, with any
+        // extra words intact, instead of leaving it wedged in `outgoing`.
+        if in_outgoing
+            && let Some(at) = self.outgoing.iter().position(|o| o.draft.id == id && o.engine.is_none())
+        {
+            let o = self.outgoing.remove(at);
+            self.drafts.retain(|x| x.id != id);
+            self.drafts.push(o.draft.clone());
+            self.keep_words(false);
+            self.happened.push(Happened::Back(o.draft));
+            self.happened.push(Happened::ElsewhereSend(id.to_owned()));
+        } else if in_drafts {
+            self.keep_words(false);
+            if changed {
+                self.happened.push(Happened::ElsewhereSend(id.to_owned()));
+            }
+        }
+        if ask_list
+            && matches!(state, ElsewhereSend::Sending)
+            && let Some(account) = self.drafts.iter().find(|x| x.id == id).map(|x| x.account.clone())
+        {
+            self.queue.push((Command::ListOutgoing(account), Ask::ListOut));
         }
     }
 
@@ -2965,32 +3410,44 @@ impl Outbox {
     }
 
     /// Discard, which Undo can take back until `now_ms` plus the notice's time (the engine
-    /// keeps a discarded draft ten seconds for it).
-    pub fn discard(&mut self, id: &str, now_ms: i64) {
+    /// keeps a discarded draft ten seconds for it). Refuses while another device is actively
+    /// sending or has scheduled the draft.
+    pub fn discard(&mut self, id: &str, now_ms: i64) -> Result<(), ElsewhereSend> {
+        if let Some(st @ (ElsewhereSend::Sending | ElsewhereSend::Scheduled { .. })) = self.sending_elsewhere(id).cloned() {
+            return Err(st);
+        }
         self.flush_discarded();
         if let Some(at) = self.drafts.iter().position(|d| d.id == id) {
             let d = self.drafts.remove(at);
+            let local_only = self.sending_elsewhere.contains_key(&d.id);
             if !d.engine {
                 self.write();
-            } else if !d.pending() && !self.saving.contains(&d.id) {
+            } else if !local_only && !d.pending() && !self.saving.contains(&d.id) {
                 self.queue.push((Command::DiscardDraft { id: d.id.clone(), revision: d.revision }, Ask::Discard));
             }
             // (A save in flight discards it once it has its revision.)
             self.discarded = Some((d, now_ms + UNDO_MS));
+            if local_only {
+                self.keep_words(false);
+            }
         }
+        Ok(())
     }
 
     fn flush_discarded(&mut self) {
         if let Some((d, _)) = self.discarded.take() {
             self.forget_files(&d.id);
+            self.sending_elsewhere.remove(&d.id);
         }
     }
 
     /// Undo a discard: the demo's at once; the engine's when it answers (`Happened::Back`).
     pub fn undo_discard(&mut self) -> Option<Draft> {
         let (d, _) = self.discarded.take()?;
-        // With a save still on its way the engine was never told to discard it.
-        if d.engine && !d.pending() && !self.saving.contains(&d.id) {
+        // With a save still on its way, or a draft whose server copy is already elsewhere, the
+        // engine was never told to discard it: restore it locally at once so Undo never loses it.
+        let local_only = self.sending_elsewhere.contains_key(&d.id);
+        if d.engine && !local_only && !d.pending() && !self.saving.contains(&d.id) {
             self.queue.push((Command::UndoDiscardDraft { id: d.id.clone(), revision: d.revision }, Ask::UndoDiscard));
             self.discarded = Some((d, i64::MAX));
             return None;
@@ -2998,6 +3455,8 @@ impl Outbox {
         self.drafts.push(d.clone());
         if !d.engine {
             self.write();
+        } else if local_only {
+            self.keep_words(false);
         }
         Some(d)
     }
@@ -3108,7 +3567,7 @@ impl Outbox {
             }
             return;
         }
-        if self.outgoing.iter().any(|o| o.engine == Some(s.id)) || !(matches!(s.state.as_str(), "held" | "submitting" | "uncertain" | "unconfirmed" | "scheduled" | "relayed") || (s.state == "rejected" && matches!(s.failure, Some(inbox_api::SendFailure::MaybeSentElsewhere { .. })))) || s.check_to.is_some() {
+        if self.drafts.iter().any(|x| x.id == s.draft.id) || self.outgoing.iter().any(|o| o.engine == Some(s.id)) || !(matches!(s.state.as_str(), "held" | "submitting" | "uncertain" | "unconfirmed" | "scheduled" | "relayed") || (s.state == "rejected" && matches!(s.failure, Some(inbox_api::SendFailure::MaybeSentElsewhere { .. })))) || s.check_to.is_some() {
             return;
         }
         let mut draft = from_engine(s.draft.clone(), None);
@@ -3167,10 +3626,16 @@ impl Outbox {
         }
     }
 
-    /// The drafts the engine hasn't made yet, as rows of Drafts: it can't list them itself.
+    /// The drafts the engine hasn't made yet (or that have unconfirmed local words while another
+    /// device took the draft), as rows of Drafts: the engine can't list them itself.
     pub fn waiting_rows(&self) -> Vec<inbox_api::DraftRow> {
         self.shown()
-            .filter(|d| d.engine && d.pending() && !d.is_empty())
+            .filter(|d| {
+                d.engine
+                    && !d.is_empty()
+                    && (d.pending()
+                        || (self.sending_elsewhere.contains_key(&d.id) && self.has_unconfirmed(d)))
+            })
             .map(|d| {
                 let f = &d.fields;
                 let text = f.body.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -3185,7 +3650,7 @@ impl Outbox {
                     subject: f.subject.clone(),
                     preview: text.chars().take(200).collect(),
                     date: 0,
-                    went: d.went,
+                    went: d.went || matches!(self.sending_elsewhere(&d.id), Some(ElsewhereSend::Gone | ElsewhereSend::Maybe)),
                 }
             })
             .collect()
@@ -3232,6 +3697,9 @@ impl Outbox {
     /// Send: the draft leaves the drafts for the hold at once; the engine's is sent once any
     /// save in flight has its revision.
     pub fn send(&mut self, id: &str, now_ms: i64) -> Option<u64> {
+        if self.sending_elsewhere.contains_key(id) {
+            return None;
+        }
         let at = self.drafts.iter().position(|d| d.id == id)?;
         let draft = self.drafts.remove(at);
         if !draft.engine {
@@ -3253,6 +3721,9 @@ impl Outbox {
     /// Send later: as Send, but the engine holds it until `at_ms` (`SendLater`). Only the
     /// engine's drafts (the demo has no outbox to keep it in).
     pub fn send_later(&mut self, id: &str, at_ms: i64, now_ms: i64) -> Option<u64> {
+        if self.sending_elsewhere.contains_key(id) {
+            return None;
+        }
         let at = self.drafts.iter().position(|d| d.id == id && d.engine)?;
         let draft = self.drafts.remove(at);
         self.seq += 1;
@@ -3332,6 +3803,16 @@ impl Outbox {
     /// The app is on another Mac's server than before: what's on its way stays with the one that has
     /// it, drafts go along, and what this one has is listed. Nothing is sent again by this.
     pub fn changed_server(&mut self, from: Option<&str>, mac: &str, to: &str) {
+        // Server-local submission IDs belong only to the server that minted them: detach any
+        // elsewhere-tracked draft into its own `went = true` draft saved onto the new Mac without
+        // ever carrying Mac A's send id.
+        self.subs.clear();
+        let elsewhere: Vec<String> = std::mem::take(&mut self.sending_elsewhere).into_keys().collect();
+        for id in elsewhere {
+            if let Some(d) = self.draft(&id).cloned() {
+                let _ = self.detach(d, true, true);
+            }
+        }
         if let Some(from) = from
             && self.on.is_empty()
         {
@@ -3537,8 +4018,9 @@ impl Outbox {
         self.outgoing.iter().filter(|o| o.waiting && o.draft.id == id).map(|o| o.id).collect()
     }
 
-    /// Undo within the hold: the draft as it was, now (the demo's, or one not handed to the
-    /// engine yet) or once the engine returns it (`Happened::Back`).
+    /// Undo: the draft as it was, now (the demo's, or one not handed to the engine yet) or once the
+    /// engine returns it (`Happened::Back`). The engine says whether it's too late: it takes one back for
+    /// as long as nothing of it has left, a little past the hold.
     pub fn undo_send(&mut self, id: u64, now_ms: i64) -> Option<Draft> {
         if self.elsewhere(id) {
             return None;
@@ -3574,8 +4056,17 @@ impl Outbox {
             }
             return None;
         }
-        // In the hold, or waiting after it and not yet handed over.
-        let at = self.outgoing.iter().position(|o| o.id == id && (matches!(o.state, SendState::Held { due_ms } if due_ms > now_ms) || matches!(o.state, SendState::Scheduled { .. }) || o.state == SendState::Waiting && !o.claimed))?;
+        // (An answer on its way has no draft to come back as.)
+        if self.is_answer(id) && self.outgoing.iter().any(|o| o.id == id && o.claimed) {
+            return None;
+        }
+        // In the hold, waiting after it, or on its way out. (The demo's goes as its hold ends.)
+        let takes = |o: &Outgoing| match o.state {
+            SendState::Held { due_ms } => o.draft.engine || due_ms > now_ms,
+            SendState::Scheduled { .. } | SendState::Waiting => true,
+            _ => false,
+        };
+        let at = self.outgoing.iter().position(|o| o.id == id && !o.undo && takes(o))?;
         let o = &mut self.outgoing[at];
         if !o.draft.engine || o.waiting {
             let o = self.outgoing.remove(at);
@@ -3809,6 +4300,12 @@ impl Outbox {
                 self.ask_to_begin(&local);
             }
             (Ask::Save { id } | Ask::Reread { id }, Err(Fault::Closed)) if self.comes_back => self.read_again(&id),
+            (Ask::Save { id }, Err(Fault::Provider(p))) if p.reason == "sentElsewhere" => {
+                self.record_elsewhere(&id, 0, ElsewhereSend::Gone, true, false);
+            }
+            (Ask::Save { id }, Err(Fault::Provider(p))) if p.reason == "draftSending" => {
+                self.record_elsewhere(&id, 0, ElsewhereSend::Sending, true, true);
+            }
             // (A draft that's gone answers as a storage fault.)
             (Ask::Save { id }, Err(Fault::Stale | Fault::Storage | Fault::Invalid)) if self.comes_back && !self.reread.contains(&id) => self.read_again(&id),
             (Ask::Files { id, token }, Err(Fault::Closed)) if self.comes_back => {
@@ -3818,6 +4315,12 @@ impl Outbox {
                 }
                 self.happened.push(Happened::FileRefused { id: id.clone(), token, fault: Fault::Closed });
                 self.read_again(&id);
+            }
+            (Ask::Reread { id }, Err(Fault::Provider(p))) if p.reason == "sentElsewhere" => {
+                self.record_elsewhere(&id, 0, ElsewhereSend::Gone, true, false);
+            }
+            (Ask::Reread { id }, Err(Fault::Provider(p))) if p.reason == "draftSending" => {
+                self.record_elsewhere(&id, 0, ElsewhereSend::Sending, true, true);
             }
             (Ask::Reread { id }, result) => {
                 self.saving.remove(&id);
@@ -3842,22 +4345,28 @@ impl Outbox {
             }
             (Ask::Gone { id }, result) => {
                 self.reread.remove(&id);
-                let gone = matches!(&result, Ok(Answer::DraftIds(ids)) if !ids.contains(&id));
-                let at = self.drafts.iter().position(|x| x.id == id);
-                match at.filter(|at| gone && !said_nothing(&self.drafts[*at].fields)) {
-                    // What's written here goes on as a new draft, with the files that can follow it.
-                    Some(at) => {
-                        self.again.remove(&id);
-                        let mut d = self.drafts.remove(at);
-                        self.forget_files(&id);
-                        d.server = inbox_api::DraftServer::Local;
-                        d.account_words = None;
-                        d.other = None;
-                        let from = (!d.fields.from.is_empty()).then(|| d.fields.from.clone());
-                        let draft = self.again(d, from);
-                        self.happened.push(Happened::Began { local: id, draft, again: true });
+                if self.sending_elsewhere.contains_key(&id) {
+                    self.settled(&id);
+                } else if self.gone_out.values().any(|(d, _)| d == &id) {
+                    self.record_elsewhere(&id, 0, ElsewhereSend::Gone, true, false);
+                } else {
+                    let gone = matches!(&result, Ok(Answer::DraftIds(ids)) if !ids.contains(&id));
+                    let at = self.drafts.iter().position(|x| x.id == id);
+                    match at.filter(|at| gone && !said_nothing(&self.drafts[*at].fields)) {
+                        // What's written here goes on as a new draft, with the files that can follow it.
+                        Some(at) => {
+                            self.again.remove(&id);
+                            let mut d = self.drafts.remove(at);
+                            self.forget_files(&id);
+                            d.server = inbox_api::DraftServer::Local;
+                            d.account_words = None;
+                            d.other = None;
+                            let from = (!d.fields.from.is_empty()).then(|| d.fields.from.clone());
+                            let draft = self.again(d, from);
+                            self.happened.push(Happened::Began { local: id, draft, again: true });
+                        }
+                        None => self.settled(&id),
                     }
-                    None => self.settled(&id),
                 }
             }
             (Ask::Send { out }, Err(Fault::Closed)) | (Ask::Unsure { out }, Err(Fault::Closed)) if self.comes_back => {
@@ -4317,7 +4826,28 @@ impl Outbox {
             }
             (Ask::Send { out }, result) => {
                 let f = result.err().unwrap_or(Fault::Invalid);
-                self.fail(out, why(&f));
+                let id = self.outgoing.iter().find(|o| o.id == out).map(|o| o.draft.id.clone());
+                if matches!(&f, Fault::Provider(p) if p.reason == "draftSending")
+                    && let Some(id) = id
+                {
+                    self.record_elsewhere(&id, 0, ElsewhereSend::Sending, true, true);
+                } else if matches!(&f, Fault::Provider(p) if p.reason == "sentElsewhere")
+                    && let Some(id) = id
+                {
+                    self.record_elsewhere(&id, 0, ElsewhereSend::Gone, true, false);
+                } else if f == Fault::Storage
+                    && let Some(id) = id
+                {
+                    if let Some((_, st)) = self.sending_elsewhere.get(&id).cloned() {
+                        self.record_elsewhere(&id, 0, st, true, false);
+                    } else if self.gone_out.values().any(|(d, _)| d == &id) {
+                        self.record_elsewhere(&id, 0, ElsewhereSend::Gone, true, false);
+                    } else {
+                        self.fail(out, why(&f));
+                    }
+                } else {
+                    self.fail(out, why(&f));
+                }
             }
             (Ask::TakeBack { out, replaced }, Ok(Answer::Draft(d))) => {
                 if let Some(at) = self.outgoing.iter().position(|o| o.id == out) {
@@ -4353,7 +4883,12 @@ impl Outbox {
             (Ask::Undo { out }, Ok(Answer::Draft(d))) => {
                 let Some(at) = self.outgoing.iter().position(|o| o.id == out) else { return };
                 let o = self.outgoing.remove(at);
+                if let Some(e) = o.engine {
+                    self.gone_out.remove(&e);
+                }
+                self.sending_elsewhere.remove(&d.id);
                 let back = from_engine(d, Some(&o.draft));
+                self.drafts.retain(|x| x.id != back.id);
                 self.drafts.push(back.clone());
                 if o.quiet {
                     self.happened.push(Happened::Note(crate::words::UNSCHEDULED.to_owned()));
@@ -4803,9 +5338,20 @@ impl Composer {
             known_domains,
             extra: self.extra_checks,
         });
-        pretends.chain(found)
-        .filter(|i| !matches!(i, crate::send_check::Issue::GreetingMismatch { greeted } if self.greets_fine.contains(&(greeted.to_lowercase(), whom(&to)))))
-        .collect()
+        let mut issues = Vec::new();
+        if matches!(
+            self.outbox.sending_elsewhere(&d.id),
+            Some(ElsewhereSend::Gone | ElsewhereSend::Maybe)
+        ) || d.went
+        {
+            issues.push(crate::send_check::Issue::MayHaveBeenSent);
+        }
+        issues.extend(
+            pretends
+                .chain(found)
+                .filter(|i| !matches!(i, crate::send_check::Issue::GreetingMismatch { greeted } if self.greets_fine.contains(&(greeted.to_lowercase(), whom(&to))))),
+        );
+        issues
     }
 
     /// Sent though the greeting was asked about: that's what the person calls them, so it isn't
@@ -5127,6 +5673,7 @@ impl Composer {
         cur.id = d.id.clone();
         cur.revision = d.revision;
         cur.mode = d.mode;
+        cur.went |= d.went;
         cur.thread = d.thread.clone().or(cur.thread.take());
         let f = &d.fields;
         // Once they chose who gets it, only they change that.
@@ -6198,7 +6745,7 @@ mod tests {
         o.drafts.push(d.clone());
         o.save(&mut d);
         let (_, save) = o.take_queue().into_iter().find(|(c, _)| matches!(c, Command::SaveDraftParts { .. })).unwrap();
-        o.discard("d1", 0);
+        o.discard("d1", 0).expect("discard");
         assert_eq!(o.undo_discard().map(|d| d.fields.body).as_deref(), Some("Words"));
         assert!(o.draft("d1").is_some());
         let mut saved = listed("held", serde_json::Value::Null).draft;
@@ -6213,7 +6760,7 @@ mod tests {
     fn one_discarded_before_its_draft_came_is_gone_there_too() {
         let mut o = Outbox::open(None);
         let (id, ask, made) = quick(&mut o, Mode::Reply, "Never mind");
-        o.discard(&id, 0);
+        o.discard(&id, 0).expect("discard");
         o.answer(ask, Ok(Answer::Draft(made.clone())), 100);
         let (save, ask) = o.take_queue().into_iter().find(|(c, _)| matches!(c, Command::SaveDraftParts { .. })).expect("its words first");
         let Command::SaveDraftParts { fields, .. } = save else { unreachable!() };
@@ -7305,6 +7852,21 @@ mod tests {
     }
 
     #[test]
+    fn an_invitations_answer_is_told_apart_as_its_account_is_removed() {
+        let mut o = Outbox::open(None);
+        o.adopt(&listed("held", serde_json::Value::Null), 500);
+        o.answers.insert(7, ("m1".into(), "Accepted"));
+        let (sending, _) = o.take_sending("a", 600);
+        assert_eq!(sending.iter().map(|s| (s.op, s.answer)).collect::<Vec<_>>(), [(Some(7), true)]);
+    }
+
+    #[test]
+    fn a_password_that_cant_be_read_is_no_refused_one() {
+        let said = failure_words(Some(&inbox_api::SendFailure::server(None, inbox_api::PASSWORD_UNREAD)));
+        assert_eq!(said, crate::mail::dir::sentence(Fault::Credentials));
+    }
+
+    #[test]
     fn a_send_still_being_looked_for_is_said_only_once_it_isnt_found() {
         let mut o = Outbox::open(None);
         o.adopt(&listed("uncertain", serde_json::Value::Null), 60_000);
@@ -7529,5 +8091,837 @@ mod tests {
         o.drafts[0] = draft("all", Mode::ReplyAll);
         assert!(o.draft_to_open(&t, Mode::Reply, |d| d.mode).is_none(), "R began with everybody in To");
         assert_eq!(o.draft_to_open(&t, Mode::ReplyAll, |d| d.mode).map(|d| d.id.as_str()), Some("all"));
+    }
+
+    #[test]
+    fn draft_elsewhere_three_states_held_undo_and_committed() {
+        let mut o = Outbox::open(None);
+        o.comes_back = true;
+        let held = listed("held", serde_json::Value::Null);
+        let mut d = from_engine(held.draft.clone(), None);
+        d.fields.body = "Hi Tom".into();
+        o.confirmed.insert("d1".into(), said(&d.fields));
+        o.drafts.push(d.clone());
+
+        // On its way out (`held`): quiet line, never closes or adopts into outgoing, blocks Send/save.
+        o.answer(Ask::Adopt, Ok(Answer::Submission(held)), 500);
+        assert_eq!(o.sending_elsewhere("d1"), Some(&ElsewhereSend::Sending));
+        assert!(o.outgoing.is_empty(), "must not take over another device's sending");
+        assert_eq!(o.draft("d1").map(|x| x.server.clone()), Some(inbox_api::DraftServer::Local));
+        assert!(o.send("d1", 500).is_none(), "must not send a draft held on another device");
+        // Typing while held stays in `drafts` without hitting SaveDraftParts.
+        d.fields.body = "Hi Tom — typing on Mac while held".into();
+        o.save(&mut d);
+        assert!(
+            !o.take_queue().iter().any(|(c, _)| matches!(c, Command::SaveDraftParts { .. } | Command::PutDraft { .. })),
+            "must not save or clone while held on another device"
+        );
+
+        // Undone on phone while typing on Mac (`canceled`): line clears, Mac typing stays intact,
+        // saves the unconfirmed words via SaveDraftParts, and does NOT call read_again / GetDraft.
+        let canceled = listed("canceled", serde_json::Value::Null);
+        o.answer(Ask::Adopt, Ok(Answer::Submission(canceled)), 600);
+        assert_eq!(o.sending_elsewhere("d1"), None);
+        assert_eq!(o.draft("d1").unwrap().fields.body, "Hi Tom — typing on Mac while held");
+        let after_cancel = o.take_queue();
+        assert!(
+            after_cancel.iter().any(|(c, _)| matches!(c, Command::SaveDraftParts { id, .. } if id == "d1")),
+            "must save unconfirmed words typed while held"
+        );
+        assert!(
+            !after_cancel.iter().any(|(c, _)| matches!(c, Command::GetDraft(_))),
+            "must not reread or overwrite on cancel"
+        );
+
+        // Gone (`accepted`): marks ElsewhereSend::Gone, does NOT emit Server(SentElsewhere) or close.
+        let committed = listed("accepted", serde_json::Value::Null);
+        o.answer(Ask::Adopt, Ok(Answer::Submission(committed)), 700);
+        assert_eq!(o.sending_elsewhere("d1"), Some(&ElsewhereSend::Gone));
+        assert!(!o.happened.iter().any(|h| matches!(h, Happened::Server(_, inbox_api::DraftServer::SentElsewhere))));
+        // Dirty draft is NOT dropped by `drop_if_clean`, while a clean draft IS dropped.
+        assert!(!o.drop_if_clean("d1"), "must keep closed draft with unconfirmed Mac words");
+        assert!(o.draft("d1").is_some());
+        // Confirmed "Send anyway" via `send_as_new` detaches from the gone id and queues a fresh send.
+        let out = o.send_as_new("d1", None, 800).expect("send_as_new");
+        assert!(o.outgoing.iter().any(|x| x.id == out && x.draft.id != "d1"));
+    }
+
+    #[test]
+    fn draft_elsewhere_send_later_then_canceled_and_refused_send() {
+        let mut o = Outbox::open(None);
+        o.comes_back = true;
+        let mut sched = listed("scheduled", serde_json::Value::Null);
+        sched.due_ms = 1_800_000_000_000;
+        let d = from_engine(sched.draft.clone(), None);
+        o.confirmed.insert("d1".into(), said(&d.fields));
+        o.drafts.push(d);
+
+        // Send later from phone: Scheduled, never adopts into outgoing, blocks Send/saves.
+        o.answer(Ask::Adopt, Ok(Answer::Submission(sched)), 500);
+        assert_eq!(o.sending_elsewhere("d1"), Some(&ElsewhereSend::Scheduled { due_ms: 1_800_000_000_000 }));
+        assert!(o.outgoing.is_empty());
+        assert!(o.send("d1", 500).is_none());
+
+        // Canceled Send later: line clears, no reread/overwrite.
+        let canceled = listed("canceled", serde_json::Value::Null);
+        o.answer(Ask::Adopt, Ok(Answer::Submission(canceled)), 600);
+        assert_eq!(o.sending_elsewhere("d1"), None);
+        assert!(o.take_queue().is_empty());
+
+        // Ordinary refused send (ServerSaidNo): line clears, draft stays Local.
+        let held = listed("held", serde_json::Value::Null);
+        o.answer(Ask::Adopt, Ok(Answer::Submission(held)), 700);
+        assert_eq!(o.sending_elsewhere("d1"), Some(&ElsewhereSend::Sending));
+        let refused = listed("rejected", serde_json::json!({ "ServerSaidNo": { "code": 550, "text": "no" } }));
+        o.answer(Ask::Adopt, Ok(Answer::Submission(refused)), 800);
+        assert_eq!(o.sending_elsewhere("d1"), None);
+
+        // Refused as MaybeSentElsewhere: marks ElsewhereSend::Maybe (in doubt, never "Already sent").
+        let sent_refused = listed("rejected", serde_json::json!({ "MaybeSentElsewhere": { "entry": null } }));
+        o.answer(Ask::Adopt, Ok(Answer::Submission(sent_refused)), 900);
+        assert_eq!(o.sending_elsewhere("d1"), Some(&ElsewhereSend::Maybe));
+    }
+
+    #[test]
+    fn simultaneous_send_with_extra_words_returns_draft_once_and_never_wedges() {
+        // Both press Send in the same second: Mac typed extra words, save_now() started an
+        // in-flight SaveDraftParts, and outbox.send() moved d1 to outgoing (`waiting: true`).
+        // Save gets `sentElsewhere` -> must clear `saving`, pull d1 out of `outgoing` (nothing
+        // wedged!), put d1 back into `drafts` ONCE with extra words intact, and never emit Failed.
+        let mut o = Outbox::open(None);
+        o.comes_back = true;
+        let mut d = from_engine(listed("accepted", serde_json::Value::Null).draft, None);
+        o.confirmed.insert("d1".into(), said(&d.fields));
+        d.fields.body = "Extra words typed right before Send.".into();
+        o.save(&mut d);
+        let (_, ask_save) = o.take_queue().into_iter().find(|(c, _)| matches!(c, Command::SaveDraftParts { .. })).expect("SaveDraftParts");
+        let _out = o.send("d1", 500).expect("send");
+        assert_eq!(o.outgoing.len(), 1);
+        assert!(o.drafts.is_empty());
+
+        let gone_fault = Fault::Provider(inbox_api::ProviderFailure::local(inbox_api::FailureKind::NotFound, "sentElsewhere"));
+        o.answer(ask_save, Err(gone_fault), 510);
+        assert!(o.outgoing.is_empty(), "send must not stay wedged in outgoing");
+        assert!(o.saving.is_empty(), "saving flag must be cleared");
+        assert_eq!(o.drafts.iter().filter(|x| x.id == "d1").count(), 1, "draft returned exactly once");
+        assert_eq!(o.draft("d1").unwrap().fields.body, "Extra words typed right before Send.");
+        assert_eq!(o.sending_elsewhere("d1"), Some(&ElsewhereSend::Gone));
+        assert!(!o.happened.iter().any(|h| matches!(h, Happened::Failed(..))));
+        assert!(o.happened.iter().any(|h| matches!(h, Happened::Back(b) if b.id == "d1" && b.fields.body == "Extra words typed right before Send.")));
+
+        // Direct SendDraft race (`draftSending`) also returns once without Failed.
+        let mut o2 = Outbox::open(None);
+        o2.comes_back = true;
+        let mut d2 = from_engine(listed("held", serde_json::Value::Null).draft, None);
+        d2.fields.body = "Mac words in direct Send race.".into();
+        o2.drafts.push(d2);
+        let _out2 = o2.send("d1", 500).expect("send");
+        let (_, ask_send) = o2.take_queue().into_iter().find(|(c, _)| matches!(c, Command::SendDraft { .. })).expect("SendDraft");
+        let sending_fault = Fault::Provider(inbox_api::ProviderFailure::local(inbox_api::FailureKind::NotFound, "draftSending"));
+        o2.answer(ask_send, Err(sending_fault), 500);
+        assert!(o2.outgoing.is_empty());
+        assert_eq!(o2.drafts.iter().filter(|x| x.id == "d1").count(), 1);
+        assert_eq!(o2.draft("d1").unwrap().fields.body, "Mac words in direct Send race.");
+        assert_eq!(o2.sending_elsewhere("d1"), Some(&ElsewhereSend::Sending));
+        assert!(!o2.happened.iter().any(|h| matches!(h, Happened::Failed(..))));
+    }
+
+    #[test]
+    fn typing_while_held_or_scheduled_elsewhere_survives_a_crash() {
+        let dir = std::env::temp_dir().join(format!(
+            "aplos-elsewhere-crash-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut o = Outbox::open(Some(&dir));
+        o.comes_back = true;
+        let mut sched = listed("scheduled", serde_json::Value::Null);
+        sched.due_ms = 1_800_000_000_000;
+        let mut d = from_engine(sched.draft.clone(), None);
+        o.confirmed.insert("d1".into(), said(&d.fields));
+        o.drafts.push(d.clone());
+        o.answer(Ask::Adopt, Ok(Answer::Submission(sched)), 500);
+        assert_eq!(o.sending_elsewhere("d1"), Some(&ElsewhereSend::Scheduled { due_ms: 1_800_000_000_000 }));
+
+        // User types on Mac while phone has it scheduled, then Mac crashes before any sync.
+        d.fields.body = "Hours of careful editing while scheduled on phone.".into();
+        o.save(&mut d);
+        drop(o);
+
+        // Relaunch from the same profile directory: crash recovery has the exact typed words.
+        let reloaded = Outbox::open(Some(&dir));
+        assert!(
+            reloaded.kept.iter().any(|k| k.draft.id == "d1" && k.draft.fields.body == "Hours of careful editing while scheduled on phone."),
+            "typing while scheduled/held elsewhere must survive a crash in compose-waiting.json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_words_survive_elsewhere_cancel_and_stay_in_crash_file_until_confirmed() {
+        let dir = profile("elsewhere-cancel-survive");
+        let mut o = Outbox::open(Some(&dir));
+        o.comes_back = true;
+        let held = listed("held", serde_json::Value::Null);
+        let mut d = from_engine(held.draft.clone(), None);
+        o.confirmed.insert("d1".into(), said(&d.fields));
+        o.drafts.push(d.clone());
+
+        // Phone holds d1, then user types extra words on Mac.
+        o.answer(Ask::Adopt, Ok(Answer::Submission(held.clone())), 500);
+        d.fields.body = "Extra words typed while phone held the send.".into();
+        o.save(&mut d);
+        let _ = o.take_queue();
+        let on_disk = || std::fs::read_to_string(dir.join(KEPT_FILE)).unwrap_or_default();
+        assert!(on_disk().contains("Extra words typed while phone held the send."));
+
+        // Phone cancels/undoes: Mac must queue SaveDraftParts and MUST NOT delete compose-waiting.json
+        // on tick() before the service confirms the save (nor after a transient save failure).
+        let canceled = listed("canceled", serde_json::Value::Null);
+        o.answer(Ask::Adopt, Ok(Answer::Submission(canceled)), 600);
+        assert_eq!(o.sending_elsewhere("d1"), None);
+        let queued = o.take_queue();
+        let save_ask = queued
+            .into_iter()
+            .find_map(|(c, a)| match c {
+                Command::SaveDraftParts { id, fields, .. } if id == "d1" && fields.body.contains("Extra words typed while phone held") => Some(a),
+                _ => None,
+            })
+            .expect("canceling elsewhere must queue SaveDraftParts for unconfirmed typed words");
+        o.tick(700);
+        assert!(
+            on_disk().contains("Extra words typed while phone held the send."),
+            "crash file must keep unconfirmed typed words across tick() until confirmed"
+        );
+        // Transient save failure: crash file still keeps the words!
+        o.answer(save_ask, Err(Fault::Offline), 750);
+        o.tick(800);
+        assert!(
+            on_disk().contains("Extra words typed while phone held the send."),
+            "crash file must keep unconfirmed typed words even if the save fails transiently"
+        );
+        // Once a save succeeds and confirms those exact words, the crash file clears cleanly.
+        let mut confirmed_draft = held.draft;
+        confirmed_draft.revision = 2;
+        confirmed_draft.fields.body = d.fields.body.clone();
+        o.answer(Ask::Save { id: "d1".into() }, Ok(Answer::Draft(confirmed_draft)), 900);
+        o.tick(950);
+        assert!(!on_disk().contains("Extra words typed while phone held the send."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elsewhere_send_states_do_not_call_in_flight_or_uncertain_already_sent() {
+        let mut o = Outbox::open(None);
+        o.comes_back = true;
+        let base = listed("held", serde_json::Value::Null);
+        let d = from_engine(base.draft.clone(), None);
+        o.confirmed.insert("d1".into(), said(&d.fields));
+        o.drafts.push(d);
+
+        for in_flight in ["submitting", "relayed"] {
+            o.answer(Ask::Adopt, Ok(Answer::Submission(listed(in_flight, serde_json::Value::Null))), 500);
+            assert_eq!(
+                o.sending_elsewhere("d1"),
+                Some(&ElsewhereSend::Sending),
+                "{in_flight} is still on its way, not Gone"
+            );
+        }
+        for uncertain in [
+            listed("uncertain", serde_json::Value::Null),
+            listed("unconfirmed", serde_json::Value::Null),
+            listed("rejected", serde_json::json!({ "MaybeSentElsewhere": { "entry": null } })),
+        ] {
+            o.answer(Ask::Adopt, Ok(Answer::Submission(uncertain)), 600);
+            assert_eq!(
+                o.sending_elsewhere("d1"),
+                Some(&ElsewhereSend::Maybe),
+                "uncertain/unconfirmed/MaybeSentElsewhere must map to Maybe, never Already sent"
+            );
+        }
+        o.answer(Ask::Adopt, Ok(Answer::Submission(listed("accepted", serde_json::Value::Null))), 700);
+        assert_eq!(o.sending_elsewhere("d1"), Some(&ElsewhereSend::Gone));
+    }
+
+    /// Restarting while another device holds/scheduled or has `Maybe` on `d1`
+    /// detaches this Mac's newer words into a draft of their own (new id, `went = true`, no
+    /// `sending_elsewhere`), leaving the other device's send standing cleanly by itself in
+    /// `outgoing` with zero duplicate ids or double-counting.
+    #[test]
+    fn crash_relaunch_while_scheduled_keeps_single_draft_without_cloning() {
+        for (name, state, failure, put_answer_sending) in [
+            ("elsewhere-crash-scheduled", "scheduled", serde_json::Value::Null, true),
+            ("elsewhere-crash-maybe", "rejected", serde_json::json!({ "MaybeSentElsewhere": { "entry": null } }), false),
+        ] {
+            let dir = profile(name);
+            let mut o = Outbox::open(Some(&dir));
+            o.comes_back = true;
+            let mut sub = listed(state, failure);
+            sub.id = 81;
+            sub.due_ms = 1_800_000_000_000;
+            sub.draft.fields.subject = format!("Subj {name}");
+            let mut d = from_engine(sub.draft.clone(), None);
+            o.confirmed.insert("d1".into(), said(&d.fields));
+            o.drafts.push(d.clone());
+            o.answer(Ask::Adopt, Ok(Answer::Submission(sub.clone())), 500);
+            d.fields.body = "Typed after phone acted on it.".into();
+            o.save(&mut d);
+            drop(o);
+
+            // Relaunch: ListOutgoing arrives BEFORE take_up and adopts the phone's send cleanly
+            // into `outgoing`, then take_up -> PutDraft detaches our newer words into a new id.
+            let mut n = Outbox::open(Some(&dir));
+            n.comes_back = true;
+            n.answer(Ask::ListOut, Ok(Answer::OutgoingList(vec![sub.clone()])), 550);
+            assert_eq!(n.outgoing.len(), 1, "phone send stands by itself in outgoing");
+            n.lists_none("a");
+            n.take_up(|_| true);
+            let put_ask = n
+                .take_queue()
+                .into_iter()
+                .find_map(|(c, a)| matches!(c, Command::PutDraft { ref id, .. } if id == "d1").then_some(a))
+                .expect("PutDraft for recovered d1");
+            if put_answer_sending {
+                let sending_fault = Fault::Provider(inbox_api::ProviderFailure::local(inbox_api::FailureKind::NotFound, "draftSending"));
+                n.answer(put_ask, Err(sending_fault), 600);
+            } else {
+                let mut gone = sub.draft.clone();
+                gone.server = inbox_api::DraftServer::SentElsewhere;
+                gone.other_version = None;
+                n.answer(put_ask, Ok(Answer::Draft(gone)), 600);
+            }
+
+            assert_eq!(n.outgoing.len(), 1, "{name}: phone send stays once in outgoing");
+            assert_eq!(n.drafts.len(), 1, "{name}: newer Mac words detached as one draft");
+            let detached = &n.drafts[0];
+            assert_ne!(detached.id, "d1", "{name}: detached draft must have a new id");
+            assert!(detached.went, "{name}: detached draft must have went=true");
+            assert_eq!(detached.fields.body, "Typed after phone acted on it.");
+            assert!(n.sending_elsewhere("d1").is_none() && n.sending_elsewhere(&detached.id).is_none());
+            // No double-counting in unsent_of/unsure_of.
+            assert_eq!(n.unsent_of("a"), usize::from(put_answer_sending), "{name}: unsent_of must not double-count");
+            assert_eq!(n.unsure_of("a").len(), usize::from(!put_answer_sending), "{name}: unsure_of must not double-count");
+            assert!(
+                n.take_queue().iter().any(|(c, _)| matches!(c, Command::BeginDraft { went: true, .. })),
+                "{name}: detached draft must queue BeginDraft with went=true"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn moving_elsewhere_draft_to_another_account_keeps_went_mark() {
+        let mut o = Outbox::open(None);
+        o.comes_back = true;
+        let committed = listed("accepted", serde_json::Value::Null);
+        let d = from_engine(committed.draft.clone(), None);
+        o.confirmed.insert("d1".into(), said(&d.fields));
+        o.drafts.push(d.clone());
+        o.answer(Ask::Adopt, Ok(Answer::Submission(committed)), 500);
+        assert_eq!(o.sending_elsewhere("d1"), Some(&ElsewhereSend::Gone));
+        let _ = o.take_queue();
+
+        // Change From to another account ("b"): must preserve went=true so Send still asks.
+        let moved = o.moved(d, "b", "me@b.example".into());
+        assert!(moved.went, "moving an elsewhere-sent draft to another account must keep went=true");
+        assert!(o.sending_elsewhere("d1").is_none(), "old sending_elsewhere entry must be cleared");
+        let queued = o.take_queue();
+        assert!(
+            queued.iter().any(|(c, _)| matches!(c, Command::BeginDraft { account, went: true, .. } if account == "b")),
+            "BeginDraft for moved draft must carry went=true"
+        );
+    }
+
+    #[test]
+    fn send_as_new_drops_went_only_draft_and_discards_held_maybe_send() {
+        // (a) Draft that only carries d.went=true (not in sending_elsewhere): send_as_new must
+        // discard the old engine draft via drop_draft and begin a fresh one with went=false.
+        let mut o = Outbox::open(None);
+        o.comes_back = true;
+        let mut d = draft("d-went", Mode::New);
+        d.revision = 3;
+        d.went = true;
+        d.fields.to = vec!["bob@example.test".into()];
+        d.fields.body = "Body".into();
+        o.drafts.push(d);
+
+        let out = o.send_as_new("d-went", None, 500).expect("send_as_new");
+        let q = o.take_queue();
+        assert!(
+            q.iter().any(|(c, _)| matches!(c, Command::DiscardDraft { id, revision: 3 } if id == "d-went")),
+            "went-only draft must be discarded via drop_draft so it is not left in Drafts twice"
+        );
+        assert!(
+            q.iter().any(|(c, _)| matches!(c, Command::BeginDraft { went: false, .. })),
+            "fresh confirmed send must carry went=false so engine does not ask again"
+        );
+        assert!(o.outgoing.iter().any(|x| x.id == out && !x.draft.went));
+
+        // (b) Draft in ElsewhereSend::Maybe with a submission id: send_as_new must also queue
+        // DiscardHeldSend(sid) so the old question does not return with its own Send anyway.
+        let mut o2 = Outbox::open(None);
+        o2.comes_back = true;
+        let mut maybe = listed("rejected", serde_json::json!({ "MaybeSentElsewhere": { "entry": null } }));
+        maybe.id = 42;
+        let d2 = from_engine(maybe.draft.clone(), None);
+        o2.confirmed.insert("d1".into(), said(&d2.fields));
+        o2.drafts.push(d2);
+        o2.answer(Ask::Adopt, Ok(Answer::Submission(maybe)), 500);
+        assert_eq!(o2.sending_elsewhere("d1"), Some(&ElsewhereSend::Maybe));
+        let _ = o2.take_queue();
+
+        let _out2 = o2.send_as_new("d1", None, 600).expect("send_as_new maybe");
+        let q2 = o2.take_queue();
+        assert!(
+            q2.iter().any(|(c, _)| matches!(c, Command::DiscardHeldSend(42))),
+            "send_as_new on Maybe must queue DiscardHeldSend(42)"
+        );
+        assert!(
+            !q2.iter().any(|(c, _)| matches!(c, Command::DiscardDraft { id, .. } if id == "d1")),
+            "draft already in sending_elsewhere must not also queue DiscardDraft"
+        );
+    }
+
+    /// Switching Macs detaches any elsewhere-tracked draft into a new `went = true`
+    /// draft saved on Mac B (never emitting Mac A's DiscardHeldSend and never losing words on quit).
+    #[test]
+    fn changed_server_clears_sending_elsewhere_so_send_anyway_never_cancels_wrong_macs_mail() {
+        let dir = profile("changed-server-detach");
+        let mut o = Outbox::open(Some(&dir));
+        o.comes_back = true;
+        o.on = "mac-a".into();
+        let mut maybe = listed("rejected", serde_json::json!({ "MaybeSentElsewhere": { "entry": null } }));
+        maybe.id = 42;
+        let mut d = from_engine(maybe.draft.clone(), None);
+        o.confirmed.insert("d1".into(), said(&d.fields));
+        o.drafts.push(d.clone());
+        o.answer(Ask::Adopt, Ok(Answer::Submission(maybe)), 500);
+        assert_eq!(o.sending_elsewhere("d1"), Some(&ElsewhereSend::Maybe));
+        d.fields.body = "Newer Mac words before switching Macs".into();
+        o.save(&mut d);
+        let _ = o.take_queue();
+
+        // Switch window from Mac A to Mac B: detaches into a new draft with went=true and queues
+        // BeginDraft { went: true } (never carrying Mac A's submission id 42).
+        o.changed_server(Some("mac-a"), "Mac A", "mac-b");
+        assert!(o.sending_elsewhere("d1").is_none());
+        assert_eq!(o.drafts.len(), 1);
+        let detached = o.drafts[0].clone();
+        assert_ne!(detached.id, "d1", "changed_server must detach into a new draft id");
+        assert!(detached.went, "detached draft must keep went=true so Send asks on Mac B");
+        assert_eq!(detached.fields.body, "Newer Mac words before switching Macs");
+        // Must stay visible in Drafts (`waiting_rows`) and survive quit (`keep_words(true)`).
+        assert_eq!(o.waiting_rows().len(), 1);
+        assert!(o.keep_words(true) && dir.join(KEPT_FILE).is_file(), "detached draft must be persisted on quit");
+        let q = o.take_queue();
+        assert!(q.iter().any(|(c, _)| matches!(c, Command::BeginDraft { went: true, .. })));
+        assert!(!q.iter().any(|(c, _)| matches!(c, Command::DiscardHeldSend(42))));
+
+        // Confirm "Send anyway" on Mac B: must NEVER send DiscardHeldSend(42) to Mac B!
+        let _out = o.send_as_new(&detached.id, None, 900).expect("send_as_new on Mac B");
+        let q2 = o.take_queue();
+        assert!(
+            !q2.iter().any(|(c, _)| matches!(c, Command::DiscardHeldSend(42))),
+            "Send anyway on Mac B must NEVER emit Mac A's DiscardHeldSend(42)"
+        );
+
+        // Also test the exact restart-then-changed_server sequence:
+        // after restarting from `compose-waiting.json`, `heard_back` detaches into a pending
+        // `went = true` draft; switching Mac A -> Mac B keeps it in `waiting_rows` and on disk.
+        let dir2 = profile("changed-server-after-restart");
+        let mut s1 = Outbox::open(Some(&dir2));
+        s1.comes_back = true;
+        let mut accepted = listed("accepted", serde_json::Value::Null);
+        accepted.id = 43;
+        accepted.draft.id = "d-re".into();
+        let mut dr = from_engine(accepted.draft.clone(), None);
+        s1.confirmed.insert("d-re".into(), said(&dr.fields));
+        s1.drafts.push(dr.clone());
+        s1.answer(Ask::Adopt, Ok(Answer::Submission(accepted.clone())), 500);
+        dr.fields.body = "Typed on Mac A before restart and switch".into();
+        s1.save(&mut dr);
+        drop(s1);
+
+        let mut s2 = Outbox::open(Some(&dir2));
+        s2.comes_back = true;
+        s2.on = "mac-a".into();
+        s2.answer(Ask::ListOut, Ok(Answer::OutgoingList(vec![accepted.clone()])), 600);
+        s2.lists_none("a");
+        s2.take_up(|_| true);
+        let put_ask = s2
+            .take_queue()
+            .into_iter()
+            .find_map(|(c, a)| matches!(c, Command::PutDraft { ref id, .. } if id == "d-re").then_some(a))
+            .expect("PutDraft for d-re");
+        let mut gone = accepted.draft.clone();
+        gone.server = inbox_api::DraftServer::SentElsewhere;
+        gone.other_version = None;
+        s2.answer(put_ask, Ok(Answer::Draft(gone)), 650);
+        s2.changed_server(Some("mac-a"), "Mac A", "mac-b");
+        assert_eq!(s2.waiting_rows().len(), 1, "restart + changed_server must keep detached draft in waiting_rows");
+        assert!(s2.waiting_rows()[0].went);
+        assert!(s2.keep_words(true) && dir2.join(KEPT_FILE).is_file(), "restart + changed_server must keep crash file on quit");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn changed_server_marks_scheduled_and_sending_elsewhere_went() {
+        let mut o = Outbox::open(None);
+        o.comes_back = true;
+        o.on = "mac-a".into();
+        for (id, sid, state, subj) in [("d-sched", 51, "scheduled", "Sched subj"), ("d-held", 52, "held", "Held subj")] {
+            let mut s = listed(state, serde_json::Value::Null);
+            s.id = sid;
+            s.due_ms = 1_900_000_000_000;
+            s.draft.id = id.into();
+            s.draft.fields.subject = subj.into();
+            let d = from_engine(s.draft.clone(), None);
+            o.confirmed.insert(id.into(), said(&d.fields));
+            o.drafts.push(d);
+            o.answer(Ask::Adopt, Ok(Answer::Submission(s)), 500);
+        }
+        assert_eq!(o.sending_elsewhere("d-sched"), Some(&ElsewhereSend::Scheduled { due_ms: 1_900_000_000_000 }));
+        assert_eq!(o.sending_elsewhere("d-held"), Some(&ElsewhereSend::Sending));
+
+        o.changed_server(Some("mac-a"), "Mac A", "mac-b");
+        assert!(o.sending_elsewhere("d-sched").is_none() && o.sending_elsewhere("d-held").is_none());
+        assert_eq!(o.drafts.len(), 2);
+        for subj in ["Sched subj", "Held subj"] {
+            let d = o.drafts.iter().find(|d| d.fields.subject == subj).expect("detached draft");
+            assert!(d.pending(), "{subj} must detach into a new draft");
+            assert!(d.went, "{subj} held/scheduled on Mac A must have went=true on Mac B");
+        }
+    }
+
+    #[test]
+    fn unsent_of_and_take_sending_include_elsewhere_scheduled_held_and_maybe_drafts() {
+        let mut o = Outbox::open(None);
+        o.comes_back = true;
+        let make = |id: &str, sid: i64, state: &str, due_ms: i64, failure: serde_json::Value, body: &str| {
+            let mut s = listed(state, failure);
+            s.id = sid;
+            s.due_ms = due_ms;
+            s.draft.id = id.into();
+            s.draft.fields.subject = format!("Subj {id}");
+            s.draft.fields.body = body.into();
+            s
+        };
+        let sched = make("d-sched", 21, "scheduled", 1_900_000_000_000, serde_json::Value::Null, "Base");
+        let held = make("d-held", 22, "held", 10_000, serde_json::Value::Null, "Held");
+        let maybe = make("d-maybe", 23, "rejected", 0, serde_json::json!({ "MaybeSentElsewhere": { "entry": null } }), "Maybe");
+        let gone = make("d-gone", 24, "accepted", 0, serde_json::Value::Null, "Gone");
+
+        for s in [&sched, &held, &maybe, &gone] {
+            let d = from_engine(s.draft.clone(), None);
+            o.confirmed.insert(d.id.clone(), said(&d.fields));
+            o.drafts.push(d);
+            o.answer(Ask::Adopt, Ok(Answer::Submission(s.clone())), 500);
+        }
+        // User typed unconfirmed local edits on d-sched while phone had it scheduled.
+        let mut edited = o.draft("d-sched").unwrap().clone();
+        edited.fields.body = "Local edits on scheduled".into();
+        o.save(&mut edited);
+
+        // Other device's sends aren't counted in unsent_of (no double-counting with outgoing);
+        // non-verbatim elsewhere drafts are named in unsure_of and detached with went=true on removal.
+        assert_eq!(o.unsent_of("a"), 0);
+        let mut unsure = o.unsure_of("a");
+        unsure.sort();
+        assert_eq!(unsure, vec!["Subj d-held", "Subj d-maybe", "Subj d-sched"]);
+
+        let (sending, left) = o.take_sending("a", 500);
+        assert!(left.is_empty());
+        assert_eq!(sending.len(), 3, "clean verbatim Gone is dropped; other 3 detach");
+        let s_sched = sending.iter().find(|s| s.draft.fields.subject == "Subj d-sched").expect("detached sched");
+        assert_eq!(s_sched.op, Some(21), "future scheduled send with known id is still taken back by the engine");
+        assert!(!s_sched.may_have_begun && !s_sched.draft.went, "future scheduled send does not falsely count as went");
+        assert!(s_sched.draft.pending());
+        assert_eq!(s_sched.draft.fields.body, "Local edits on scheduled");
+        for (subj, body) in [("Subj d-held", "Held"), ("Subj d-maybe", "Maybe")] {
+            let s = sending.iter().find(|s| s.draft.fields.subject == subj).expect("detached sending");
+            assert!(s.op.is_none(), "{subj}: detached draft must never carry other device's sid");
+            assert!(s.may_have_begun && s.draft.went, "{subj}: detached draft must carry went=true");
+            assert!(s.draft.pending(), "{subj}: detached draft must have a new pending id");
+            assert_eq!(s.draft.fields.body, body);
+        }
+        assert!(!sending.iter().any(|s| s.draft.fields.subject == "Subj d-gone"));
+    }
+
+    #[test]
+    fn outbox_discard_guards_sending_elsewhere_and_undo_restores_local_words() {
+        let mut o = Outbox::open(None);
+        o.comes_back = true;
+
+        // 1. Outbox::discard itself refuses Sending and Scheduled drafts.
+        for (id, state) in [("d-sched", "scheduled"), ("d-held", "held")] {
+            let mut s = listed(state, serde_json::Value::Null);
+            s.draft.id = id.into();
+            let d = from_engine(s.draft.clone(), None);
+            o.confirmed.insert(id.into(), said(&d.fields));
+            o.drafts.push(d);
+            o.answer(Ask::Adopt, Ok(Answer::Submission(s)), 500);
+            let _ = o.take_queue();
+
+            let _ = o.discard(id, 600);
+            assert!(o.draft(id).is_some(), "Outbox::discard must refuse {state} elsewhere draft");
+            assert!(
+                !o.take_queue().iter().any(|(c, _)| matches!(c, Command::DiscardDraft { .. })),
+                "refused discard must not send DiscardDraft"
+            );
+        }
+
+        // 2. Discarding a Gone/Maybe draft with unconfirmed Mac words is local-only: no DiscardDraft,
+        //    and undo_discard restores the words immediately without sending UndoDiscardDraft.
+        let mut gone = listed("accepted", serde_json::Value::Null);
+        gone.draft.id = "d-gone".into();
+        let mut d = from_engine(gone.draft.clone(), None);
+        o.confirmed.insert("d-gone".into(), said(&d.fields));
+        o.drafts.push(d.clone());
+        o.answer(Ask::Adopt, Ok(Answer::Submission(gone)), 500);
+        d.fields.body = "Keep my words after undo".into();
+        o.save(&mut d);
+        let _ = o.take_queue();
+
+        let _ = o.discard("d-gone", 700);
+        assert!(o.draft("d-gone").is_none());
+        assert!(
+            !o.take_queue().iter().any(|(c, _)| matches!(c, Command::DiscardDraft { .. })),
+            "discarding an elsewhere-sent draft must not send DiscardDraft"
+        );
+        let restored = o.undo_discard().expect("undo_discard must restore local-only elsewhere draft immediately");
+        assert_eq!(restored.id, "d-gone");
+        assert_eq!(restored.fields.body, "Keep my words after undo");
+        assert_eq!(o.draft("d-gone").map(|x| x.fields.body.as_str()), Some("Keep my words after undo"));
+        assert_eq!(o.sending_elsewhere("d-gone"), Some(&ElsewhereSend::Gone));
+        assert!(
+            !o.take_queue().iter().any(|(c, _)| matches!(c, Command::UndoDiscardDraft { .. })),
+            "undo_discard of elsewhere-sent draft must never send UndoDiscardDraft"
+        );
+    }
+
+    /// Walk Step 21 with two restarts: newer words typed after another device sent an open draft
+    /// detach on restart 1 into a `went = true` draft of their own (full fields in `waiting_rows`,
+    /// saved to the engine as a real draft with `went = true`), and survive restart 2 intact —
+    /// both when saved to the engine AND if the app closes again before `BeginDraft` answers.
+    #[test]
+    fn reopen_elsewhere_sent_draft_from_crash_file_keeps_fields_row_and_guard() {
+        let dir = profile("elsewhere-sent-reopen");
+        let mut o = Outbox::open(Some(&dir));
+        o.comes_back = true;
+        let mut accepted = listed("accepted", serde_json::Value::Null);
+        accepted.id = 77;
+        accepted.draft.id = "d21".into();
+        accepted.draft.fields.to = vec!["ben@mail.test".into()];
+        accepted.draft.fields.subject = "Draft fresh 21".into();
+        accepted.draft.fields.body = "Original text".into();
+
+        let mut d = from_engine(accepted.draft.clone(), None);
+        o.confirmed.insert("d21".into(), said(&d.fields));
+        o.drafts.push(d.clone());
+        o.answer(Ask::Adopt, Ok(Answer::Submission(accepted.clone())), 500);
+        assert_eq!(o.sending_elsewhere("d21"), Some(&ElsewhereSend::Gone));
+
+        // User types newer words after another device sent the draft, then closes the app.
+        d.fields.body = "Original text IMPORTANT NEWER WORDS".into();
+        o.save(&mut d);
+        assert!(dir.join(KEPT_FILE).is_file(), "compose-waiting.json must be written");
+        drop(o);
+
+        // Restart 1: ListOutgoing has the accepted send, ListDrafts is empty, PutDraft answers SentElsewhere.
+        let mut n = Outbox::open(Some(&dir));
+        n.comes_back = true;
+        n.answer(Ask::ListOut, Ok(Answer::OutgoingList(vec![accepted.clone()])), 600);
+        n.lists_none("a");
+        assert_eq!(n.take_up(|_| true), (true, false));
+        let put_ask = n
+            .take_queue()
+            .into_iter()
+            .find_map(|(c, a)| matches!(c, Command::PutDraft { ref id, .. } if id == "d21").then_some(a))
+            .expect("PutDraft for d21");
+        let mut gone = accepted.draft.clone();
+        gone.server = inbox_api::DraftServer::SentElsewhere;
+        gone.other_version = None;
+        n.answer(put_ask, Ok(Answer::Draft(gone)), 650);
+
+        // 1. Detached immediately with new id, went=true, no sending_elsewhere, and full waiting_rows.
+        assert!(n.draft("d21").is_none() && n.sending_elsewhere("d21").is_none());
+        let rows = n.waiting_rows();
+        assert_eq!(rows.len(), 1, "detached draft must appear in waiting_rows with all fields");
+        assert_eq!(rows[0].to, vec!["ben@mail.test".to_owned()]);
+        assert_eq!(rows[0].subject, "Draft fresh 21");
+        assert_eq!(rows[0].preview, "Original text IMPORTANT NEWER WORDS");
+        assert!(rows[0].went, "Drafts row must keep May have been sent mark");
+
+        // 2. Restart 2A (before BeginDraft answered): crash file preserves pending detached draft.
+        assert!(n.keep_words(true));
+        {
+            let mut n2a = Outbox::open(Some(&dir));
+            n2a.comes_back = true;
+            n2a.answer(Ask::ListOut, Ok(Answer::OutgoingList(vec![accepted.clone()])), 700);
+            n2a.lists_none("a");
+            assert_eq!(n2a.take_up(|_| true), (true, false));
+            let rows2 = n2a.waiting_rows();
+            assert_eq!(rows2.len(), 1);
+            assert_eq!(rows2[0].to, vec!["ben@mail.test".to_owned()]);
+            assert_eq!(rows2[0].subject, "Draft fresh 21");
+            assert_eq!(rows2[0].preview, "Original text IMPORTANT NEWER WORDS");
+            assert!(rows2[0].went);
+            assert!(n2a.drafts[0].went && n2a.sending_elsewhere(&n2a.drafts[0].id).is_none());
+        }
+
+        // 3. Complete BeginDraft -> SaveDraftParts on Restart 1, then Restart 2B from engine draft.
+        let begin_ask = n
+            .take_queue()
+            .into_iter()
+            .find_map(|(c, a)| matches!(c, Command::BeginDraft { went: true, .. }).then_some(a))
+            .expect("detached draft must queue BeginDraft { went: true }");
+        let mut engine_new = accepted.draft.clone();
+        engine_new.id = "d21-detached".into();
+        engine_new.went = Some(String::new());
+        engine_new.fields = inbox_api::DraftFields::default();
+        n.answer(begin_ask, Ok(Answer::Draft(engine_new.clone())), 750);
+        let (save_fields, save_ask) = n
+            .take_queue()
+            .into_iter()
+            .find_map(|(c, a)| match c {
+                Command::SaveDraftParts { id, fields, .. } if id == "d21-detached" => Some((fields, a)),
+                _ => None,
+            })
+            .expect("SaveDraftParts must save all fields onto detached engine draft");
+        assert_eq!(save_fields.to, vec!["ben@mail.test".to_owned()]);
+        assert_eq!(save_fields.subject, "Draft fresh 21");
+        assert_eq!(save_fields.body, "Original text IMPORTANT NEWER WORDS");
+        engine_new.fields = save_fields;
+        engine_new.revision = 2;
+        n.answer(save_ask, Ok(Answer::Draft(engine_new.clone())), 800);
+        assert!(n.keep_words(true));
+        assert!(!dir.join(KEPT_FILE).exists(), "confirmed detached draft clears compose-waiting.json");
+        drop(n);
+
+        // Restart 2B: engine lists `d21-detached` directly with all fields and `went: true`.
+        let n2b = next_start(&dir, Some(engine_new));
+        let final_d = n2b.draft("d21-detached").expect("d21-detached listed on 2nd restart");
+        assert!(final_d.went, "2nd restart keeps went=true so Send asks first");
+        assert_eq!(final_d.fields.to, vec!["ben@mail.test".to_owned()]);
+        assert_eq!(final_d.fields.subject, "Draft fresh 21");
+        assert_eq!(final_d.fields.body, "Original text IMPORTANT NEWER WORDS");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_crash_file_without_elsewhere_still_marks_went_when_service_says_sent() {
+        let dir = profile("elsewhere-sent-older-file");
+        let mut accepted = listed("accepted", serde_json::Value::Null);
+        accepted.id = 78;
+        accepted.draft.id = "d21-old".into();
+        accepted.draft.fields.to = vec!["ben@mail.test".into()];
+        accepted.draft.fields.subject = "Draft fresh 21".into();
+        accepted.draft.fields.body = "Original text".into();
+
+        // Simulate an older `compose-waiting.json` written before `elsewhere` existed (and `went: false`).
+        let mut old_draft = from_engine(accepted.draft.clone(), None);
+        old_draft.went = false;
+        old_draft.fields.body = "Original text IMPORTANT NEWER WORDS".into();
+        let legacy = serde_json::json!([{
+            "draft": old_draft,
+            "sent": false,
+            "begun": null,
+            "known": [],
+            "why": null
+        }]);
+        std::fs::write(dir.join(KEPT_FILE), serde_json::to_vec(&legacy).unwrap()).expect("write legacy kept");
+
+        // Reopen: ListOutgoing has the accepted send (so `gone_out` is non-empty!), ListDrafts is empty.
+        let mut n = Outbox::open(Some(&dir));
+        n.comes_back = true;
+        n.answer(Ask::ListOut, Ok(Answer::OutgoingList(vec![accepted.clone()])), 600);
+        n.lists_none("a");
+        n.take_up(|_| true);
+        let put_ask = n
+            .take_queue()
+            .into_iter()
+            .find_map(|(c, a)| matches!(c, Command::PutDraft { ref id, .. } if id == "d21-old").then_some(a))
+            .expect("PutDraft for legacy crash file");
+        let mut gone = accepted.draft.clone();
+        gone.server = inbox_api::DraftServer::SentElsewhere;
+        gone.other_version = None;
+        n.answer(put_ask, Ok(Answer::Draft(gone)), 700);
+
+        let recovered = n.kept().next().expect("recovered draft");
+        assert!(
+            recovered.went,
+            "older crash file without `elsewhere` must still be marked went=true when service says SentElsewhere"
+        );
+        assert!(
+            n.take_queue().iter().any(|(c, _)| matches!(c, Command::BeginDraft { went: true, .. })),
+            "BeginDraft for legacy SentElsewhere recovery must carry went=true, never fresh"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_file_with_legacy_elsewhere_field_is_read_and_detaches_with_went() {
+        for (name, elsewhere_json, put_answer_sending) in [
+            ("legacy-elsewhere-gone", serde_json::json!("Gone"), false),
+            ("legacy-elsewhere-scheduled", serde_json::json!({ "Scheduled": { "due_ms": 1_800_000_000_000_i64 } }), true),
+        ] {
+            let dir = profile(name);
+            let mut sub = listed(if put_answer_sending { "scheduled" } else { "accepted" }, serde_json::Value::Null);
+            sub.id = 79;
+            sub.draft.id = "d21-with-elsewhere".into();
+            sub.draft.fields.to = vec!["ben@mail.test".into()];
+            sub.draft.fields.subject = format!("Legacy {name}");
+            sub.draft.fields.body = "Original text".into();
+
+            // Simulate a crash file written by the previous build that included `Kept.elsewhere`
+            // (and even `went: false`, as Scheduled/Sending wrote before).
+            let mut old_draft = from_engine(sub.draft.clone(), None);
+            old_draft.went = false;
+            old_draft.fields.body = "Original text PLUS NEWER MAC WORDS".into();
+            let prev = serde_json::json!([{
+                "draft": old_draft,
+                "sent": false,
+                "begun": null,
+                "known": [],
+                "why": null,
+                "elsewhere": elsewhere_json
+            }]);
+            std::fs::write(dir.join(KEPT_FILE), serde_json::to_vec(&prev).unwrap()).expect("write prev kept");
+
+            let mut n = Outbox::open(Some(&dir));
+            n.comes_back = true;
+            n.answer(Ask::ListOut, Ok(Answer::OutgoingList(vec![sub.clone()])), 600);
+            n.lists_none("a");
+            assert_eq!(n.take_up(|_| true), (true, false), "{name}: unknown `elsewhere` field must be ignored and draft recovered");
+            let put_ask = n
+                .take_queue()
+                .into_iter()
+                .find_map(|(c, a)| matches!(c, Command::PutDraft { ref id, .. } if id == "d21-with-elsewhere").then_some(a))
+                .expect("PutDraft for legacy crash file with elsewhere field");
+            if put_answer_sending {
+                let sending_fault = Fault::Provider(inbox_api::ProviderFailure::local(inbox_api::FailureKind::NotFound, "draftSending"));
+                n.answer(put_ask, Err(sending_fault), 700);
+            } else {
+                let mut gone = sub.draft.clone();
+                gone.server = inbox_api::DraftServer::SentElsewhere;
+                gone.other_version = None;
+                n.answer(put_ask, Ok(Answer::Draft(gone)), 700);
+            }
+
+            assert!(n.draft("d21-with-elsewhere").is_none());
+            assert!(n.sending_elsewhere("d21-with-elsewhere").is_none());
+            assert_eq!(n.drafts.len(), 1);
+            let detached = &n.drafts[0];
+            assert_ne!(detached.id, "d21-with-elsewhere");
+            assert!(detached.went, "{name}: must detach with went=true so Send asks first");
+            assert_eq!(detached.fields.body, "Original text PLUS NEWER MAC WORDS");
+            assert!(
+                n.take_queue().iter().any(|(c, _)| matches!(c, Command::BeginDraft { went: true, .. })),
+                "{name}: must queue BeginDraft with went=true"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

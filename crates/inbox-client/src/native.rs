@@ -904,11 +904,11 @@ async fn open_warm(attempt: Attempt, deadline: tokio::time::Instant) -> Option<(
             _ => return None,
         };
         match serde_json::from_str::<ServerMessage>(frame.as_str()) {
-            Ok(ServerMessage::Hello { protocol, version, server, .. }) => {
+            Ok(ServerMessage::Hello { protocol, version, server, local, .. }) => {
                 if protocol != PROTOCOL {
                     return None;
                 }
-                service = Some(Service { protocol, version, server });
+                service = Some(Service { protocol, version, server, local });
             }
             Ok(ServerMessage::Ready) => return service.map(|service| (Box::new(socket), service)),
             Ok(ServerMessage::StartupFailed { .. } | ServerMessage::Stopped) => return None,

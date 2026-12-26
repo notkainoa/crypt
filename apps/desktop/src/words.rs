@@ -518,6 +518,14 @@ pub const NOT_SENT_YET: &str = "Not sent yet. It's waiting in Sent, under On its
 /// would be only if it went.)
 pub const SENDING_UNSURE: &str = "Aplos Mail couldn't confirm this was sent. It's in Drafts, where you can check again.";
 
+/// Another device is sending this draft right now (still in its undo hold or waiting to go).
+pub const DRAFT_SENDING_ELSEWHERE: &str = "Being sent from another device.";
+/// Another device planned this draft with Send later.
+pub fn draft_scheduled_elsewhere(when: &str) -> String {
+    fill("Planned for {when} from another device.", &[("when", when)])
+}
+/// Another device already sent this draft while it stayed open here.
+pub const DRAFT_ALREADY_SENT_ELSEWHERE: &str = "Already sent from another device.";
 /// The account's copy was sent elsewhere: the composer closes on it (round 15).
 pub const SENT_ELSEWHERE: &str = "This was already sent from another device or app.";
 /// … and what was written here after that is kept as a new draft.
@@ -584,8 +592,8 @@ pub const READ_ONLY: &str = "Aplos Mail can read this account's mail but not cha
 pub fn inbox_refused(account: &str) -> String {
     fill("The server won't open the inbox of {account}. Try again, or ask your mail provider about it.", &[("account", account)])
 }
-/// An empty folder the server won't open.
-pub const FOLDER_REFUSED: &str = "The server won't open this folder, so new mail may be missing here.";
+/// An empty folder that isn't updating.
+pub const FOLDER_REFUSED: &str = "This folder isn't updating, so new mail may be missing here.";
 /// Over the inbox while no AI sorts it, until it's read.
 pub const SORTED_HERE: &str = concat!("Your mail is sorted on ", mac!(), " by simple rules, without AI. None of it is sent anywhere for that.");
 /// The way from there to Settings › AI.
@@ -616,14 +624,14 @@ pub fn sorted_again(s: &inbox_api::SortedAgain) -> Option<String> {
 }
 
 /// One with mail in it, at its row in the sidebar.
-pub const NOT_UPDATING: &str = "Not updating. The server won't open this folder.";
+pub const NOT_UPDATING: &str = "This folder isn't updating.";
 /// What stands at that row, in place of its count.
 pub const NOT_UPDATING_SHORT: &str = "Not updating";
 /// The same in the account's line in Settings.
 pub fn folders_refused(names: &[&str]) -> String {
     match names {
-        [name] => fill("The server won't open “{name}”, so it isn't updating", &[("name", name)]),
-        many => fill("The server won't open {n} folders, so they aren't updating", &[("n", &many.len().to_string())]),
+        [name] => fill("“{name}” isn't updating", &[("name", name)]),
+        many => fill("{n} folders aren't updating", &[("n", &many.len().to_string())]),
     }
 }
 /// Letting Inbox change an IMAP or Microsoft account's mail on its server (ConfigureImapWrites).
@@ -1495,6 +1503,10 @@ pub const TURN_ON_IMAP: &str = "Turn on IMAP";
 pub const OPTIONAL: &str = "Optional";
 /// The outgoing server turned down the sign-in the mail server took.
 pub const OUTGOING_REFUSED: &str = "{server} didn't accept this username and password.";
+/// An email that came back since its server refused the password; its notice has Sign in again.
+pub const SIGN_IN_TO_SEND: &str = "Sign in to this account again in Settings › Accounts, then send it again.";
+/// The new password is right for reading, and sending is refused as before.
+pub const SENDING_STILL_REFUSED: &str = "The password is saved and mail comes in with it, but the server still refuses to send. Ask your email provider why.";
 pub const PASSWORD_REFUSED: &str = "That password wasn't accepted.";
 /// The same where the provider takes an app password: the usual one is the likely mistake.
 pub const PASSWORD_REFUSED_APP: &str = "That password wasn't accepted: it takes an app password, not your usual one.";
@@ -1522,6 +1534,68 @@ pub fn server_problem(reason: &str, host: &str, known: Option<&str>) -> Option<S
     };
     Some(fill(template, &[("host", host)]))
 }
+/// Asked before an account is removed: what goes with it. `writing`: the message being written too,
+/// `unsent`: emails that wait to be sent, and `unsure`: subjects of emails whose send outcome is in
+/// doubt (`NotFound`, `Unclear`, `Maybe`), where no other account can keep them.
+pub fn removes(writing: bool, unsent: usize, unsure: &[&str]) -> String {
+    let what = if writing { "its mail, drafts, the message you're writing and sign-in" } else { "its mail, drafts and sign-in" };
+    let mut said = format!("Removes {what} from this Aplos Mail service. Mail at your provider stays there.");
+    match unsent {
+        0 => {}
+        1 => said.push_str(" 1 email that hasn't been sent yet will be deleted with it."),
+        n => said.push_str(&format!(" {n} emails that haven't been sent yet will be deleted with it.")),
+    }
+    match unsure {
+        [] => {}
+        [one] => said.push_str(&fill(" “{subject}” may not have been sent and will be deleted with it.", &[("subject", &subject(one))])),
+        more => {
+            let shown: Vec<String> = more.iter().take(3).map(|s| format!("“{}”", subject(s))).collect();
+            let list = if more.len() > 3 {
+                format!("{}, +{} more", shown.join(", "), more.len() - 3)
+            } else {
+                shown.join(", ")
+            };
+            said.push_str(&fill(
+                " {n} emails that may not have been sent will be deleted with it ({list}).",
+                &[("n", &more.len().to_string()), ("list", &list)],
+            ));
+        }
+    }
+    said
+}
+/// An account that was removed, what became of the emails it hadn't sent (`kept`: they are in Drafts;
+/// `answer`: one was an answer to an invitation), and those nobody can say it of, by subject.
+pub fn account_removed(account: &str, kept: bool, answer: bool, left: &[&str]) -> String {
+    let mut said = fill("Removed {account}", &[("account", account)]);
+    if kept || answer || !left.is_empty() {
+        said.push('.');
+    }
+    if kept {
+        said.push(' ');
+        said.push_str(UNSENT_IN_DRAFTS);
+    }
+    if answer {
+        said.push(' ');
+        said.push_str(ANSWER_NOT_SENT);
+    }
+    match left {
+        [] => {}
+        [one] => said.push_str(&fill(" “{subject}” may already have been sent.", &[("subject", &subject(one))])),
+        more => said.push_str(&fill(" {n} emails may already have been sent.", &[("n", &more.len().to_string())])),
+    }
+    said
+}
+/// Of an account that was removed.
+pub const UNSENT_IN_DRAFTS: &str = "What it hadn't sent is in Drafts.";
+/// Of one that couldn't be, where some of what it was sending had been taken back by then.
+pub const TAKEN_BACK_IN_DRAFTS: &str = "What was taken back before it was sent is in Drafts.";
+pub const ANSWER_NOT_SENT: &str = "An answer to an invitation wasn't sent.";
+/// An account that is still here, before why.
+pub const NOT_REMOVED: &str = "Couldn't remove the account.";
+/// What a phone, a web page or another Mac's window asked for and only the app where the mail is may do.
+pub const ONLY_ON_THE_MAC: &str = "That's only possible in Aplos Mail on the Mac the mail is on.";
+/// An outgoing server on another domain than the mail server, named in a window that isn't on the Mac.
+pub const OUTGOING_ONLY_THERE: &str = "This outgoing server isn't on your mail server's domain. To use it, add the account in Aplos Mail on the Mac itself.";
 /// The same mailbox added twice.
 pub const ALREADY_HERE: &str = "This account is already in Aplos Mail.";
 /// What a mail server said is wrong as it turned a password down (`ProviderFailure::needs_person`),
@@ -1548,8 +1622,14 @@ pub(crate) fn sign_in_state(reason: &str) -> Option<&'static str> {
         "passwordsBlocked" => "The server doesn't accept passwords",
         "imapOff" => "IMAP is turned off for this account",
         "accountLocked" => "Locked by your email provider",
+        "sendingRefused" => "Can't send: the server refuses the password",
+        "outgoingRefused" => "Can't send: the outgoing server refuses its own password",
         _ => return None,
     })
+}
+/// Mail comes in, and only sending is refused: said on the account's page and by the email that waits.
+pub fn only_sending(t: Option<&Trouble>) -> bool {
+    t.is_some_and(|t| matches!(t.reason, Some("sendingRefused" | "outgoingRefused")))
 }
 pub const GOOGLE_REFUSED: &str = "Google isn't letting Aplos Mail sign in.";
 // Google sign-in with a client of the person's own.
@@ -2273,6 +2353,10 @@ pub fn send_check(issues: &[crate::send_check::Issue]) -> (String, String) {
 
     if let [single] = issues {
         return match single {
+            Issue::MayHaveBeenSent => (
+                fill("{said} {send} sends it anyway.", &[("said", MAY_HAVE_GONE), ("send", shown_send)]),
+                fill("{said} {send} sends it anyway.", &[("said", MAY_HAVE_GONE), ("send", spoken_send)]),
+            ),
             Issue::NotTheirAddress { said, .. } => (fill("{said} {send} sends it anyway.", &[("said", said), ("send", shown_send)]), fill("{said} {send} sends it anyway.", &[("said", said), ("send", spoken_send)])),
             Issue::EmptyReply => (
                 fill("This reply is empty. Send it anyway? {send} sends it.", &[("send", shown_send)]),
@@ -2351,6 +2435,7 @@ pub fn send_check_line(issue: &crate::send_check::Issue) -> String {
 fn send_check_sentence(issue: &crate::send_check::Issue) -> String {
     use crate::send_check::Issue;
     match issue {
+        Issue::MayHaveBeenSent => MAY_HAVE_GONE.to_owned(),
         Issue::NotTheirAddress { said, .. } => said.clone(),
         Issue::EmptyReply => "This reply is empty.".to_owned(),
         Issue::EmptyMessage => "This email is empty.".to_owned(),

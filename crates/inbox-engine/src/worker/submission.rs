@@ -180,7 +180,7 @@ pub(super) fn smtp(
 }
 /// Whether `host` is the server `known` is: the same name, the same registrable domain
 /// (imap.example.com and smtp.example.com), or both this computer (a bridge).
-pub(super) fn same_server(host: &str, known: &str) -> bool {
+pub fn same_server(host: &str, known: &str) -> bool {
     let (a, b) = (host.trim_end_matches('.'), known.trim_end_matches('.'));
     a.eq_ignore_ascii_case(b)
         || source_imap::loopback(a) && source_imap::loopback(b)
@@ -206,6 +206,10 @@ pub(super) fn outgoing_fault(f: Fault) -> Fault {
         _ => (K::Unavailable, "smtpNoAnswer"),
     };
     Fault::Provider(s::ProviderFailure::local(kind, reason))
+}
+/// What another device may not ask, whoever holds it: only the app on this computer may.
+pub(super) fn only_here() -> Fault {
+    Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "onlyOnTheMac"))
 }
 impl Worker {
     /// An outgoing server as it may be named: a host or an address, and a port.
@@ -236,13 +240,13 @@ impl Worker {
         self.store.identity(&a)?;
         let kept = self.store.smtp(&a)?;
         let remote = asker == Asker::AnotherDevice;
-        // A remote client can rotate a password for the same login, never redirect
-        // an existing account's outgoing mail to another destination.
-        if remote && kept.as_ref().is_some_and(|s|
+        // Another device can rotate the password of the login that is kept. It never says where an
+        // account's mail goes out: not another server, nor the first one of an account without.
+        if remote && kept.as_ref().is_none_or(|s|
             !s.host.eq_ignore_ascii_case(&host) || s.port != port || s.starttls != matches!(tls, Tls::Starttls)
                 || s.user != user.as_deref().unwrap_or(&c.user) || password.is_none())
         {
-            return Err(refused("smtpAlreadySet"));
+            return Err(only_here());
         }
         if password.is_none() && !own_server(&c, kept.as_ref(), &host) {
             return Err(refused("smtpPasswordNeeded"));
@@ -350,6 +354,10 @@ impl Worker {
                 .map_err(|_| Fault::Credentials)?;
             self.store.forget_reservation(&h)?;
         }
+        if let Some(w) = self.accounts.get_mut(a) {
+            w.sending_refused = false;
+        }
+        self.publish_account(a);
         self.changed(vec![a.into()], vec![], true, false, false, false)
     }
     pub(super) fn start_delivery(
@@ -488,6 +496,9 @@ impl Worker {
                     let sent = self.store.sent_box(a)?;
                     self.store
                         .accepted(op, remote.as_deref(), &thread, &sent, filing, now())?;
+                    if self.accounts.get_mut(a).is_some_and(|w| std::mem::take(&mut w.sending_refused)) {
+                        self.publish_account(a);
+                    }
                     crate::log::ok_or_note("clean_drafts failed", self.clean_drafts(a));
                     self.aplos_answered(a, &thread);
                 }
@@ -496,6 +507,13 @@ impl Worker {
                         self.store.note_refused_from(op)?;
                     }
                     self.refuse_submission(op, &reason)?;
+                    // Mail comes in with the same password, or this server has its own: said on the account's page.
+                    if matches!(reason, s::SendFailure::SignInNeeded) && self.by_password(a) && !self.waits_out(a) && !self.store.imap_signin_needed(a)? {
+                        if let Some(w) = self.accounts.get_mut(a) {
+                            w.sending_refused = true;
+                        }
+                        self.publish_account(a);
+                    }
                 }
                 Delivery::SentElsewhere(entry, whole) => {
                     if let Some(kept) = self.store.refuse_sent_elsewhere(op, entry.as_deref(), whole)? {
@@ -595,12 +613,42 @@ impl Worker {
     /// This account's sends (every account's: None) are about to be cut off: those of which
     /// nothing has left wait again, and never leave from this try.
     pub(super) fn withdraw_sends(&mut self, a: Option<&str>) {
-        let of: Vec<i64> = self.sendoffs.iter().filter(|(_, (x, _))| a.is_none_or(|a| a == x)).map(|(op, _)| *op).collect();
-        for op in of {
-            if self.sendoffs.remove(&op).is_some_and(|(_, s)| s.withdraw()) {
-                crate::log::ok_or_note("store: requeue_send failed", self.store.requeue_send(op, now()));
-            }
+        for op in self.stop_sends(a) {
+            crate::log::ok_or_note("store: requeue_send failed", self.store.requeue_send(op, now()));
         }
+    }
+    /// The same, with nothing written: those of which nothing has left are the caller's to put back.
+    pub(super) fn stop_sends(&mut self, a: Option<&str>) -> Vec<i64> {
+        let of: Vec<i64> = self.sendoffs.iter().filter(|(_, (x, _))| a.is_none_or(|a| a == x)).map(|(op, _)| *op).collect();
+        of.into_iter().filter(|op| self.sendoffs.remove(op).is_some_and(|(_, s)| s.withdraw())).collect()
+    }
+    /// One send is cut off while nothing of it has left: it waits again, and can be taken back like
+    /// any that waits. One that has begun goes on.
+    pub(super) fn cut_send(&mut self, op: i64) -> Result<()> {
+        // (Another server's, that this one sends for it: not to be taken back here.)
+        if !self.sendoffs.contains_key(&op) || self.store.relayed_here(op)? {
+            return Ok(());
+        }
+        let a = match self.sendoffs.get(&op) {
+            Some((a, s)) if s.withdraw() => a.clone(),
+            _ => return Ok(()),
+        };
+        self.sendoffs.remove(&op);
+        self.sending.lock().unwrap_or_else(|p| p.into_inner()).remove(&op);
+        self.store.requeue_send(op, now())?;
+        let Some(w) = self.accounts.get_mut(&a) else { return Ok(()) };
+        if let Some(h) = w.job.take() {
+            h.abort();
+        }
+        w.run = 0;
+        w.writing = false;
+        w.state = SyncState::Idle;
+        w.due = Instant::now();
+        if let Some(id) = w.request.take() {
+            self.reply(id, Err(Fault::Stale));
+        }
+        self.notify_account(&a);
+        Ok(())
     }
 }
 /// What became of a send that failed. `begun`: some of it may have left.
@@ -742,9 +790,10 @@ async fn deliver(
                 };
                 let client = match smtp(&c, &cfg, &dir, fixture, token.as_deref().map(|t| t.as_str()), at) {
                     Ok(client) => client,
-                    Err(Fault::Credentials | Fault::AuthRequired) => {
+                    Err(Fault::AuthRequired) => {
                         return Ok(Delivery::Rejected(s::SendFailure::SignInNeeded));
                     }
+                    Err(Fault::Credentials) => return Ok(Delivery::Rejected(s::SendFailure::server(None, s::PASSWORD_UNREAD))),
                     Err(Fault::Certificate) => {
                         return Ok(Delivery::Rejected(s::SendFailure::server(
                             None,
@@ -753,11 +802,10 @@ async fn deliver(
                     }
                     Err(e) => return Err(e),
                 };
-                if !sendoff.begin() {
-                    return Err(Fault::Offline);
-                }
+                // It has begun once the server is ready to take the message, not before: cut off while
+                // it is connected to, nothing has left.
                 client
-                    .submit(&p.from, &p.envelope, &p.raw)
+                    .submit(&p.from, &p.envelope, &p.raw, &|| sendoff.begin())
                     .await
                     .map(|()| Delivery::Accepted {
                         remote: None,

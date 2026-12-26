@@ -935,6 +935,7 @@ struct Passed {
     /// Each request as it was asked, since the last clear.
     asked: Vec<String>,
     lost: BTreeSet<String>,
+    held: BTreeSet<String>,
 }
 
 impl Proxy {
@@ -962,6 +963,16 @@ impl Proxy {
             s.lost.insert(call.to_owned());
         } else {
             s.lost.remove(call);
+        }
+    }
+
+    /// A call ("POST /oauth/token") isn't passed on, for as long as it is held.
+    pub fn hold(&self, call: &str, on: bool) {
+        let mut s = self.state.lock().unwrap();
+        if on {
+            s.held.insert(call.to_owned());
+        } else {
+            s.held.remove(call);
         }
     }
 
@@ -1049,6 +1060,9 @@ fn pass(mut c: TcpStream, up: &str, s: &Mutex<Passed>) -> std::io::Result<()> {
         st.asked.push(line);
         st.lost.contains(&call)
     };
+    while s.lock().unwrap().held.contains(&call) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let mut u = TcpStream::connect(up)?;
     let keep = |l: &&str| {
         let l = l.to_ascii_lowercase();

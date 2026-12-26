@@ -435,6 +435,9 @@ impl Worker {
         if let Some(api) = self.google_clients.get(&c.id) {
             api.api.disable_writes();
         }
+        // An email on its way out of which nothing has left waits again, so that it is a draft with the
+        // others that wait. (One that has begun is looked for in Sent.)
+        self.withdraw_sends(Some(&c.id));
         self.store.disable_google_writes(&c.id)?;
         // Do not let an earlier authorization callback re-enable a switch just turned off.
         let flows = self
@@ -704,6 +707,7 @@ impl Worker {
                 self.reply(r, Err(Fault::Stale));
             }
         }
+        self.withdraw_sends(Some(&a));
         self.store.interrupt_writes(&a)?;
         self.cancel_account_reads(&a);
         self.retire_google(&a);

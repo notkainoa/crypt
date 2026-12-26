@@ -24,7 +24,7 @@ pub enum Command {
     /// in with the account's own kept password, which goes only to the account's own server: its
     /// incoming host, the same registrable domain, or the sending server already kept
     /// ("smtpPasswordNeeded" otherwise). A client on another device types the password, and only
-    /// for a new sending server or to reauthenticate the existing login ("smtpAlreadySet" if redirected).
+    /// to reauthenticate the existing login ("onlyOnTheMac" for any other server, or the first one).
     TestSmtp {
         account: String,
         host: String,
@@ -573,9 +573,14 @@ pub enum Command {
     },
     AddPrepared(TestedImap),
     DiscardPrepared(TestedImap),
+    /// A new password for an account that is here. `outgoing`: whether its outgoing server's own was asked
+    /// for (Stale where that has none any more), or the account's. Left out (an older window, the iPhone),
+    /// it's the one the account's trouble asks for just then.
     SetImapPassword {
         account: String,
         password: Zeroizing<String>,
+        #[serde(default)]
+        outgoing: Option<bool>,
     },
     Directory,
     View(ViewQuery),

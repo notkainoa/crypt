@@ -198,7 +198,7 @@ fn state_here(mail: &Mail, a: &Account, accounts: &Accounts) -> (String, bool) {
     {
         return (crate::words::backfill_paused(reason).to_owned(), false);
     }
-    let refused = mail.directory().refused(id);
+    let refused = mail.directory().stopped_folders(id);
     if a.sync == SyncState::Idle && !offline && !refused.is_empty() {
         return (crate::words::folders_refused(&refused), false);
     }
@@ -425,6 +425,9 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts) -> El {
     if let Some((_, line)) = &accounts.not_done {
         body = body.child(row().key("not-done").w_full().px(24.0).pt(10.0).pb(4.0).child(text(line.clone()).font(ty::UI).color(k.c.danger.fg).wrap().w_full()).role("status"));
     }
+    if let Some(line) = &accounts.removed_note {
+        body = body.child(row().key("removed-note").w_full().px(24.0).pt(10.0).pb(4.0).child(text(line.clone()).font(ty::UI).color(i.text).wrap().w_full()).role("status"));
+    }
     let mut list = col().key("account-list").w_full().px(12.0).pr(8.0).gap(2.0);
     for a in &dir.accounts {
         list = list.child(account_row::<S>(k, mail, a, accounts));
@@ -577,7 +580,10 @@ pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &cra
                         .gap(8.0)
                         .radius(10.0)
                         .fill(k.alpha(k.c.danger.icon, if k.dark { 0.14 } else { 0.08 }))
-                        .child(text(if accounts.confirm_writing { "Removes its mail, drafts, the message you're writing and sign-in from this Aplos Mail service. Mail at your provider stays there." } else { "Removes its mail, drafts and sign-in from this Aplos Mail service. Mail at your provider stays there." }).font(ty::UI).color(i.text).wrap().w_full())
+                        .child({
+                            let unsure: Vec<&str> = accounts.confirm_unsure.iter().map(String::as_str).collect();
+                            text(crate::words::removes(accounts.confirm_writing, accounts.confirm_unsent, &unsure)).font(ty::UI).color(i.text).wrap().w_full()
+                        })
                         .child(row().gap(6.0).center_y().justify_end().w_full().child(button::<S>(k, "cancel-remove", "Cancel", false, false, true, Action::CancelRemove)).child(button::<S>(k, "confirm-remove", "Remove", false, true, true, Action::Remove(id.clone())).label(format!("Remove {}", a.info.name)))),
                 ),
         )
@@ -975,7 +981,9 @@ pub(crate) fn form_sentence(f: Fault, host: &str, known: Option<&str>) -> String
         // Why, where the engine worked it out ("noAnswer": it took the connection and then said
         // nothing, 2R3).
         Fault::Provider(p) if let Some(words) = crate::words::server_problem(p.reason, host, known) => words,
+        Fault::Provider(p) if p.reason == "smtpOnlyOnTheMac" => crate::words::OUTGOING_ONLY_THERE.to_owned(),
         Fault::Provider(p) if p.reason == "accountAlreadyHere" => crate::words::ALREADY_HERE.to_owned(),
+        Fault::Provider(p) if p.reason == "sendingStillRefused" => crate::words::SENDING_STILL_REFUSED.to_owned(),
         Fault::Provider(p) if let Some(words) = crate::words::sign_in_problem(p.reason) => words.to_owned(),
         // Nothing tries again by itself while someone is adding an account.
         Fault::RateLimited(_) => format!("{host} asked to wait a little. Try again in a few minutes."),
@@ -999,6 +1007,7 @@ pub fn form_title(accounts: &Accounts) -> String {
         return crate::words::OWN_ADDRESSES_ASK.to_owned();
     }
     match &accounts.form.reauth {
+        Some(name) if accounts.form.outgoing => format!("Password for sending from {name}"),
         Some(name) => format!("Sign in to {name} again"),
         None if accounts.first => "Add your mail".to_owned(),
         None => "Add an account".to_owned(),
@@ -1901,6 +1910,15 @@ mod tests {
 
     /// An account that may only be read, with a folder its server won't open: its line in Settings
     /// says the folder's trouble first, and offers to try again.
+    /// An outgoing server that only the Mac may name is said to be the matter, under its own field.
+    #[test]
+    fn an_outgoing_server_for_the_mac_alone_is_named() {
+        let f = Fault::Provider(inbox_api::ProviderFailure::local(FailureKind::Permission, "smtpOnlyOnTheMac"));
+        assert_eq!(names(Status::Failed(f)), Some(Field::OutServer));
+        let said = crate::accounts::outgoing(f).map(|f| form_sentence(f, "smtp.example.com", None));
+        assert_eq!(said.as_deref(), Some(crate::words::OUTGOING_ONLY_THERE));
+    }
+
     #[test]
     fn a_folder_that_isnt_updating_comes_before_what_the_account_may_do() {
         let mut page = full_directory();
@@ -1910,7 +1928,7 @@ mod tests {
         let mail = mail_with(page);
         let issues = account_issues(&mail, &mail.directory().accounts[0], &Accounts::default());
         let said: Vec<String> = issues.iter().map(AccountIssue::words).collect();
-        assert_eq!(said, ["The server won't open “Archive”, so it isn't updating", crate::words::READ_ONLY]);
+        assert_eq!(said, ["“Archive” isn't updating", crate::words::READ_ONLY]);
         assert!(matches!(issues[0], AccountIssue::Sync(_, false)), "it can be tried again");
     }
 }

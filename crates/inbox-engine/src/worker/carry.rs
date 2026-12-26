@@ -44,6 +44,13 @@ impl Worker {
         if revision < 1 || !inbox_mail::fields_fit(&fields) || quote.len() > inbox_mail::BODY_MOST {
             return Err(Fault::Invalid);
         }
+        // Held or scheduled on another device: not gone out yet, so never declare SentElsewhere.
+        if self.store.draft_sending(id)? {
+            return Err(Fault::Provider(s::ProviderFailure::local(
+                s::FailureKind::NotFound,
+                "draftSending",
+            )));
+        }
         // Gone out already: the answer is where it is, never the draft brought back as unsent
         // (made anew here, it would be sent a second time). The draft channel says so too, so
         // words written only here are kept as a new draft.
@@ -101,6 +108,12 @@ impl Worker {
         went: bool,
     ) -> Result<()> {
         uuid::Uuid::parse_str(id).map_err(|_| Fault::Invalid)?;
+        if self.store.draft_sending(id)? {
+            return Err(Fault::Provider(s::ProviderFailure::local(
+                s::FailureKind::NotFound,
+                "draftSending",
+            )));
+        }
         let draft = if self.store.draft_gone_out(id)? {
             // Gone out already: nothing made here; the answer is where it is.
             let mut d = self.carried_origin(account, mode, parent, from, id)?;

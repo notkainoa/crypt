@@ -67,11 +67,13 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Accounts",
             name: "remove_account",
-            description: "Removes an account from Aplos Mail, with its sign-in and the mail kept on this Mac. The mail on its server is not changed.",
-            tier: Tier::Manage,
-            confirm: true,
+            // (Kept, so that whoever is asked to remove one learns where.)
+            description: "Says where an account is removed: only the person does that, in Aplos Mail itself. Nothing is removed.",
+            tier: Tier::Read,
+            confirm: false,
             schema: object(json!({
-                "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT, "description": "An account's id from list_accounts." }
+                "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT, "description": "An account's id from list_accounts." },
+                "confirm": { "type": "boolean" }
             }), &["account"]),
             action: Action::Engine(|a| json!({ "Remove": a["account"] })),
         },
@@ -138,7 +140,7 @@ pub(super) fn commands() -> Vec<Spec> {
                     },
                     "required": ["host", "port", "tls"],
                     "additionalProperties": false,
-                    "description": "The outgoing server, when it isn't the one Aplos Mail finds."
+                    "description": "The outgoing server, when it isn't the one Aplos Mail finds: on the mail server's own domain. Any other is set in the app."
                 },
                 "identity": {
                     "type": "object",
@@ -257,6 +259,9 @@ impl ImapRequest {
         let smtp = if self.receive_only {
             None
         } else if let Some(smtp) = self.smtp {
+            if !inbox_engine::same_server(&smtp.host, &host) {
+                return Err(super::tiers::OUTGOING_IN_THE_APP);
+            }
             Some(SmtpServer { chosen: true, ..smtp })
         } else {
             found.and_then(|d| d.smtp.first()).filter(|_| outgoing_source.is_some()).map(|s| {

@@ -36,6 +36,18 @@ pub(crate) fn json<T: serde::Serialize>(v: &T) -> Result<String> {
 fn parse<T: serde::de::DeserializeOwned>(v: String) -> Result<T> {
     serde_json::from_str(&v).map_err(|_| Error::Invalid("invalid compose data"))
 }
+/// Whether an earlier try of it may have gone: it is sent again ("Send again"), or all the same ("Send
+/// anyway").
+const TRIED_BEFORE: &str = "(coalesce(json_extract(draft,'$.lookAgain'),0) OR anyway)";
+/// A send taken back is a draft again, and says it where an earlier try of it may have gone.
+fn taken_back((data, tried): (String, bool)) -> Result<Draft> {
+    let mut d: Draft = parse(data)?;
+    if tried {
+        d.went.get_or_insert_default();
+    }
+    Ok(d)
+}
+
 impl Store {
     pub fn init_submissions(&self) -> Result<()> {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS compose_headers(a TEXT,entry TEXT,mid TEXT NOT NULL,refs TEXT NOT NULL,reply_to TEXT NOT NULL,subject TEXT NOT NULL,delivery_addresses TEXT NOT NULL DEFAULT '[]',PRIMARY KEY(a,entry),FOREIGN KEY(a,entry) REFERENCES entries(a,id) ON DELETE CASCADE ON UPDATE CASCADE);
@@ -468,11 +480,7 @@ impl Store {
     }
     pub fn undo_send(&mut self, id: i64, _now: i64) -> Result<Draft> {
         let tx = self.db.transaction()?;
-        let d: Draft = parse(tx.query_row(
-            "SELECT draft FROM submission WHERE id=?1",
-            [id],
-            |r| r.get(0),
-        )?)?;
+        let d = taken_back(tx.query_row(&format!("SELECT draft,{TRIED_BEFORE} FROM submission WHERE id=?1"), [id], |r| Ok((r.get(0)?, r.get(1)?)))?)?;
         if tx.execute(
             // Still held: in its hold, or past it but not handed over yet (offline, waiting
             // for an owner to send it), which the person can take back to edit.
@@ -926,14 +934,14 @@ impl Store {
     }
     pub fn stop_held(tx: &rusqlite::Transaction<'_>, a: &str) -> Result<()> {
         let drafts = tx
-            .prepare("SELECT draft FROM submission WHERE a=?1 AND state='held'")?
-            .query_map([a], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        for data in drafts {
-            let d: Draft = parse(data.clone())?;
+            .prepare(&format!("SELECT draft,{TRIED_BEFORE} FROM submission WHERE a=?1 AND state='held'"))?
+            .query_map([a], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, bool)>>>()?;
+        for held in drafts {
+            let d = taken_back(held)?;
             tx.execute(
                 "INSERT OR IGNORE INTO compose_draft VALUES(?1,?2,?3,?4)",
-                params![d.id, a, d.revision, data],
+                params![d.id, a, d.revision, json(&d)?],
             )?;
         }
         tx.execute("UPDATE submission SET state=CASE state WHEN 'held' THEN 'canceled' ELSE 'uncertain' END WHERE a=?1 AND state IN ('held','submitting')",[a])?;
@@ -951,9 +959,8 @@ impl Store {
     /// A send cancelled while uploading: nothing was sent; the message is a draft again.
     pub fn cancel_submitting(&mut self, id: i64) -> Result<Draft> {
         let tx = self.db.transaction()?;
-        let data: String = tx.query_row("SELECT draft FROM submission WHERE id=?1 AND state='submitting'", [id], |r| r.get(0))?;
-        let d: Draft = parse(data.clone())?;
-        tx.execute("INSERT OR IGNORE INTO compose_draft VALUES(?1,?2,?3,?4)", params![d.id, d.account, d.revision, data])?;
+        let d = taken_back(tx.query_row(&format!("SELECT draft,{TRIED_BEFORE} FROM submission WHERE id=?1 AND state='submitting'"), [id], |r| Ok((r.get(0)?, r.get(1)?)))?)?;
+        tx.execute("INSERT OR IGNORE INTO compose_draft VALUES(?1,?2,?3,?4)", params![d.id, d.account, d.revision, json(&d)?])?;
         tx.execute("UPDATE submission SET state='canceled' WHERE id=?1", [id])?;
         tx.execute("DELETE FROM draft_cleanup WHERE after_op=?1", [id])?;
         Self::publish(&tx, true)?;
@@ -1944,6 +1951,45 @@ mod tests {
         assert_eq!(batches, [12, 12, 12, 12, 12, 12, 12, 12, 5]);
         assert_eq!(seen.len(), 101);
         assert_eq!(store.repair_pending(a)?, 0);
+        Ok(())
+    }
+
+    /// "Send anyway" of one that may have gone, taken back before it goes: the draft still says so. It lost
+    /// that, and Send didn't ask.
+    #[test]
+    fn a_send_anyway_taken_back_still_says_it_may_have_gone() -> Result<()> {
+        let (_dir, mut store) = store("anyway-back")?;
+        store.init_later()?;
+        store.enable_projection(0)?;
+        let a = "me@x.test";
+        account(&store.db, a)?;
+        for (n, anyway, way) in [(0, true, "undo"), (1, true, "cancel"), (2, true, "stop"), (3, false, "undo"), (4, false, "stop")] {
+            let mut d = inbox_mail::make_draft(a, &[a.into()], inbox_mail::Mode::New, None).expect("draft");
+            d.fields.to = vec!["alice@x.test".into()];
+            d.fields.subject = format!("Msg {n}");
+            d.from = Some(a.into());
+            store.save_new_draft(&d)?;
+            let f = inbox_mail::freeze_at(&d, "Me", a, 1000 + n, 0, &[]).expect("freeze");
+            let id = store.hold(&d, f, "Me", a, 1000 + n, None, 10_000)?;
+            if anyway {
+                store.refuse_maybe_sent(id, None)?;
+                store.send_anyway(id, 2_000)?;
+            }
+            match way {
+                "undo" => drop(store.undo_send(id, 3_000)?),
+                "cancel" => {
+                    store.send_state(id, "submitting")?;
+                    store.cancel_submitting(id)?;
+                }
+                _ => {
+                    let tx = store.db.transaction()?;
+                    Store::stop_held(&tx, a)?;
+                    tx.commit()?;
+                }
+            }
+            let went: Option<String> = store.db.query_row("SELECT json_extract(data,'$.went') FROM compose_draft WHERE id=?1", [&d.id], |r| r.get(0))?;
+            assert_eq!(went.is_some(), anyway, "{n}, {way}");
+        }
         Ok(())
     }
 

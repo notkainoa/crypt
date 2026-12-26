@@ -253,6 +253,13 @@ impl Mailer {
         }
     }
 
+    /// The mail of a service at a known address.
+    #[cfg(test)]
+    pub fn to(target: inbox_client::Target, profile: &std::path::Path) -> Mailer {
+        let way = Way { folder: profile.to_owned(), failure: ServiceFailure::default(), links: crate::servers::links::Links::open(crate::app::APP_ID, profile, true), wake: std::sync::Arc::new(|| {}) };
+        Mailer::Remote(Box::new(Remote { main: inbox_client::Client::connect(target, || {}), here: None, sign_in_here: false, way }))
+    }
+
     /// The explicit “Sign in on this Mac too” action targets the local follower.
     pub fn sign_in_here(&mut self, here: bool) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -277,6 +284,12 @@ impl Mailer {
             #[cfg(target_arch = "wasm32")]
             Mailer::Remote(_) => false,
         }
+    }
+
+    /// An account may be removed from here: this window is on the computer its mail is on. (Not known
+    /// before the service said hello, which refuses it then.)
+    pub fn may_remove(&self) -> bool {
+        self.service().is_none_or(|s| s.local)
     }
 
     /// What the server last said the Macs are.

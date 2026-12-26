@@ -21,6 +21,12 @@ impl Default for ReadFlags {
         }
     }
 }
+/// How many rounds in a row a non-Inbox IMAP folder failed, and when it may be tried again.
+#[derive(Clone, Copy)]
+pub(super) struct FolderWait {
+    pub rounds: u8,
+    pub due: std::time::Instant,
+}
 #[derive(Default)]
 pub(super) struct Meta {
     pub states: RwLock<BTreeMap<String, SyncState>>,
@@ -30,8 +36,8 @@ pub(super) struct Meta {
     pub body: RwLock<HashMap<(Key, String), ContentState>>,
     pub repairing: RwLock<std::collections::BTreeSet<String>>,
     pub trouble: RwLock<BTreeMap<String, Trouble>>,
-    /// The folders each account's server wouldn't open, and for how many rounds in a row.
-    pub refused: RwLock<BTreeMap<String, BTreeMap<String, u8>>>,
+    /// Non-Inbox IMAP folders that failed to sync, with their consecutive failure count and retry pause.
+    pub refused: RwLock<BTreeMap<String, BTreeMap<String, FolderWait>>>,
     /// The repair count can be reused for five seconds. Inventory uses the committed tally.
     pub counts: RwLock<BTreeMap<String, (usize, std::time::Instant)>>,
     /// Per account: (UTC ms, messages here) seen while the directory was read, the last five
@@ -131,15 +137,56 @@ fn history_activity(sync: &SyncState, trouble: Option<Trouble>, paused: Option<&
     activity
 }
 impl Meta {
-    /// A round asked for a folder: whether the server refused to open it.
-    pub(super) fn folder_asked(&self, a: &str, folder: &str, refused: bool) {
+    /// A round asked for a non-Inbox folder: whether it failed (`Deferred`), with growing pauses
+    /// so a broken folder isn't hammered on every round.
+    pub(super) fn folder_asked(&self, a: &str, folder: &str, failed: bool, poll: std::time::Duration) {
         let mut all = self.refused.write().unwrap_or_else(|p| p.into_inner());
-        if refused {
-            let rounds = all.entry(a.to_owned()).or_default().entry(folder.to_owned()).or_default();
-            *rounds = rounds.saturating_add(1);
+        if failed {
+            let now = std::time::Instant::now();
+            let entry = all
+                .entry(a.to_owned())
+                .or_default()
+                .entry(folder.to_owned())
+                .or_insert(FolderWait { rounds: 0, due: now });
+            entry.rounds = entry.rounds.saturating_add(1);
+            let pause = (poll * 2u32.pow(u32::from(entry.rounds.clamp(1, 6) - 1)))
+                .min(std::time::Duration::from_secs(30 * 60));
+            entry.due = now + pause;
         } else if let Some(folders) = all.get_mut(a) {
             folders.remove(folder);
         }
+    }
+    /// Whether a previously failed non-Inbox folder is still in its retry pause.
+    pub(super) fn folder_waiting(&self, a: &str, folder: &str, now: std::time::Instant) -> bool {
+        self.refused
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(a)
+            .and_then(|folders| folders.get(folder))
+            .is_some_and(|w| w.due > now)
+    }
+    /// Let an explicit CheckNow / Try again retry deferred folders right away without clearing
+    /// their visible status before the retry succeeds. Returns true if the account had any
+    /// deferred folders.
+    pub(super) fn clear_folder_waits(&self, a: &str) -> bool {
+        let now = std::time::Instant::now();
+        let mut refused = self.refused.write().unwrap_or_else(|p| p.into_inner());
+        let Some(folders) = refused.get_mut(a) else {
+            return false;
+        };
+        for w in folders.values_mut() {
+            w.due = now;
+        }
+        !folders.is_empty()
+    }
+    /// Whether any deferred non-Inbox folder is ready to retry now (e.g. Try again cleared its
+    /// pause after a round already under way had passed that folder).
+    pub(super) fn has_ready_folder_waits(&self, a: &str, now: std::time::Instant) -> bool {
+        self.refused
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(a)
+            .is_some_and(|folders| folders.values().any(|w| w.due <= now))
     }
     /// The folders an account has now: what was known of others is forgotten.
     pub(super) fn folders_listed(&self, a: &str, folders: &[String]) {
@@ -167,11 +214,11 @@ impl Meta {
         }
         Ok((n.saturating_sub(closed).max(done), started, done))
     }
-    /// The folders an account's server doesn't let be opened: refused twice running, so that one
-    /// passing "no" says nothing.
+    /// The non-Inbox folders an account couldn't sync: failed twice running, so that one passing
+    /// hiccup says nothing.
     pub(super) fn refused_in(&self, a: &str) -> std::collections::BTreeSet<String> {
         let all = self.refused.read().unwrap_or_else(|p| p.into_inner());
-        all.get(a).into_iter().flatten().filter(|(_, rounds)| **rounds > 1).map(|(folder, _)| folder.clone()).collect()
+        all.get(a).into_iter().flatten().filter(|(_, w)| w.rounds > 1).map(|(folder, _)| folder.clone()).collect()
     }
 }
 /// Forget an account's pace (a pause or an absence is not pace): measured afresh from the
@@ -749,11 +796,13 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
         b.assigned = assigned.iter().any(|(a, x)| *a == b.account && *x == b.id);
         b.suggested_role = suggestions.iter().find(|(a, _, x)| *a == b.account && *x == b.id).map(|(_, r, _)| r.to_string());
         let Some(a) = accounts.iter().find(|a| a.info.id == b.account) else { continue };
+        let mut was_synced = false;
         b.backfill = match (a.info.kind.as_str(), a.backfill) {
             (_, BackfillState::Local) => F::Complete,
-            ("imap", _) => {
+            ("imap" | "microsoft", _) => {
                 let p = store.progress(&b.account, &b.id)?;
-                match (p.checkpoint.is_some(), p.continuation.is_some()) {
+                was_synced = imap_folder_was_synced(p.checkpoint.as_deref());
+                match (was_synced, p.continuation.is_some()) {
                     (true, false) => F::Complete,
                     (false, false) if a.last_synced_ms.is_none() => F::Unknown,
                     (false, false) if a.backfill == BackfillState::Complete => F::Complete,
@@ -766,7 +815,7 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
         };
         b.refused = meta.refused_in(&b.account).contains(&b.id);
         if b.refused {
-            b.backfill = F::Unknown;
+            b.backfill = if was_synced { F::Pending } else { F::Unknown };
         }
         if matches!(b.role.as_str(), "sent" | "drafts") {
             b.count.unread = 0;
@@ -1173,9 +1222,119 @@ pub(super) fn new_mail(st: &Store, after: i64, limit: usize) -> Result<ArrivalPa
     Ok(ArrivalPage { items, last })
 }
 
+/// Whether an IMAP folder's saved checkpoint records real sync progress (a numeric UIDVALIDITY
+/// cursor or a `"partial:..."` window) rather than leftover error text written by older builds.
+fn imap_folder_was_synced(checkpoint: Option<&str>) -> bool {
+    checkpoint.is_some_and(|c| {
+        c.starts_with("partial:") || c.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    })
+}
+
 #[cfg(test)]
 mod pack_tests {
     use super::*;
+
+    #[test]
+    fn refused_folder_backfill_ignores_old_error_checkpoints_and_handles_microsoft_imap() {
+        use inbox_source as s;
+        use inbox_store::ImapAccount;
+        use inbox_store::projection::BoxBackfill as F;
+
+        assert!(imap_folder_was_synced(Some("1:4:10")));
+        assert!(imap_folder_was_synced(Some("partial:1:4:0")));
+        assert!(!imap_folder_was_synced(Some("folderRefused at IMAP EXAMINE Shared")));
+        assert!(!imap_folder_was_synced(Some("")));
+        assert!(!imap_folder_was_synced(None));
+
+        let dir = std::env::temp_dir().join(format!(
+            "aplos-read-refused-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::create(&dir, None, true).unwrap();
+        store.init_credentials().unwrap();
+        store.init_google().unwrap();
+        store.init_outbox().unwrap();
+        store.init_submissions().unwrap();
+        store.init_attachments().unwrap();
+        store.init_search().unwrap();
+        store.init_local_journal().unwrap();
+        store.enable_projection(0).unwrap();
+
+        let mk_discovery = |acct: &str, extra_name: &str, extra_id: &str| s::Discovery {
+            account: acct.into(),
+            name: acct.into(),
+            source_kind: "imap".into(),
+            identity: s::Actor { name: acct.into(), endpoint: Some(format!("{acct}@example.test")) },
+            mark_hue: 0.0,
+            filing: s::Filing::Folders,
+            collections: vec![
+                s::Collection { key: format!("{acct}:box:inbox"), name: "INBOX".into(), role: s::Role::Inbox },
+                s::Collection { key: extra_id.into(), name: extra_name.into(), role: s::Role::Custom },
+            ],
+            capabilities: vec![],
+            stream: String::new(),
+            label_colors: vec![],
+        };
+        let mk_acct = |name: &str, oauth: Option<String>| ImapAccount {
+            name: name.into(),
+            display: name.into(),
+            host: "127.0.0.1".into(),
+            port: 993,
+            tls: "tls".into(),
+            user: format!("{name}@example.test"),
+            ca: None,
+            credential: format!("cred-{name}"),
+            file: true,
+            caps: String::new(),
+            oauth,
+            writes: false,
+            imap_public: false,
+            smtp_public: false,
+        };
+
+        // 1. Plain IMAP account with an old-version error string saved in checkpoints.checkpoint
+        //    (never really synced) plus a previously synced folder.
+        let shared = "imap1:box:shared";
+        let receipts = "imap1:box:receipts";
+        let mut disc = mk_discovery("imap1", "Shared", shared);
+        disc.collections.push(s::Collection { key: receipts.into(), name: "Receipts".into(), role: s::Role::Custom });
+        store.add_imap(&mk_acct("imap1", None), &disc).unwrap();
+        store.ingest("imap1", shared, s::ChangePage { changes: vec![], end: s::PageEnd::Complete("folderRefused at IMAP EXAMINE Shared".into()) }).unwrap();
+        store.ingest("imap1", receipts, s::ChangePage { changes: vec![], end: s::PageEnd::Complete("1:4:10".into()) }).unwrap();
+
+        // 2. Microsoft-over-IMAP account (info.kind rewritten to "microsoft") with a previously
+        //    synced folder that later fails.
+        let ms_work = "ms1:box:work";
+        store.add_imap(
+            &mk_acct("ms1", Some(r#"{"app":"12345678","tenant":"common"}"#.into())),
+            &mk_discovery("ms1", "Work", ms_work),
+        ).unwrap();
+        store.ingest("ms1", ms_work, s::ChangePage { changes: vec![], end: s::PageEnd::Complete("1:9:20".into()) }).unwrap();
+
+        let meta = Meta::default();
+        let poll = std::time::Duration::from_secs(60);
+        for _ in 0..2 {
+            meta.folder_asked("imap1", shared, true, poll);
+            meta.folder_asked("imap1", receipts, true, poll);
+            meta.folder_asked("ms1", ms_work, true, poll);
+        }
+
+        let page = directory(&store, 1, &meta).unwrap();
+        let find = |id: &str| page.boxes.iter().find(|b| b.id == id).expect("box exists");
+        assert!(find(shared).refused);
+        assert_eq!(find(shared).backfill, F::Unknown, "old error checkpoint text must not count as previously synced");
+        assert!(find(receipts).refused);
+        assert_eq!(find(receipts).backfill, F::Pending, "real numeric checkpoint must count as previously synced");
+        assert_eq!(page.accounts.iter().find(|a| a.info.id == "ms1").unwrap().info.kind, "microsoft");
+        assert!(find(ms_work).refused);
+        assert_eq!(find(ms_work).backfill, F::Pending, "previously synced Microsoft-over-IMAP folder must count as stopped");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_page_brings_the_pictures_that_fit_and_the_one_it_opens_on_always() {
