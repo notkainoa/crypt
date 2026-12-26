@@ -1182,6 +1182,23 @@ impl Worker {
     pub(super) fn open_writes_with(&self) -> Option<String> {
         writer(&self.store.ai_config().ok()?)
     }
+    /// Connected, and this computer's own server running (a typed one is taken to be there). Read from
+    /// this computer alone; nothing is called for it.
+    fn open_is_here(&self) -> bool {
+        self.open.link.on && (self.open.link.address.is_some() || candidates().next().is_some())
+    }
+    /// Whether it can be asked to write now: a model is picked for that.
+    pub(super) fn open_writes(&self) -> bool {
+        self.open_is_here() && self.open_writes_with().is_some()
+    }
+    /// Whether it can sort now, with whichever kind of model.
+    pub(super) fn open_sorts(&self) -> bool {
+        self.open_is_here() && self.store.ai_config().is_ok_and(|c| !c.triage_model.is_empty())
+    }
+    /// It sorts with a model that only answers set questions, about mail as it comes in.
+    pub(super) fn open_reads_arrivals_only(&self, cfg: &inbox_store::triage::StoredAiConfig) -> bool {
+        cfg.provider == AiProviderId::OpenCode && self.decides(&cfg.triage_model).is_some()
+    }
     /// The provider to ask, whichever it is: as `provider::resolve_target`, and OpenCode through
     /// the connection made here. None for OpenCode while it isn't connected, no model is chosen, or
     /// the model only answers set questions (`open_turn` sorts with those).

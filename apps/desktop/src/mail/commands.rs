@@ -1056,6 +1056,10 @@ pub fn build_for(s: &Mail, typed: Typed) -> Vec<Command> {
     // The ways into the attachment browser from here (browse.rs).
     out.extend(super::browse::entries(s));
     out.extend(s.between_command());
+    if let Some((n, _, _)) = s.unusual_senders() {
+        let label = format!("Show {n} unusual {}", if n == 1 { "sender" } else { "senders" });
+        out.push(cmd(Group::GoTo, label, Event::ShowUnusual, NO_KEYS));
+    }
     out.push(cmd(Group::Settings, w::KEYBOARD_SHORTCUTS, Event::ToggleShortcuts, kb("shortcuts")));
     out.push(cmd(Group::Settings, format!("{}…", w::SEND_FEEDBACK), Event::SendFeedback, &[]));
     out.push(cmd(Group::Settings, format!("{}…", w::REPORT_ISSUE_ON_GITHUB), Event::ReportIssue, &[]));
@@ -1604,6 +1608,7 @@ pub(crate) fn alias(event: &Event) -> &'static str {
         Event::TogglePin(_) => "tab",
         Event::ToggleShortcuts => "keys hotkeys help cheat sheet",
         Event::OpenReceiptsExport => "export csv spend summary download receipts records",
+        Event::ShowUnusual => "unusual sender warning lookalike impostor new address",
         Event::SendFeedback => "github public bug report problem feedback help idea suggestion",
         Event::ReportIssue => "github public bug problem help crash broken issue",
         Event::Clean(super::clean::Act::Open) => "cleanup tidy senders newsletters unsubscribe",

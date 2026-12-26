@@ -355,11 +355,7 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
             let result =
                 if *write { agents.preferences.update(&json!({*key: arguments["value"]}), false).await } else { agents.preferences.snapshot().await };
             if *write && result.is_ok() {
-                if *key == "auto_archive_signin_codes"
-                    && let Some(on) = arguments["value"].as_bool()
-                {
-                    let _synced = ask(served, Command::SetAutoArchiveSignin(on)).await;
-                }
+                super::shared::tell_the_engine(served, &agents.preferences).await;
                 if *key == "keybindings_preset"
                     && let Some(name) = arguments["value"].as_str()
                     && let Some(preset) = inbox_core::KeymapPreset::from_id(name)

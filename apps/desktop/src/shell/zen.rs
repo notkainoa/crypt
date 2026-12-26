@@ -1430,26 +1430,34 @@ pub(super) fn away(s: &App, k: &Kit) -> Option<El> {
     Some(text(drawn).key("link-line").font(ty::META).color(theme::ink(k.dark).muted).truncate().shrink().min_w(0.0).mr(10.0).role("status").label(words))
 }
 
-/// Total horizontal width available for the tab strip inside `list_band` (before subtracting the
-/// strip itself).
-fn band_tab_avail(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
+/// Horizontal width available inside `list_band` for `band-start`'s tab strip BEFORE subtracting
+/// what stands in `band-end` (the right side).
+fn band_tab_avail_before_end(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
     let mail = &s.mail;
     let wide = |words: &str, font: rune::TextStyle| measure_wide(words, font);
     let trail = band_trail_pad(chrome, a.side == 0.0);
     let docked = crate::parts::sidebar::docked(mail);
-    let inner = f::width() - tabs_band_pl(chrome, docked) - trail - super::split::tail_wide(s);
+    let inner = f::width() - tabs_band_pl(chrome, docked) - trail;
     let button = if docked { 0.0 } else { f::target() + TOGGLE_TAB_GAP };
-    let away = link_words(s).map_or(0.0, |(_, drawn)| wide(drawn, ty::META) + 10.0) + sorting_wide(mail);
     // "3 new" after the tabs or place pill, with the gap before it.
     let n = news(mail);
     let chip = if n > 0 { 14.0 + 16.0 + 11.0 + 5.0 + wide(&format!("{n} new"), weight(ty::META, 520.0)) } else { 0.0 };
     let all_accounts = if mail.past_chosen_account() { 12.0 + wide("All accounts", ty::META).ceil() } else { 0.0 };
+    inner - button - chip - all_accounts - 12.0
+}
+
+/// Measured width of the static/computed items that sit in `band-end` besides `senders` and
+/// `backfill` (whose exact rendered widths are returned alongside their elements).
+fn band_end_fixed_wide(s: &App) -> f32 {
+    let mail = &s.mail;
+    let wide = |words: &str, font: rune::TextStyle| measure_wide(words, font);
+    let away = link_words(s).map_or(0.0, |(_, drawn)| wide(drawn, ty::META).ceil() + 10.0);
     let demo = if s.onboard.demo {
         6.0 + 8.0 + wide(crate::onboard::words::DEMO_MAIL, ty::META).ceil() + 24.0 + wide(crate::onboard::words::ADD_YOURS, ty::UI_MEDIUM).ceil()
     } else {
         0.0
     };
-    inner - button - chip - all_accounts - demo - 12.0 - away
+    super::split::tail_wide(s) + sorting_wide(mail) + away + demo
 }
 
 /// What the list's band has left for the screener's line (parts/clean.rs) once everything else
@@ -1462,7 +1470,26 @@ fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
     } else {
         tab_wide(&place_label(mail), mail.band_unread())
     };
-    band_tab_avail(s, a, chrome) - strip_w
+    band_tab_avail_before_end(s, a, chrome) - band_end_fixed_wide(s) - strip_w
+}
+
+thread_local! {
+    /// Content signature of `band-end` on the previous render pass, so we can use its exact
+    /// laid-out width (`rune::memo::layout_size("band-end")`) whenever the same items stand on the
+    /// right, without sticking to a stale wider width on the frame an item leaves or shrinks.
+    static LAST_BAND_END_SIG: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Resolve the right-hand width to subtract from `band_tab_avail_before_end`: when `band-end`
+/// holds the same items as last frame, take at least its real laid-out width so whatever stands on
+/// the right can never push `More ▾` past `band-start`'s clip; on frame 0 or a transition frame,
+/// use the exact summed width of the rendered items (`computed_end_w`).
+fn resolved_band_end_wide(computed_end_w: f32, measured_end_w: Option<f32>, same_items: bool) -> f32 {
+    if same_items {
+        measured_end_w.map_or(computed_end_w, |w| w.max(computed_end_w))
+    } else {
+        computed_end_w
+    }
 }
 
 /// The list's band: the sidebar's button at its start (when collapsed/drawer), then either the
@@ -1476,22 +1503,44 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     // The band's row height whether anything's in it or not: a conversation's actions leaving it
     // as one closes stay where they were drawn (an empty end was 0 high, and they dropped 16 pt
     // to its middle on their way out).
-    let senders = crate::parts::clean::new_senders(s, k, || line_room(s, a, chrome));
-    // The download's few letters beside the tabs ("6%", its arrow and the gap) and any visible
-    // new-senders chip are theirs to make room for so `More ▾` never clips off `band-start`.
-    let download = if crate::onboard::backfill(s).is_some() { 56.0 } else { 0.0 };
-    let senders_w = if senders.is_some() {
-        s.mail
-            .new_senders_line()
-            .filter(|_| !f::phone())
-            .map_or(0.0, |(_, counted)| measure_wide(&counted, weight(ty::CONTROL, 520.0)).ceil() + 20.0 + 10.0)
-    } else {
-        0.0
+    let (senders, senders_w) = match crate::parts::clean::new_senders(s, k, || line_room(s, a, chrome)) {
+        Some((el, w)) => (Some(el), w),
+        None => (None, 0.0),
     };
-    TIGHT.set(tight_for(line_room(s, a, chrome) - download, mail.tabs().len()));
-    TAB_AVAIL.set((band_tab_avail(s, a, chrome) - download - senders_w).max(0.0));
     // The screener's line has that room first; the download's then says its least.
     let room = if senders.is_some() || s.onboard.demo { 0.0 } else { line_room(s, a, chrome) };
+    let (backfill_el, backfill_w) = match crate::onboard::backfill(s) {
+        Some(b) => {
+            let (el, w) = crate::onboard::kit::backfill(k, b, room);
+            (Some(el), w)
+        }
+        None => (None, 0.0),
+    };
+    let triage_el = triage_status(k, mail);
+    let away_el = away(s, k);
+    let demo_el = s.onboard.demo.then(|| crate::onboard::kit::demo_band(k));
+    let tail_el = super::split::band_tail(s, k);
+
+    let computed_end_w = band_end_fixed_wide(s) + senders_w + backfill_w;
+    let end_sig = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        triage_el.is_some().hash(&mut h);
+        senders.is_some().hash(&mut h);
+        senders_w.to_bits().hash(&mut h);
+        away_el.is_some().hash(&mut h);
+        backfill_el.is_some().hash(&mut h);
+        backfill_w.to_bits().hash(&mut h);
+        s.onboard.demo.hash(&mut h);
+        super::split::tail_wide(s).to_bits().hash(&mut h);
+        h.finish()
+    };
+    let same_items = LAST_BAND_END_SIG.replace(end_sig) == end_sig;
+    let measured_end_w = rune::memo::layout_size("band-end").map(|[w, _]| w);
+    let end_w = resolved_band_end_wide(computed_end_w, measured_end_w, same_items);
+
+    TIGHT.set(tight_for(line_room(s, a, chrome) - backfill_w, mail.tabs().len()));
+    TAB_AVAIL.set((band_tab_avail_before_end(s, a, chrome) - end_w).max(0.0));
     let end = row()
         .key("band-end")
         .h(f::target())
@@ -1499,16 +1548,16 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         .justify_end()
         .transition(rune::Transition::none())
         .instant_changes()
-        .children(triage_status(k, mail))
+        .children(triage_el)
         .children(senders)
-        .children(away(s, k))
+        .children(away_el)
         // The first download, quietly, while the inbox is already in use (onboard::backfill: the
         // engine's numbers).
-        .children(crate::onboard::backfill(s).map(|b| crate::onboard::kit::backfill(k, b, room)))
+        .children(backfill_el)
         // A scene's demo mail: what it is, and Add your mail.
-        .children(s.onboard.demo.then(|| crate::onboard::kit::demo_band(k)))
+        .children(demo_el)
         // Split view's conversation's actions, and the view button (shell/split.rs).
-        .children(super::split::band_tail(s, k));
+        .children(tail_el);
     let title = crate::parts::clean::title(k, mail);
     let (h, top) = head(chrome.height);
     let trail = band_trail_pad(chrome, a.side == 0.0);
@@ -2964,5 +3013,18 @@ mod tests {
                 ("records-tab-invoices".to_owned(), "Invoices, 2".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn band_end_measured_width_prevents_more_clipping_and_drops_stale_width_on_change() {
+        // When the same items sit in `band-end`, a wider real laid-out width (e.g. a suggestion
+        // chip or unexpected badge on the right) is subtracted instead of trusting an underestimate.
+        assert_eq!(resolved_band_end_wide(140.0, Some(265.0), true), 265.0);
+        assert_eq!(resolved_band_end_wide(280.0, Some(265.0), true), 280.0);
+        // Frame 0 (no measured size yet) uses the exact computed sum of rendered items.
+        assert_eq!(resolved_band_end_wide(210.0, None, false), 210.0);
+        // When an item leaves `band-end`, the stale wider measurement from the previous frame is
+        // not kept.
+        assert_eq!(resolved_band_end_wide(120.0, Some(265.0), false), 120.0);
     }
 }

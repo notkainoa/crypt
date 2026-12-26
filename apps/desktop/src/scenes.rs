@@ -781,6 +781,20 @@ pub const SCENES: &[Scene] = &[
     ("add-google-paste", |s| google(s, Status::Paste)),
     ("add-google-failed", |s| google(s, Status::Failed(Fault::AuthRequired))),
     // Settings › AI from its top: the provider, its key and the models.
+    // Another Mac's mail in the window: its AI, as that Mac says it.
+    ("settings-ai-there", |s| {
+        settings_ai(s, "ai-heading", true);
+        s.mail.ai.config = Some(inbox_api::AiConfigView {
+            provider: inbox_api::AiProviderId::OpenCode,
+            auto_triage: true,
+            ready: Some(true),
+            writes: Some(true),
+            phone_may_change: true,
+            reader: Some(inbox_api::triage::MailReader::Company("OpenCode".into())),
+            what_is_sent: Some("New mail is sent to OpenCode for sorting. Opening a mail that asks you something sends it there too, to suggest replies.".into()),
+            ..Default::default()
+        });
+    }),
     ("settings-ai", |s| {
         preset(s, PresetId::Column);
         s.step(Event::OpenSettingsAt("ai-heading"));

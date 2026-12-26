@@ -421,6 +421,12 @@ pub enum Command {
     SetAutoArchiveSignin(bool),
     /// Run one sweep of expired untouched sign-in code emails now (when enabled). Answers `Count`.
     SweepExpiredSignin,
+    /// The choices the person's devices share (`choices`), as the service keeps them; one never
+    /// changed has its usual value. Answers `SharedChoices`; an engine without a service `Invalid`.
+    SharedChoices,
+    /// Change some of them, taken whole or not at all: a field that isn't one of them, or a wrong value,
+    /// is `Invalid`. The desktop app and every other client follow. Answers `Configured`.
+    ChangeSharedChoices { changes: crate::choices::SharedChanges },
     /// Name which IMAP folder is the account's "sent", "drafts", "archive", "trash" or "junk"
     /// (mailbox None clears it), for servers without SPECIAL-USE. Sending files into the Sent
     /// folder, Drafts lists the Drafts folder, Archive and Trash become the write policy's
@@ -947,7 +953,9 @@ pub enum Command {
     AiSubscribe,
     /// The AI settings, with no key. Answers `AiConfig`.
     AiConfigGet,
-    /// Change the AI settings. This Mac's own (local only). Answers `AiConfig`.
+    /// Change the AI settings. This Mac's own (local only), but for the two a paired phone may change
+    /// (`AiConfigPatch::a_phone_may_send`). Answers `AiConfig`; to a phone also Provider "aiNotReady" or
+    /// "companyChanged", and then nothing was changed.
     AiConfigSet(crate::triage::AiConfigPatch),
     /// Keep a provider's API key in this Mac's keychain. Local only, never offered to agents
     /// (MCP), never logged; nothing of the key travels back. Answers `AiConfig`.
@@ -1055,6 +1063,20 @@ impl Command {
             // This computer's network, a keychain prompt on its screen, sign-ins made wrong on
             // purpose (a provider may lock the account for them).
             Self::NetworkChanged(_) | Self::AdoptClientNow { .. } | Self::ProviderFacts { .. } => true,
+            // The person's own Google clients, and what they gave access to: set up and taken away at this
+            // computer. (Which there are is a read: a window on another Mac signs in again with one.)
+            Self::AddGoogleClient { .. }
+            | Self::RenameGoogleClient { .. }
+            | Self::RemoveGoogleClient { .. }
+            | Self::CheckGoogleClient { .. }
+            | Self::MoveGoogleAccount { .. }
+            | Self::AdoptClients
+            | Self::RevokeOldGrant { .. }
+            | Self::KeepOldGrant { .. }
+            | Self::QuotaProbe { .. } => true,
+            // The app's own word to its engine. Another device changes these with ChangeSharedChoices, or the
+            // app would show one thing and the engine do another.
+            Self::SetAutoImages(_) | Self::SetAutoArchiveSignin(_) => true,
             // This Mac's OpenCode server is its own: its registration, or an address and password
             // typed here, kept here.
             Self::ConnectOpenCode { .. } | Self::StartOpenCode | Self::DisconnectOpenCode | Self::OpenCodeStatus | Self::SetOpenCodeModel { .. } => true,
@@ -1087,14 +1109,8 @@ impl Command {
             | Self::DismissRepair
             | Self::Discover { .. }
             | Self::DiscoverAccount { .. }
-            | Self::AddGoogleClient { .. }
             | Self::ListGoogleClients
             | Self::SignInClients
-            | Self::RenameGoogleClient { .. }
-            | Self::RemoveGoogleClient { .. }
-            | Self::CheckGoogleClient { .. }
-            | Self::MoveGoogleAccount { .. }
-            | Self::AdoptClients
             | Self::NoteIdentityCheck { .. }
             | Self::RefreshIdentities(_)
             | Self::LookUpMessages { .. }
@@ -1113,14 +1129,10 @@ impl Command {
             | Self::SendLater { .. }
             | Self::Reschedule { .. }
             | Self::LaterNow
-            | Self::RevokeOldGrant { .. }
-            | Self::KeepOldGrant { .. }
-            | Self::QuotaProbe { .. }
             | Self::CancelSend(_)
             | Self::ImageSenders
             | Self::AllowImages { .. }
             | Self::ForbidImages(_)
-            | Self::SetAutoImages(_)
             | Self::SetMailboxRole { .. }
             | Self::SaveDraftParts { .. }
             | Self::UndoDiscardDraft { .. }
@@ -1219,13 +1231,16 @@ impl Command {
             | Self::Undo(_) => false,
             Self::FollowUp { .. } | Self::Unfollow(_) | Self::FollowUps(_) => false,
             Self::Mute { .. } | Self::Block { .. } | Self::Quiet => false,
-            Self::Pin { .. } | Self::UndoPin(_) | Self::Pinned | Self::WatchThread { .. } | Self::WatchedThreads | Self::SetAutoArchiveSignin(_) | Self::SweepExpiredSignin => false,
+            Self::Pin { .. } | Self::UndoPin(_) | Self::Pinned | Self::WatchThread { .. } | Self::WatchedThreads | Self::SweepExpiredSignin => false,
             Self::Know(_) => false,
             // The server the app is on writes it, with the OpenCode its person connected there.
             Self::WriteDraft { .. } => false,
             Self::SuggestReplies { .. } => false,
             // This Mac's AI settings and keychain: only a client here changes or tries them.
-            Self::AiConfigSet(_) | Self::AiKeySet { .. } | Self::AiKeyClear { .. } | Self::AiTestProvider { .. } | Self::AiFetchModels { .. } => true,
+            // (But for the two a paired phone may change: sorting by itself, and one account.)
+            Self::AiConfigSet(patch) => !patch.a_phone_may_send(),
+            Self::SharedChoices | Self::ChangeSharedChoices { .. } => false,
+            Self::AiKeySet { .. } | Self::AiKeyClear { .. } | Self::AiTestProvider { .. } | Self::AiFetchModels { .. } => true,
             Self::AiSubscribe
             | Self::AiConfigGet
             | Self::TriageStatus
@@ -1453,6 +1468,8 @@ impl Command {
             | Self::AiRecentSearches => true,
             // This Mac's settings, a spend, a learning signal counted once, a model's answer.
             Self::AiConfigSet(_)
+            | Self::SharedChoices
+            | Self::ChangeSharedChoices { .. }
             | Self::AiKeySet { .. }
             | Self::AiKeyClear { .. }
             | Self::AiTestProvider { .. }
@@ -1656,7 +1673,9 @@ impl Command {
             Self::AiChatCancel { .. } => true,
             Self::AiSubscribe
             | Self::AiConfigGet
+            | Self::SharedChoices
             | Self::AiConfigSet(_)
+            | Self::ChangeSharedChoices { .. }
             | Self::AiKeySet { .. }
             | Self::AiKeyClear { .. }
             | Self::AiTestProvider { .. }

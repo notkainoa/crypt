@@ -491,13 +491,36 @@ pub fn conversation_menu(mail: &Mail, key: &inbox_api::Key) -> rune::PopupMenu {
             }
         }
     }
-    // The open conversation's More: Print… (as ⌘P and the File menu).
+    // The open conversation's More: Print… (as ⌘P and the File menu) and Unsubscribe (as ⌘U / ⌘K).
     if mail.open_key() == Some(key) {
         menu = menu.separator().item(keyed(PopupItem::new("print", w::title(w::PRINT, true)), "mod+p"));
+        if let Some(msg_id) = open_unsubscribe_id(mail, key) {
+            menu = menu.item(keyed(PopupItem::new(format!("unsubscribe:{msg_id}"), w::title(w::UNSUBSCRIBE, true)), "mod+u"));
+        }
     }
     // Contributed commands (contributed.rs): a row's, or the open conversation's More's.
     let place: fn(crate::contributed::Shown) -> bool = if mail.open_key() == Some(key) { |at| at.reader } else { |at| at.row };
     contributed_items(menu, crate::contributed::offered(mail, 1, place))
+}
+
+/// The newest message in the open conversation `key` that offers `List-Unsubscribe` and hasn't
+/// already been unsubscribed (matching `mail/commands.rs` ⌘K and `native/menu.rs` Message › Unsubscribe).
+pub(crate) fn open_unsubscribe_id(mail: &Mail, key: &inbox_api::Key) -> Option<String> {
+    if mail.open_key() != Some(key) {
+        return None;
+    }
+    mail.reader()
+        .page
+        .as_ref()
+        .and_then(|p| {
+            p.messages.iter().rev().find(|m| {
+                mail.unsubscribe_of(&m.header.id).is_some()
+                    && mail
+                        .unsub_state(&m.header.id)
+                        .is_none_or(|st| matches!(st, crate::mail::UnsubState::Failed(_)))
+            })
+        })
+        .map(|m| m.header.id.clone())
 }
 
 /// A menu item with the key that does the same beside it, as the menu bar shows it: the mouse
@@ -576,6 +599,8 @@ pub fn menu_event(id: &str) -> Option<Event> {
                 Event::Label { collection: c.to_owned(), apply: false }
             } else if let Some(id) = other.strip_prefix("contributed:") {
                 Event::Contributed(id.to_owned())
+            } else if let Some(msg_id) = other.strip_prefix("unsubscribe:") {
+                Event::Unsubscribe(msg_id.to_owned())
             } else {
                 Event::MoveTo(other.strip_prefix("move:")?.to_owned())
             }
@@ -681,6 +706,10 @@ pub fn open_alone_menu<S: Host>(mail: &Mail, key: &inbox_api::Key, anchor: rune:
             s.send(ev, tx);
             return;
         }
+        if let Some(msg_id) = picked.and_then(|id| id.strip_prefix("unsubscribe:")) {
+            s.send(Event::Unsubscribe(msg_id.to_owned()), tx);
+            return;
+        }
         match picked.and_then(menu_event) {
             // Opening it is opening it (the picks stay).
             Some(Event::OpenCursor) => s.send(Event::Activate(crate::mail::Item::Thread(one.clone())), tx),
@@ -705,6 +734,10 @@ pub fn open_menu<S: Host>(mail: &Mail, key: &inbox_api::Key, anchor: rune::Popup
     tx.popup_menu(menu, anchor, move |s: &mut S, picked, tx| {
         if let Some(ev) = picked.and_then(|id| triage_menu_event(id, key.clone())) {
             s.send(ev, tx);
+            return;
+        }
+        if let Some(msg_id) = picked.and_then(|id| id.strip_prefix("unsubscribe:")) {
+            s.send(Event::Unsubscribe(msg_id.to_owned()), tx);
             return;
         }
         if let Some(e) = picked.and_then(menu_event) {

@@ -253,6 +253,8 @@ pub enum Answer {
     AiDraft(crate::triage::AiDraft),
     /// Aplos: persisted `Last searched` threads for the Search/Ask sidebar (AiRecentSearches).
     AiRecentSearches(Vec<crate::triage::RecentSearchItem>),
+    /// Aplos: the choices the person's devices share (SharedChoices).
+    SharedChoices(crate::choices::SharedChoices),
 }
 /// How this Mac's OpenCode connection stands, for Settings › OpenCode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

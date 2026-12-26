@@ -1147,40 +1147,65 @@ mod tests {
     }
 
     /// Mail sorted with no AI connected says who sorted it until read; never when an AI is
-    /// connected (even with sorting off), unless "No AI" (`off`) is explicitly chosen.
+    /// connected (even with sorting off), unless "No AI" (`off`) is explicitly chosen. Also shows
+    /// when a chosen AI is unreachable (`absent: true` or disconnected while `auto_triage: true`)
+    /// or when the startup OpenCode probe failed (`probed: true`).
     #[test]
     fn mail_sorted_without_ai_says_so_until_it_is_read() {
         let mut mail = Mail::new(Settings::default(), test_clock(), &HashMap::new());
         landed(&mut mail, vec![make_summary("a", "Hello", NOW_MS - HOUR_MS, None, false, None, vec![])], false, 1.0);
-        let oc = |on: bool| inbox_api::OpenCode {
+        let oc = |on: bool, absent: bool| inbox_api::OpenCode {
             on,
             model: None,
             models: Vec::new(),
             address: None,
-            absent: false,
+            absent,
             here: Default::default(),
             problem: None,
             resumes_at_ms: None,
             sorting_off: false,
-            writes: on,
+            writes: on && !absent,
         };
         let with = |auto_triage: bool| Some(inbox_api::AiConfigView { auto_triage, ..Default::default() });
         assert_eq!(mail.sorted_here_line(), None, "the engine hasn't said yet");
-        mail.ai.config = with(true);
+        // Connected AI with auto_triage on: silent.
+        mail.ai.config = Some(inbox_api::AiConfigView {
+            provider: inbox_api::AiProviderId::Anthropic,
+            key_source: inbox_api::KeySource::Keychain,
+            auto_triage: true,
+            ..Default::default()
+        });
         assert_eq!(mail.sorted_here_line(), None);
         // Before OpenCode status arrives on startup, wait rather than flashing "without AI".
         mail.ai.config = with(false);
         assert_eq!(mail.sorted_here_line(), None, "wait for OpenCode startup status");
-        // OpenCode connected with sorting off (both as drafts-only and as chosen provider): silent,
-        // and does not mark the banner read.
-        mail.set_opencode(oc(true));
+        // Startup probe errored (`probed = true`, status still None): don't suppress forever.
+        mail.opencode_mut().probed = true;
+        assert!(mail.sorted_here_line().is_some_and(|w| w.contains("without AI")));
+        mail.clear_opencode();
+        assert_eq!(mail.sorted_here_line(), None, "cleared on Moved waits for fresh probe");
+        // OpenCode connected and reachable with sorting off: silent, does not mark read.
+        mail.set_opencode(oc(true, false));
         assert_eq!(mail.sorted_here_line(), None);
         assert!(!mail.sorted_here_read());
         mail.ai.config = Some(inbox_api::AiConfigView { provider: inbox_api::AiProviderId::OpenCode, auto_triage: false, ..Default::default() });
         assert_eq!(mail.sorted_here_line(), None);
+        // OpenCode connected (`on: true`) while not yet running at launch (`absent: true`): the
+        // engine finds it on its own once it starts, so never claim "None of it is sent anywhere"
+        // and keep writing buttons available (whether auto_triage is on or off).
+        mail.ai.config = Some(inbox_api::AiConfigView { provider: inbox_api::AiProviderId::OpenCode, auto_triage: true, ..Default::default() });
+        mail.set_opencode(oc(true, true));
+        assert_eq!(mail.ai_in_use(), Some(inbox_api::AiProviderId::OpenCode));
+        assert_eq!(mail.sorted_here_line(), None);
+        assert!(mail.writes_with_ai());
+        mail.ai.config = Some(inbox_api::AiConfigView { provider: inbox_api::AiProviderId::OpenCode, auto_triage: false, ..Default::default() });
+        assert_eq!(mail.sorted_here_line(), None);
+        assert!(mail.writes_with_ai());
         // Explicit "No AI" (`off: true`) wins even while OpenCode is running.
+        mail.set_opencode(oc(true, false));
         mail.ai.config = Some(inbox_api::AiConfigView { off: true, auto_triage: false, ..Default::default() });
         assert!(mail.sorted_here_line().is_some_and(|w| w.contains("without AI")));
+        assert!(!mail.writes_with_ai());
         // Another provider with a key and sorting off: silent.
         mail.ai.config = Some(inbox_api::AiConfigView {
             provider: inbox_api::AiProviderId::Anthropic,
@@ -1189,9 +1214,9 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(mail.sorted_here_line(), None);
-        // Disconnected later with no key: still shown once until "Got it".
-        mail.ai.config = with(false);
-        mail.set_opencode(oc(false));
+        // Disconnected later with no key (even if auto_triage stayed true): still shown once until "Got it".
+        mail.ai.config = with(true);
+        mail.set_opencode(oc(false, false));
         assert!(mail.sorted_here_line().is_some_and(|w| w.contains("without AI")));
         let fx = mail.step(Event::SortedHereRead, 2.0);
         assert!(fx.contains(&crate::mail::Effect::SavePanes), "kept for the next start");
@@ -1322,11 +1347,16 @@ mod tests {
         let new: Vec<Row> = ["p", "q", "r", "s"].into_iter().map(|id| Row::Thread(Summary { warning: (id == "q").then(|| "New address".to_owned()), ..row(id) })).collect();
         mail.split_cache.insert((mail.route.scope.clone(), people), make_page(people, new, test_clock()));
         assert_eq!(crate::parts::remainder::said(&mail), ["1 unusual sender"]);
+        // Reachable by keyboard via ⌘K when unusual senders exist.
+        let cmds = crate::mail::commands::build_for(&mail, crate::mail::commands::Typed::InMenu);
+        assert!(cmds.iter().any(|c| c.event == Event::ShowUnusual && c.label == "Show 1 unusual sender"));
 
         // With no unusual senders, nothing is shown at all even when other tabs have unread mail.
         let plain: Vec<Row> = ["p", "q", "r", "s"].into_iter().map(|id| Row::Thread(row(id))).collect();
         mail.split_cache.insert((mail.route.scope.clone(), people), make_page(people, plain, test_clock()));
         assert!(crate::parts::remainder::said(&mail).is_empty());
+        let cmds_none = crate::mail::commands::build_for(&mail, crate::mail::commands::Typed::InMenu);
+        assert!(!cmds_none.iter().any(|c| c.event == Event::ShowUnusual));
     }
 
     /// The number on Needs you is all of it: reading a mail doesn't lower it, being done with it does.

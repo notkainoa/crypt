@@ -448,6 +448,173 @@ fn no_ai_throws_away_a_draft_and_an_answer_that_are_on_their_way() {
     assert_eq!(last.status, inbox_api::AiChatMessageStatus::Cancelled, "{last:?}");
 }
 
+/// As a paired phone asks.
+fn phone(app: &mut App, patch: AiConfigPatch) -> Result<inbox_api::AiConfigView, inbox_api::Fault> {
+    from_a_phone(app, Command::AiConfigSet(patch))
+}
+/// The settings as a phone reads them.
+fn seen(app: &mut App) -> inbox_api::AiConfigView {
+    from_a_phone(app, Command::AiConfigGet).expect("the settings")
+}
+fn from_a_phone(app: &mut App, command: Command) -> Result<inbox_api::AiConfigView, inbox_api::Fault> {
+    let id = app.engine.submit_from(command, crate::Asker::AnotherDevice).expect("taken");
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(Instant::now() < until, "no answer");
+        match app.engine.try_event() {
+            Some(Event::Reply { id: got, result }) if got == id => {
+                return result.map(|a| match a {
+                    Answer::AiConfig(c) => c,
+                    other => panic!("not the settings: {other:?}"),
+                });
+            }
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+fn why(refused: Result<inbox_api::AiConfigView, inbox_api::Fault>) -> String {
+    match refused {
+        Err(inbox_api::Fault::Provider(p)) => p.reason.to_owned(),
+        Err(fault) => format!("{fault:?}"),
+        Ok(c) => panic!("taken: {c:?}"),
+    }
+}
+
+/// A phone turns sorting on and off, and an account in and out: turned on only for whom it showed, only
+/// while that one can be asked, and never anything else, alone or beside an allowed field.
+#[test]
+fn a_phone_changes_two_things_and_nothing_else() {
+    let provider = Provider::start("", BUSY);
+    let mut app = App::start("phone", &provider.address);
+    app.settled();
+    let (on, one) = (AiConfigPatch { auto_triage: Some(true), ..AiConfigPatch::default() }, |on| AiConfigPatch { set_account_enabled: Some(("work".into(), on)), ..AiConfigPatch::default() });
+    let shown = |p: &AiConfigPatch, who: &str| AiConfigPatch { shown_company: Some(who.into()), ..p.clone() };
+
+    // Not what the person wrote about themselves, nor the address and what it costs.
+    app.set(AiConfigPatch { personal_context: Some("I am a made-up person".into()), ..AiConfigPatch::default() });
+    let c = seen(&mut app);
+    assert_eq!((c.personal_context.as_str(), c.custom_base_url, c.daily_token_cap, c.triage_model.as_str()), ("", None, 0, ""));
+    assert_eq!(config(&mut app).personal_context, "I am a made-up person");
+
+    // What it reads is all it needs to say, and names the address of the person's own. Nobody looks
+    // whether the AI is there for the app itself, which asks often.
+    let c = config(&mut app);
+    assert_eq!((c.ready, c.phone_may_change, c.reader, c.what_is_sent), (None, false, None, None));
+    let c = seen(&mut app);
+    assert!(c.phone_may_change && c.ready == Some(true), "{c:?}");
+    assert_eq!(c.reader, Some(inbox_api::triage::MailReader::Host("127.0.0.1".into())));
+    assert!(c.what_is_sent.as_deref().is_some_and(|w| w.starts_with("New mail, mail from the last 14 days") && w.contains("sent to 127.0.0.1")), "{:?}", c.what_is_sent);
+
+    assert!(!phone(&mut app, AiConfigPatch { auto_triage: Some(false), ..AiConfigPatch::default() }).expect("off needs no name").auto_triage);
+    assert_eq!(why(phone(&mut app, on.clone())), "Invalid", "turned on without a name");
+    assert_eq!(why(phone(&mut app, shown(&on, "OpenAI"))), "companyChanged");
+    assert!(phone(&mut app, shown(&on, "127.0.0.1")).expect("on").auto_triage);
+
+    assert!(phone(&mut app, one(false)).expect("out").disabled_accounts.contains("work"));
+    assert_eq!(why(phone(&mut app, one(true))), "Invalid");
+    assert_eq!(why(phone(&mut app, shown(&one(true), "OpenAI"))), "companyChanged");
+    assert!(phone(&mut app, shown(&one(true), "127.0.0.1")).expect("in").disabled_accounts.is_empty());
+    for on in [true, false] {
+        let gone = AiConfigPatch { set_account_enabled: Some(("somebody-else".into(), on)), shown_company: Some("127.0.0.1".into()), ..AiConfigPatch::default() };
+        assert_eq!(why(phone(&mut app, gone)), "Invalid");
+    }
+
+    // Everything else, alone and beside what is allowed.
+    let before = seen(&mut app);
+    let none = AiConfigPatch::default;
+    let others = [
+        none(),
+        AiConfigPatch { provider: Some(AiProviderId::Gemini), ..none() },
+        AiConfigPatch { triage_model: Some("model-two".into()), ..none() },
+        AiConfigPatch { chat_model: Some("model-two".into()), ..none() },
+        AiConfigPatch { triage_reasoning: Some(inbox_api::triage::ReasoningLevel::High), ..none() },
+        AiConfigPatch { chat_reasoning: Some(inbox_api::triage::ReasoningLevel::High), ..none() },
+        AiConfigPatch { custom_base_url: Some("https://example.com".into()), ..none() },
+        AiConfigPatch { clear_custom_base_url: true, ..none() },
+        AiConfigPatch { from_now: true, ..none() },
+        AiConfigPatch { daily_token_cap: Some(1), ..none() },
+        AiConfigPatch { personal_context: Some("x".into()), ..none() },
+        AiConfigPatch { catchup_scope: Some(TriageCatchupScope::Everything), ..none() },
+        AiConfigPatch { off: Some(true), ..none() },
+        AiConfigPatch { off: Some(false), ..none() },
+    ];
+    for (n, other) in others.into_iter().enumerate() {
+        assert_eq!(why(phone(&mut app, other.clone())), "Invalid", "{n}");
+        if n > 0 {
+            let beside = AiConfigPatch { auto_triage: Some(true), shown_company: Some("127.0.0.1".into()), ..other };
+            assert_eq!(why(phone(&mut app, beside)), "Invalid", "{n} beside an allowed one");
+        }
+    }
+    for forbidden in [Command::AiKeySet { provider: AiProviderId::OpenAi, key: Zeroizing::new("sk-x".into()) }, Command::AiKeyClear { provider: AiProviderId::OpenAi }] {
+        let id = app.engine.submit_from(forbidden, crate::Asker::AnotherDevice).expect("taken");
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < until);
+            if let Some(Event::Reply { id: got, result }) = app.engine.try_event() && got == id {
+                assert!(matches!(result, Err(inbox_api::Fault::Invalid)));
+                break;
+            }
+        }
+    }
+    let after = seen(&mut app);
+    assert_eq!(after, inbox_api::AiConfigView { daily_tokens_used: after.daily_tokens_used, ..before }, "nothing of it was taken");
+}
+
+/// The app's window hears of what a phone changed at once: mail must never go to an AI while the Mac says
+/// that sorting is off.
+#[test]
+fn the_app_hears_what_a_phone_turned_on_or_off() {
+    let provider = Provider::start("", BUSY);
+    let mut app = App::start("phone-heard", &provider.address);
+    app.settled();
+    // Whoever changes them, by the numbers since: none without a change.
+    let mut last = None;
+    for on in [false, true, false] {
+        let patch = AiConfigPatch { auto_triage: Some(on), shown_company: on.then(|| "127.0.0.1".into()), ..AiConfigPatch::default() };
+        app.engine.submit_from(Command::AiConfigSet(patch), crate::Asker::AnotherDevice).expect("taken");
+        let (until, mut settings, mut told) = (Instant::now() + Duration::from_secs(30), last, false);
+        while settings == last || !told {
+            assert!(Instant::now() < until, "on: {on}, the number is another: {}, the notice came: {told}", settings != last);
+            match app.engine.try_event() {
+                Some(Event::TriageProgress(p)) => settings = Some(p.settings),
+                Some(Event::Notice(inbox_api::Notice::Changed { directory: true, .. })) => told = true,
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        last = settings;
+        assert_eq!(config(&mut app).auto_triage, on);
+    }
+}
+
+/// With no AI to ask, a phone turns nothing on, and off always works; under "No AI" it is told of nobody
+/// who gets the mail.
+#[test]
+fn a_phone_turns_nothing_on_without_an_ai() {
+    let provider = Provider::start("", BUSY);
+    let mut app = App::start("phone-none", &provider.address);
+    app.settled();
+    let on = AiConfigPatch { auto_triage: Some(true), shown_company: Some("127.0.0.1".into()), ..AiConfigPatch::default() };
+    app.ask(Command::AiKeyClear { provider: AiProviderId::OpenAi });
+    assert_eq!(seen(&mut app).ready, Some(false));
+    assert_eq!(why(phone(&mut app, on.clone())), "aiNotReady");
+    assert!(!phone(&mut app, AiConfigPatch { auto_triage: Some(false), ..AiConfigPatch::default() }).expect("off").auto_triage);
+    app.key("sk-two");
+    app.set(AiConfigPatch { off: Some(true), ..AiConfigPatch::default() });
+    let c = seen(&mut app);
+    assert!(c.off && c.ready == Some(false) && c.reader.is_none() && c.what_is_sent.is_none(), "{c:?}");
+    assert_eq!(why(phone(&mut app, on)), "aiNotReady");
+    assert!(seen(&mut app).off, "that stays the Mac's to end");
+    // Ollama that isn't running: looked at, and not taken to be there.
+    app.set(AiConfigPatch { provider: Some(AiProviderId::Ollama), custom_base_url: Some("http://127.0.0.1:1".into()), ..AiConfigPatch::default() });
+    assert_eq!(seen(&mut app).ready, Some(false));
+    app.set(AiConfigPatch { custom_base_url: Some(provider.address.clone()), ..AiConfigPatch::default() });
+    let c = seen(&mut app);
+    assert_eq!((c.ready, c.reader), (Some(true), Some(inbox_api::triage::MailReader::ThisMac)));
+}
+
 fn config(app: &mut App) -> inbox_api::AiConfigView {
     let Answer::AiConfig(config) = app.ask(Command::AiConfigGet) else { panic!("no settings") };
     config

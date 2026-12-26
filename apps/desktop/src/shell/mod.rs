@@ -276,7 +276,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     };
     let body = if docked {
         // What the band said of the mail, in the sidebar while the band is gone.
-        let extras: Vec<El> = if zen::band_shown() < 1.0 { crate::parts::clean::new_senders(s, &k, || crate::parts::sidebar::PINNED - 40.0).into_iter().chain(zen::away(s, &k)).chain(crate::onboard::backfill(s).map(|b| crate::onboard::kit::backfill(&k, b, crate::parts::sidebar::PINNED - 40.0))).collect() } else { Vec::new() };
+        let extras: Vec<El> = if zen::band_shown() < 1.0 { crate::parts::clean::new_senders(s, &k, || crate::parts::sidebar::PINNED - 40.0).map(|(el, _)| el).into_iter().chain(zen::away(s, &k)).chain(crate::onboard::backfill(s).map(|b| crate::onboard::kit::backfill(&k, b, crate::parts::sidebar::PINNED - 40.0).0)).collect() } else { Vec::new() };
         // The sidebar rides the slot's end, so it comes in from the window's edge as the slot opens.
         let slot = col().key("sidebar-slot").w(side).h_full().min_w(0.0).clip_rounded(0.0).transition(rune::Transition::none()).instant_changes().children((side > 0.0).then(|| crate::parts::sidebar::pinned::<App>(&k, mail, &s.accounts, crate::native::update_state(s) == crate::native::Update::Ready, head, lead, extras).ml(side - crate::parts::sidebar::PINNED)));
         rune::row()

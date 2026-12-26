@@ -2282,23 +2282,22 @@ fn ai_parts<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> AiParts 
                         .color(if enabled { i.text } else { i.faint })
                         .a11y_hidden(),
                 )
-                .child(toggle_switch::<S>(
+                .children((enabled || pages::may_turn_on(mail)).then(|| toggle_switch::<S>(
                     k,
                     &format!("ai-account-{}", acct_id),
                     &format!("Sort {title} with AI"),
                     enabled,
                     move |s, next_enabled, tx| {
-                        s.ai_ask(
-                            AiReq::ConfigSet(AiConfigPatch {
-                                set_account_enabled: Some((acct_for_toggle.clone(), next_enabled)),
-                                from_now: next_enabled && provider == AiProviderId::OpenCode,
-                                ..AiConfigPatch::default()
-                            }),
-                            tx,
-                        );
+                        let patch = AiConfigPatch {
+                            set_account_enabled: Some((acct_for_toggle.clone(), next_enabled)),
+                            from_now: next_enabled && provider == AiProviderId::OpenCode,
+                            ..AiConfigPatch::default()
+                        };
+                        let patch = pages::for_whom(s.mail(), patch);
+                        s.ai_ask(AiReq::ConfigSet(patch), tx);
                         s.ai_ask(AiReq::Status, tx);
                     },
-                ));
+                )));
             acct_rows.push(card_row(
                 k,
                 &format!("ai-account-row-{}", acct_id),

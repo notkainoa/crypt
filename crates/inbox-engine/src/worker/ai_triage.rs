@@ -69,6 +69,9 @@ fn asks_another(before: &StoredAiConfig, saved: &StoredAiConfig) -> bool {
         || saved.custom_base_url != before.custom_base_url
 }
 
+/// How long what a phone was told of Ollama counts for what it changes next.
+const LOOK_LASTS: Duration = Duration::from_secs(60);
+
 /// Per-worker runtime state for the off-actor triage pipeline.
 #[derive(Default)]
 pub(super) struct TriageRunner {
@@ -87,6 +90,8 @@ pub(super) struct TriageRunner {
     pub(super) model_cache: BTreeMap<AiProviderId, (Instant, AiModelsList)>,
     pub(super) processing: BTreeSet<(String, String)>,
     pub(super) auth_paused: Option<AiProviderId>,
+    /// Whether Ollama answered at this port when a phone last asked for the settings.
+    ollama: Option<(Instant, u16, bool)>,
     pub(super) backoff_until: Option<Instant>,
     /// Batches in a row that got no answer in time.
     pub(super) timeouts: u32,
@@ -254,6 +259,76 @@ impl Worker {
         Ok(v)
     }
 
+    /// A phone asks for them. Whether Ollama is there is looked at first, beside everything else.
+    pub(super) fn aplos_phone_asks(&mut self, id: u64) -> Result<()> {
+        let c = self.store.ai_config()?;
+        if !c.off && c.provider == AiProviderId::Ollama
+            && let Some(port) = provider::port_here(c.custom_base_url.as_deref())
+        {
+            self.jobs.spawn(async move { Done::OllamaLooked { id, port, here: caught_or("Ollama", provider::answers_here(port), || false).await } });
+            return Ok(());
+        }
+        self.reply(id, Ok(Answer::AiConfig(self.aplos_config_for_a_phone()?)));
+        Ok(())
+    }
+
+    pub(super) fn aplos_ollama_looked(&mut self, id: u64, port: u16, here: bool) {
+        self.triage.ollama = Some((Instant::now(), port, here));
+        self.reply(id, self.aplos_config_for_a_phone().map(Answer::AiConfig));
+    }
+
+    /// The same with what a paired phone needs beside it, and without what it doesn't show.
+    pub(super) fn aplos_config_for_a_phone(&self) -> Result<AiConfigView> {
+        let (c, mut v) = (self.store.ai_config()?, self.aplos_config_view()?);
+        let ready = self.aplos_ready(&c, v.key_source);
+        v.ready = Some(ready);
+        v.writes = Some(if c.provider == AiProviderId::OpenCode { !c.off && self.open_writes() } else { ready });
+        v.phone_may_change = true;
+        if !c.off {
+            v.reader = Some(v.reads());
+            v.what_is_sent = Some(v.sorting_sends(self.open_reads_arrivals_only(&c), if cfg!(target_os = "macos") { "your Mac" } else { "your computer" }));
+        }
+        Ok(v.for_another_device())
+    }
+
+    /// Whether the chosen provider can sort now, by what is here: nothing is sent to find out, nor
+    /// started. Ollama is as a phone last saw it, a moment ago; not looked at, or on another computer, it
+    /// is taken to be there.
+    fn aplos_ready(&self, c: &inbox_store::triage::StoredAiConfig, key: KeySource) -> bool {
+        match c.provider {
+            _ if c.off => false,
+            AiProviderId::OpenCode => self.open_sorts(),
+            AiProviderId::Ollama => {
+                let port = provider::port_here(c.custom_base_url.as_deref());
+                self.triage.ollama.is_none_or(|(at, looked_at, here)| here || Some(looked_at) != port || at.elapsed() >= LOOK_LASTS)
+            }
+            p => key != KeySource::None && self.triage.auth_paused != Some(p),
+        }
+    }
+
+    /// Whether a paired phone may make this change now (`AiConfigPatch::a_phone_may_send` has seen to
+    /// what it may change at all): an account that is here, and turned on only while the AI can sort and
+    /// is the one the phone named. By how it stands now, not by what the phone read.
+    pub(super) fn aplos_phone_may(&self, patch: &AiConfigPatch) -> Result<()> {
+        if let Some((account, _)) = &patch.set_account_enabled
+            && !self.store.has_account(account)?
+        {
+            return Err(Fault::Invalid);
+        }
+        if !patch.turns_on() {
+            return Ok(());
+        }
+        let refused = |reason| Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::InvalidRequest, reason)));
+        let now = self.aplos_config_for_a_phone()?;
+        if now.ready != Some(true) {
+            return refused("aiNotReady");
+        }
+        if patch.shown_company.as_deref() != Some(now.reads().shown()) {
+            return refused("companyChanged");
+        }
+        Ok(())
+    }
+
     pub(super) fn aplos_config_set(&mut self, mut patch: AiConfigPatch) -> Result<Answer> {
         if patch.daily_token_cap.is_some_and(|c| c > 100_000_000) {
             return Err(Fault::Invalid);
@@ -322,6 +397,8 @@ impl Worker {
         }
         self.triage_kick();
         self.tell_triage(Count::Now, None);
+        // And to those who don't hear of the sorting itself: another device that shows these settings.
+        self.notice(Notice::Changed { revision: self.revision, accounts: vec![], threads: vec![], directory: true, list: false, reader: false, whole_account: false });
         Ok(Answer::AiConfig(self.aplos_config_view()?))
     }
 
@@ -2481,8 +2558,19 @@ impl Worker {
             in_flight_done: self.triage.in_flight_done,
             in_flight_total: self.triage.in_flight_total,
             last_run_summary: self.triage.last_run_summary.clone(),
+            settings: settings_number(cfg),
         }));
     }
+}
+
+/// A number for these settings, another one for others (`TriageProgress::settings`). Other devices hear it
+/// too, so nothing of what the person wrote about themselves is in it, nor of a key.
+fn settings_number(cfg: &StoredAiConfig) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let told = StoredAiConfig { personal_context: String::new(), keys: BTreeMap::new(), ..cfg.clone() };
+    let mut number = std::hash::DefaultHasher::new();
+    serde_json::to_string(&told).unwrap_or_default().hash(&mut number);
+    number.finish().max(1)
 }
 
 #[cfg(test)]

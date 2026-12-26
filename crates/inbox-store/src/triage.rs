@@ -206,6 +206,12 @@ impl StoredAiConfig {
             catchup_scope: self.catchup_scope,
             disabled_accounts: self.disabled_accounts.clone(),
             off: self.off,
+            // (The engine's to say.)
+            ready: None,
+            writes: None,
+            phone_may_change: false,
+            reader: None,
+            what_is_sent: None,
         }
     }
 
@@ -679,6 +685,11 @@ impl Store {
         }
         tx.commit()?;
         Ok(n)
+    }
+
+    /// Whether there is an account of this id.
+    pub fn has_account(&self, id: &str) -> Result<bool> {
+        Ok(self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?1)")?.query_row([id], |r| r.get(0))?)
     }
 
     /// Mark stale the decisions made on this device that were still waiting for a model

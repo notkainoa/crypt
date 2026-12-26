@@ -1242,9 +1242,10 @@ fn left_out_line<S: Host>(k: &Kit, out: [Vec<String>; 2]) -> El {
         .child(k.interactive(all))
 }
 
-/// A recipient field: its tokens, then what's being typed, and floating under it the people
-/// that match.
-fn recipients<S: Host>(k: &Kit, mail: &Mail, c: &Composer, f: Field, label: &str, trailing: Option<El>) -> El {
+/// A recipient field: its tokens, then what's being typed, and (for full-page compose) floating
+/// matches attached to its slot. Inline reply/forward cards mount the popup outside
+/// `compose-fields-scroll` so 40+ recipients stay capped while matches open upwards unclipped.
+fn recipients<S: Host>(k: &Kit, mail: &Mail, c: &Composer, f: Field, label: &str, trailing: Option<El>, attach_popup: bool) -> El {
     let i = theme::ink(k.dark);
     let mut line = row().key(format!("compose-{label}-line")).grow(1.0).min_w(0.0).py(2.0).gap(6.0).center_y().flex_wrap();
     let count = c.tokens(f).len();
@@ -1350,24 +1351,80 @@ fn recipients<S: Host>(k: &Kit, mail: &Mail, c: &Composer, f: Field, label: &str
     let note = note.map(|why| row().key(format!("compose-note-{label}")).w_full().pl(LABEL_W + 8.0).pr(8.0).pb(8.0).child(text(why).font(ty::UI).color(k.c.danger.fg).wrap().w_full().min_w(0.0)));
     // The row and its note in a slot keyed by the field, so the row keeps one path in the tree
     // (`field_key`) whether a note or the people show under it: it never unmounts under the caret.
-    let slot = col().key(format!("compose-{label}-slot")).w_full().child(row_).children(note);
-    if found.is_empty() {
+    let slot_key = format!("compose-{label}-slot");
+    let slot = col().key(slot_key.clone()).w_full().child(row_).children(note);
+    if !attach_popup || found.is_empty() {
         return slot;
     }
-    // The people that match, floating under the field: the highlighted one is what Tab or Enter
-    // takes. A screen reader hears how many as the list comes.
-    // Out of the rows' flow, so the fields, the message and Send below never move as it comes and
-    // goes; painted over them and taking the press first where it covers them.
-    // A press on a row keeps the keys in the field (the list shows only while it has them), so
-    // the press lands on the row and picks it.
-    // Its top is the field's slot as laid out (the row, its wrapped tokens and its note), so it
-    // sits under the last thing the field shows.
-    let top = rune::memo::layout_size(&format!("compose-{label}-slot")).map_or(row_h(), |[_, h]| h);
-    let mut list = col()
+    let open_above = suggestions_open_above(
+        false,
+        FIELDS_RECT.with(rune::Live::get),
+        found.len(),
+        found.iter().filter(|(_, addr)| c.doubt(addr, mail.doubtful()).is_some()).count(),
+        theme::frame::body() + 48.0,
+        theme::frame::safe()[2],
+    );
+    match people_popup::<S>(k, mail, c, f, label, &slot_key, open_above) {
+        Some(list) => slot.child(list),
+        None => slot,
+    }
+}
+
+thread_local! {
+    /// Last drawn window rect (`[x, y, w, h]`) of `compose-fields-wrap`, used to decide whether
+    /// recipient suggestions have room below or should open upwards above the fields.
+    static FIELDS_RECT: rune::Live<[f32; 4]> = rune::Live::new([0.0; 4]);
+}
+
+/// Whether the recipient suggestion popup should open upwards above the fields rather than below.
+/// Opens upwards when room below the fields is smaller than the popup's estimated height and there
+/// is more room above; on frame 0 (before layout rect is known), inline reply/forward cards open
+/// upwards because they dock at the bottom of the conversation viewport.
+fn suggestions_open_above(
+    card: bool,
+    fields_rect: [f32; 4],
+    count: usize,
+    doubt_count: usize,
+    window_h: f32,
+    safe_bottom: f32,
+) -> bool {
+    let popup_h = 8.0 + count as f32 * 38.0 + doubt_count as f32 * 22.0;
+    if fields_rect[3] > 0.0 {
+        let room_below = (window_h - safe_bottom - (fields_rect[1] + fields_rect[3])).max(0.0);
+        let room_above = (fields_rect[1] - 48.0).max(0.0);
+        room_below < popup_h && room_above > room_below
+    } else {
+        card
+    }
+}
+
+/// Floating listbox of recipient matches for `f`, anchored to `anchor_key` either below or above
+/// it. Doubtful / look-alike warnings sit on their own wrapping second line so they are never cut
+/// short at narrow widths.
+fn people_popup<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    c: &Composer,
+    f: Field,
+    label: &str,
+    anchor_key: &str,
+    open_above: bool,
+) -> Option<El> {
+    let found = if *mail.overlay() == crate::mail::Overlay::None {
+        c.suggestions(f, mail.people(), mail.doubtful())
+    } else {
+        Vec::new()
+    };
+    if found.is_empty() {
+        return None;
+    }
+    let i = theme::ink(k.dark);
+    let at = c.pick_at.min(found.len().saturating_sub(1));
+    let anchor_h = rune::memo::layout_size(anchor_key).map_or(row_h(), |[_, h]| h);
+    let list = col()
         .key(format!("people-{label}"))
         .role("listbox")
         .label(crate::words::plural(found.len(), "{n} suggestion", "{n} suggestions"))
-        .pin(Some(LABEL_W + 8.0), Some(top), Some(0.0), None)
         .padding(4.0)
         .gap(2.0)
         .radius(10.0)
@@ -1377,36 +1434,61 @@ fn recipients<S: Host>(k: &Kit, mail: &Mail, c: &Composer, f: Field, label: &str
         .transition(rune::Transition::none())
         .instant_changes()
         .raise();
-    list = k.elevate(list, &k.elevation.overlay);
+    let list = if open_above {
+        list.pin(Some(LABEL_W + 8.0), None, Some(0.0), Some(anchor_h + 4.0))
+    } else {
+        list.pin(Some(LABEL_W + 8.0), Some(anchor_h), Some(0.0), None)
+    };
+    let mut list = k.elevate(list, &k.elevation.overlay);
     list = list.child(el().key(format!("people-{label}-count")).w(0.0).h(0.0).role("status").label(crate::words::plural(found.len(), "{n} suggestion. Up and Down choose, Tab adds", "{n} suggestions. Up and Down choose, Tab adds")).live_region(LiveRegion::Polite));
     for (n, p) in found.iter().enumerate() {
         let token = Composer::token_of(p);
         let on = n == at;
         let (name, addr) = p;
         let named = !name.trim().is_empty() && name != addr;
-        // One the impostor guard doubts says so beside it, its glyph in the warning's colour (W7).
+        // One the impostor guard doubts says so on a wrapping second line so it is never cut off
+        // at narrow widths, its glyph in the warning's colour (W7).
         let doubt = c.doubt(addr, mail.doubtful());
         let said = if named { format!("{name}, {addr}") } else { addr.clone() };
-        let pick = row()
+        let head = row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .min_w(0.0)
+            .a11y_hidden()
+            .children(named.then(|| text(name.clone()).font(weight(ty::ROW, 520.0)).color(i.text).truncate().shrink().min_w(0.0)))
+            .child(text(addr.clone()).font(ty::UI).color(i.muted).truncate().shrink().min_w(0.0));
+        let pick = col()
             .key(format!("compose-{label}-person-{addr}"))
             .role("option")
             .label(doubt.as_ref().map_or_else(|| said.clone(), |why| format!("{said}, {why}")))
             .position_in_set(n + 1, found.len())
             .checked(on)
-            .h(36.0)
+            .w_full()
+            .min_h(36.0)
             .px(10.0)
-            .gap(12.0)
-            .center_y()
+            .py(6.0)
+            .gap(3.0)
+            .justify_center()
             .radius(8.0)
             .fill(if on { i.selection } else { rune::Color::TRANSPARENT })
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-            .children(named.then(|| text(name.clone()).font(weight(ty::ROW, 520.0)).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden()))
-            .child(text(addr.clone()).font(ty::UI).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden())
-            .children(doubt.map(|why| row().gap(5.0).center_y().min_w(0.0).shrink().a11y_hidden().child(icon(&crate::parts::impostor::ALERT, 12.0).color(k.c.danger.fg)).child(text(why).font(ty::META).color(i.muted).truncate().shrink())))
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(head)
+            .children(doubt.map(|why| {
+                row()
+                    .key(format!("compose-{label}-doubt-{addr}"))
+                    .w_full()
+                    .gap(5.0)
+                    .items_start()
+                    .a11y_hidden()
+                    .child(el().pt(2.0).child(icon(&crate::parts::impostor::ALERT, 12.0).color(k.c.danger.fg)))
+                    .child(text(why).font(ty::META).color(i.muted).wrap().grow(1.0).min_w(0.0))
+            }))
             .on_press_tx(move |s: &mut S, _tx: &mut Tx| s.compose_pick(f, token.clone()));
         list = list.child(k.interactive(pick));
     }
-    slot.child(list)
+    Some(list)
 }
 
 /// The writing area: the fields in quiet rows, then the message in the reading type at the
@@ -1576,6 +1658,7 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
             (more, from) => Some(row().gap(4.0).center_y().min_w(0.0).shrink().children(from).children(more)),
         }
     };
+    let card = d.thread.is_some() && !mail.composing_new();
     let mut fields = col().key("compose-fields").w_full();
     // A reply's rows, opened from its "Reply to" line: a chevron at To's end folds them back.
     // A forward's To row carries a right-aligned chevron: down when title is hidden, up when open
@@ -1605,10 +1688,10 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         }
         if to_cc {
             let ask_bcc = (!to_bcc).then(|| quiet_add("compose-show-bcc", "Bcc", "Add Bcc", crate::words::bcc_key_hint(), Field::Bcc));
-            fields = fields.child(inset_rule()).child(recipients::<S>(k, mail, c, Field::Cc, "Cc", ask_bcc));
+            fields = fields.child(inset_rule()).child(recipients::<S>(k, mail, c, Field::Cc, "Cc", ask_bcc, !card));
         }
         if to_bcc {
-            fields = fields.child(inset_rule()).child(recipients::<S>(k, mail, c, Field::Bcc, "Bcc", None));
+            fields = fields.child(inset_rule()).child(recipients::<S>(k, mail, c, Field::Bcc, "Bcc", None, !card));
         }
     } else if recipients_folded(c) {
         // A reply: "Reply to …" on one line, a press (or ⇧⌘O, or Tab to it and Return) opens
@@ -1621,13 +1704,13 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     } else if fwd {
         // Forward: render only active recipient rows, with Option A label-indented hairlines
         // between consecutive rows and none beneath To when it stands alone.
-        fields = fields.child(recipients::<S>(k, mail, c, Field::To, "To", trailing(more, pick_inline)));
+        fields = fields.child(recipients::<S>(k, mail, c, Field::To, "To", trailing(more, pick_inline), !card));
         if fwd_cc {
             let ask_bcc = (!fwd_bcc).then(|| quiet_add("compose-show-bcc", "Bcc", "Add Bcc", crate::words::bcc_key_hint(), Field::Bcc));
-            fields = fields.child(inset_rule()).child(recipients::<S>(k, mail, c, Field::Cc, "Cc", ask_bcc));
+            fields = fields.child(inset_rule()).child(recipients::<S>(k, mail, c, Field::Cc, "Cc", ask_bcc, !card));
         }
         if fwd_bcc {
-            fields = fields.child(inset_rule()).child(recipients::<S>(k, mail, c, Field::Bcc, "Bcc", None));
+            fields = fields.child(inset_rule()).child(recipients::<S>(k, mail, c, Field::Bcc, "Bcc", None, !card));
         }
     } else if f.show_cc {
         // Bcc on its own row once asked for (or holding someone); beside a Cc a reply all
@@ -1636,14 +1719,14 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         let bcc = bcc_shown(d);
         let ask_bcc = (!bcc).then(|| quiet_add("compose-show-bcc", "Bcc", "Add Bcc", crate::words::bcc_key_hint(), Field::Bcc));
         fields = fields
-            .child(recipients::<S>(k, mail, c, Field::To, "To", trailing(more, pick_inline)))
+            .child(recipients::<S>(k, mail, c, Field::To, "To", trailing(more, pick_inline), !card))
             .child(inset_rule())
-            .child(recipients::<S>(k, mail, c, Field::Cc, "Cc", ask_bcc));
+            .child(recipients::<S>(k, mail, c, Field::Cc, "Cc", ask_bcc, !card));
         if bcc {
-            fields = fields.child(inset_rule()).child(recipients::<S>(k, mail, c, Field::Bcc, "Bcc", None));
+            fields = fields.child(inset_rule()).child(recipients::<S>(k, mail, c, Field::Bcc, "Bcc", None, !card));
         }
     } else {
-        fields = fields.child(recipients::<S>(k, mail, c, Field::To, "To", trailing(more, pick_inline)));
+        fields = fields.child(recipients::<S>(k, mail, c, Field::To, "To", trailing(more, pick_inline), !card));
     }
     if let Some(b) = pick_below {
         let h = row_h();
@@ -1824,7 +1907,6 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         // Each paragraph in its own direction, as the system's text fields do: a reply written
         // in Arabic or Hebrew lines up on the right, a Latin line under it on the left.
         .dir_by_paragraph();
-    let card = d.thread.is_some() && !mail.composing_new();
     // The message grows with its text, with no viewport of its own: the reader (or the new
     // message's page) scrolls to follow the caret, as a browser does for a growing textarea.
     // An inline reply starts compact (~1.5 lines) so there isn't excess void above the quote
@@ -2153,15 +2235,33 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     } else {
         writing
     };
-    let suggestions_open = *mail.overlay() == crate::mail::Overlay::None
-        && [Field::To, Field::Cc, Field::Bcc]
-            .into_iter()
-            .any(|f| !c.suggestions(f, mail.people(), mail.doubtful()).is_empty());
     // Cap wrapped recipient/header rows inside an inline reply/forward card so 40+ recipients
-    // scroll cleanly instead of pushing the card's top off-screen; skip the scroll clip while
-    // recipient suggestions are open so `.pin().raise()` matches and lookalike warnings are never
-    // clipped.
-    let fields = if card && !suggestions_open {
+    // scroll cleanly without pushing the card off-screen. Mount the suggestion popup on the outer
+    // `compose-fields-wrap` (outside `compose-fields-scroll`) and flip it upwards above the fields
+    // when room below is short so matches and look-alike warnings are never clipped.
+    let card_popup = if card && *mail.overlay() == crate::mail::Overlay::None {
+        [(Field::To, "To"), (Field::Cc, "Cc"), (Field::Bcc, "Bcc")]
+            .into_iter()
+            .find_map(|(fld, lbl)| {
+                let found = c.suggestions(fld, mail.people(), mail.doubtful());
+                if found.is_empty() {
+                    return None;
+                }
+                let doubt_count = found.iter().filter(|(_, addr)| c.doubt(addr, mail.doubtful()).is_some()).count();
+                let open_above = suggestions_open_above(
+                    true,
+                    FIELDS_RECT.with(rune::Live::get),
+                    found.len(),
+                    doubt_count,
+                    theme::frame::body() + 48.0,
+                    theme::frame::safe()[2],
+                );
+                people_popup::<S>(k, mail, c, fld, lbl, "compose-fields-wrap", open_above)
+            })
+    } else {
+        None
+    };
+    let fields = if card {
         col()
             .key("compose-fields-scroll")
             .w_full()
@@ -2171,6 +2271,14 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     } else {
         fields
     };
+    let fields = FIELDS_RECT.with(|r| {
+        col()
+            .key("compose-fields-wrap")
+            .w_full()
+            .child(fields)
+            .children(card_popup)
+            .drawn_rect_into(r)
+    });
     let doc = doc.children(server_bar::<S>(k, mail, c, d)).children(line_top.map(|(line, _)| text(line.clone()).key("compose-line").role("status").font(ty::META).color(i.muted).wrap().w_full().pb(6.0))).child(fields).child(rule()).child(writing);
     // Send stays with the writing, just under it as it grows, and holds to the pane's foot once
     // the message reaches it.
@@ -3673,6 +3781,49 @@ mod tests {
         rt.invalidate();
         rt.frame(0.1);
         assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("compose-ai-notes-tones")));
+    }
+
+    #[test]
+    fn suggestions_flip_upwards_when_room_below_is_short_and_keep_doubt_unclipped() {
+        // Inline reply/forward card opens upwards on frame 0 (before drawn rect exists), and also
+        // when the fields sit near the bottom of the viewport with more room above than below.
+        assert!(suggestions_open_above(true, [0.0; 4], 5, 1, 760.0, 0.0));
+        assert!(!suggestions_open_above(false, [0.0; 4], 5, 1, 760.0, 0.0));
+        // Sticky inline dock near bottom (y=580, h=40 -> 140pt below, 532pt above) -> opens above.
+        assert!(suggestions_open_above(true, [24.0, 580.0, 620.0, 40.0], 5, 1, 760.0, 0.0));
+        // Near top of viewport (y=80, h=40 -> 640pt below, 32pt above) -> opens below.
+        assert!(!suggestions_open_above(true, [24.0, 80.0, 620.0, 40.0], 5, 1, 760.0, 0.0));
+
+        // Render a narrow 340pt suggestion popup containing a look-alike address warning: the
+        // warning sits on its own wrapping line so it is never truncated.
+        use crate::parts::thread::summary::tests::ReaderTestHost;
+        fn popup_view(s: &ReaderTestHost, cx: &mut rune::Cx<ReaderTestHost>) -> El {
+            let settings = s.mail.settings();
+            let look = theme::begin(cx, false, &settings.theme, settings.accent, s.mail.clock());
+            let k = theme::kit(look);
+            let inner = people_popup::<ReaderTestHost>(&k, &s.mail, &s.composer, Field::To, "To", "anchor", false)
+                .unwrap_or_else(rune::el);
+            rune_kit::root(col().key("window").w_full().h_full().child(col().key("anchor").w_full().h(40.0).child(inner)), Vec::new())
+        }
+        let mut composer = test_composer_with_sig("");
+        composer.to.focused = true;
+        composer.to.replace_text("alex".to_owned());
+        let mut host = ReaderTestHost::writing(composer);
+        let people = vec![
+            ("Alex Rivera".to_owned(), "alex@northwind.example".to_owned()),
+            ("Alex Rivera".to_owned(), "alex@northvvind.example".to_owned()),
+        ];
+        let doubtful = vec![("alex@northvvind.example".to_owned(), "Not their usual address".to_owned())];
+        host.mail.set_people_for_test(people, doubtful);
+        let mut rt = rune::Runtime::new(host, popup_view, (340.0, 320.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let els = rt.elements();
+        let rect = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect);
+        let normal_rect = rect("compose-To-person-alex@northwind.example").expect("normal suggestion");
+        let doubt_rect = rect("compose-To-person-alex@northvvind.example").expect("doubtful suggestion");
+        let doubt_row = rect("compose-To-doubt-alex@northvvind.example").expect("doubt warning line");
+        assert!(doubt_rect[3] > normal_rect[3] + 10.0, "doubt warning must sit on its own line: normal={normal_rect:?} doubt={doubt_rect:?}");
+        assert!(doubt_row[3] >= 14.0, "doubt warning line should have full text height: {doubt_row:?}");
     }
 }
 

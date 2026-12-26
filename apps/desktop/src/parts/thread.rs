@@ -3627,7 +3627,7 @@ fn unshowable<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage, look: ReaderLook
                 .child(quiet_button::<S>(k, &format!("show-original-{id}"), "Show original", Event::ShowOriginal(id.clone())))
                 .child(
                     quiet_button::<S>(k, &format!("report-issue-{id}"), crate::words::REPORT_ISSUE, Event::ReportIssue)
-                        .help("Opens a public GitHub issue in your browser; nothing is sent until you submit."),
+                        .help("GitHub gets the version, the system and the crash's place when the page opens; nothing else until you submit."),
                 ),
         );
     }
@@ -3734,8 +3734,15 @@ fn open_reader_more_menu<S: Host>(
     if can_remind {
         menu = menu.item(keyed(PopupItem::new("remind", w::title(w::REMIND, true)), "h"));
     }
+    if let Some(msg_id) = crate::parts::list::open_unsubscribe_id(mail, key) {
+        menu = menu.separator().item(keyed(PopupItem::new(format!("unsubscribe:{msg_id}"), w::title(w::UNSUBSCRIBE, true)), "mod+u"));
+    }
     let target = key.clone();
     tx.popup_menu(menu, REPLY_MORE, move |s: &mut S, picked, tx| {
+        if let Some(msg_id) = picked.and_then(|id| id.strip_prefix("unsubscribe:")) {
+            s.send(Event::Unsubscribe(msg_id.to_owned()), tx);
+            return;
+        }
         if let Some(e) = picked.and_then(crate::parts::list::menu_event) {
             s.send(Event::Bound(target.clone(), Box::new(e)), tx);
         }
@@ -5266,6 +5273,7 @@ mod tests {
 
     struct HeaderTestHost {
         mail: Mail,
+        accounts: crate::accounts::Accounts,
         html: Html,
         key: Key,
         open_msg: ReaderMessage,
@@ -5281,7 +5289,7 @@ mod tests {
         fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
         fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
         fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
-        fn accounts(&self) -> &crate::accounts::Accounts { unreachable!() }
+        fn accounts(&self) -> &crate::accounts::Accounts { &self.accounts }
         fn mac(&self) -> crate::native::MacState { unreachable!() }
         fn send_when_read(&mut self, _: Key, _: Event, _: &mut Tx) {}
         fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
@@ -5443,6 +5451,7 @@ mod tests {
 
         let host = HeaderTestHost {
             mail,
+            accounts: crate::accounts::Accounts::default(),
             html: Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
             key: key.clone(),
             open_msg,

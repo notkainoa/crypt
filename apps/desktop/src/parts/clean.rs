@@ -178,8 +178,8 @@ const LINE_MAX: f32 = 340.0;
 /// The inbox's line while the screener holds anyone: who, and Review (its place); in a band with no
 /// room for a name, "3 new senders", which is its Review. It takes only the `room` the tabs leave
 /// it, so they keep theirs, and it sits in the band's own height, before Search, so it comes and
-/// goes without moving the list.
-pub fn new_senders(s: &App, k: &Kit, room: impl Fn() -> f32) -> Option<El> {
+/// goes without moving the list. Returns the element and its measured width (including trailing margin).
+pub fn new_senders(s: &App, k: &Kit, room: impl Fn() -> f32) -> Option<(El, f32)> {
     let Some((named, counted)) = s.mail.new_senders_line().filter(|_| !f::phone()) else {
         return crate::parts::suggest::band_line(s, k, room);
     };
@@ -193,6 +193,9 @@ pub fn new_senders(s: &App, k: &Kit, room: impl Fn() -> f32) -> Option<El> {
         Some(_) => ("Review".to_owned(), "Review new senders".to_owned()),
         None => (counted.clone(), format!("Review {counted}")),
     };
+    let button_w = rune::text::measure(&said, &[], font, None).0.ceil() + 2.0 * pad;
+    let words_w = words.as_ref().map_or(0.0, |w| rune::text::measure(w, &[], ty::META, None).0.ceil() + gap);
+    let total_w = words_w + button_w + end;
     let button = row()
         .key("screen-review")
         .role("button")
@@ -209,7 +212,7 @@ pub fn new_senders(s: &App, k: &Kit, room: impl Fn() -> f32) -> Option<El> {
         .cursor(Cursor::Pointer)
         .child(text(said).font(font).color(i.text).a11y_hidden())
         .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::Screen(Screen::Open), tx));
-    Some(
+    Some((
         row()
             .key("new-senders-line")
             .gap(gap)
@@ -217,5 +220,6 @@ pub fn new_senders(s: &App, k: &Kit, room: impl Fn() -> f32) -> Option<El> {
             .center_y()
             .children(words.map(|w| text(w.clone()).key("new-senders-words").font(ty::META).color(i.muted).role("status").label(w)))
             .child(k.interactive(button)),
-    )
+        total_w,
+    ))
 }

@@ -129,6 +129,8 @@ const CHAT_BACKLOG: usize = 4096;
 pub struct AiState {
     /// Triage's last progress (None before any).
     pub progress: Option<TriageProgress>,
+    /// The settings that was said for (`TriageProgress::settings`).
+    settings_seen: Option<u64>,
     /// The newest triage revision heard (Notice::Triage or progress): bump row caches on change.
     pub triage_rev: u64,
     /// Conversations whose triage changed since a view last took them.
@@ -264,6 +266,14 @@ impl AiState {
         false
     }
 
+    /// The settings and how the sorting stands, asked again: what was said of them may have been missed, or
+    /// was another Mac's.
+    pub fn read_again(&mut self) {
+        self.settings_seen = None;
+        self.ask(AiReq::ConfigGet);
+        self.ask(AiReq::Status);
+    }
+
     /// Triage's progress, as the engine said it (alias for `on_progress`).
     pub fn progress(&mut self, p: TriageProgress) {
         self.on_progress(p);
@@ -272,6 +282,11 @@ impl AiState {
     /// Updates `self.progress`, syncs live coverage fields into `self.status`, and unlocks
     /// `retriage_in_flight` when a run transitions to completed or paused.
     pub fn on_progress(&mut self, p: TriageProgress) {
+        // The settings are other ones, perhaps by the person's phone: what this window says of who gets the
+        // mail must never be older than what is done.
+        if p.settings != 0 && self.settings_seen.replace(p.settings) != Some(p.settings) {
+            self.ask(AiReq::ConfigGet);
+        }
         self.triage_rev = self.triage_rev.max(p.triage_rev);
         let was_running = self.retriage_in_flight.is_some()
             || self.progress.as_ref().is_some_and(|prev| prev.active);
@@ -616,6 +631,10 @@ impl AiState {
                     }
                     _ => {}
                 }
+                if matches!(req, AiReq::ConfigSet(_)) {
+                    // Refused, it may be for what is no longer so here.
+                    self.ask(AiReq::ConfigGet);
+                }
                 if req.surfaces_fault_toast() {
                     self.pending_fault_toast = Some(err_sentence);
                 }
@@ -750,6 +769,31 @@ mod tests {
         assert!(matches!(AiReq::StatusBefore.command(), Command::TriageStatus));
         s.answered(AiReq::StatusBefore, Ok(Answer::TriageStatus(TriageStatus { total_count: 9, ..Default::default() })));
         assert_eq!(s.status.as_ref().map(|s| s.total_count), Some(9));
+    }
+
+    /// Sorting turned on from the person's phone: this window reads the settings again, and says so.
+    #[test]
+    fn what_a_phone_turned_on_is_shown_here() {
+        let mut s = AiState::default();
+        let config = |auto_triage| Ok(Answer::AiConfig(AiConfigView { auto_triage, ..AiConfigView::default() }));
+        let progress = |settings| TriageProgress { settings, ..TriageProgress::default() };
+        s.on_progress(progress(7));
+        assert!(matches!(s.take_asks().as_slice(), [AiReq::ConfigGet]));
+        s.answered(AiReq::ConfigGet, config(false));
+        s.on_progress(progress(7));
+        assert!(s.take_asks().is_empty(), "nothing changed");
+        s.on_progress(progress(8));
+        assert!(matches!(s.take_asks().as_slice(), [AiReq::ConfigGet]));
+        s.answered(AiReq::ConfigGet, config(true));
+        assert!(s.sorts_new_mail());
+        // After news that may have been missed, or from another Mac, the same number says nothing.
+        s.read_again();
+        s.take_asks();
+        s.on_progress(progress(8));
+        assert!(matches!(s.take_asks().as_slice(), [AiReq::ConfigGet]));
+        // A service that doesn't say isn't asked each time.
+        s.on_progress(progress(0));
+        assert!(s.take_asks().is_empty());
     }
 
     /// Choosing or connecting OpenCode turns sorting by itself off in the engine: said until it is

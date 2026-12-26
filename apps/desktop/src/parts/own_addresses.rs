@@ -103,12 +103,12 @@ pub fn note<S: Host>(k: &Kit, accounts: &Accounts, dir: &crate::mail::dir::Dir, 
         // In and out as a notice.
         .transition(Transition::asymmetric(Transition::offset(0.0, 4.0).combined(Transition::opacity()), Transition::opacity()).springs(SpringPair::new(Spring::new(0.12, 0.0), Spring::new(0.5, 0.0))))
         .instant_changes()
-        .on_key(|_: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+        .on_key(|s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
             // Off it again, the note as it was: only its cross puts it away.
             if !matches!(ev.key, rune::Key::Escape | rune::Key::Function(6)) || ev.mods != rune::Mods::default() {
                 return false;
             }
-            tx.focus(super::list::KEY, false);
+            tx.focus(notice::return_target(s.mail()), false);
             true
         })
         .child(icon(&crate::icons::INFO, 15.0).color(i.muted).a11y_hidden())

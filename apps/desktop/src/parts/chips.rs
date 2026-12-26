@@ -286,15 +286,7 @@ pub fn collect_rail_items(mail: &Mail, key: &Key, in_summary: bool, can_reply: b
                     .is_some_and(|f| mail.my_invitation_answer(m, &f, &mine).is_some())
         })
     });
-    let unsub_suppressed = page.is_some_and(|p| {
-        p.messages.iter().any(|m| {
-            crate::parts::reading::foot_owns_unsubscribe(mail, key, &m.header.id)
-                || matches!(
-                    mail.unsub_state(&m.header.id),
-                    Some(UnsubState::Sending | UnsubState::Mailing(_) | UnsubState::Done)
-                )
-        })
-    });
+    let unsub_suppressed = should_suppress_ai_unsubscribe(mail, key, page, in_summary);
 
     if !has_impostor
         && let Some(triage) = page.and_then(|p| p.triage.as_ref())
@@ -432,6 +424,29 @@ pub fn filter_reader_actions_with_flags(
         rsvp_suppressed,
         unsub_suppressed,
     )
+}
+
+/// Suppress AI's `ActionKind::Unsubscribe` rail button only where an Unsubscribe control is
+/// actually drawn on screen (`!in_summary` header with native `unsubscribe_of`, or newsletter
+/// `reading::foot`), or where an unsubscribe is already in flight or done. In Summary view
+/// (`in_summary == true`), the message header is not drawn, so the bar keeps its Unsubscribe
+/// button unless the newsletter footer owns it or it is already under way/done.
+pub(crate) fn should_suppress_ai_unsubscribe(
+    mail: &Mail,
+    key: &Key,
+    page: Option<&inbox_api::ReaderPage>,
+    in_summary: bool,
+) -> bool {
+    page.is_some_and(|p| {
+        p.messages.iter().any(|m| {
+            (!in_summary && mail.unsubscribe_of(&m.header.id).is_some())
+                || crate::parts::reading::foot_owns_unsubscribe(mail, key, &m.header.id)
+                || matches!(
+                    mail.unsub_state(&m.header.id),
+                    Some(UnsubState::Sending | UnsubState::Mailing(_) | UnsubState::Done)
+                )
+        })
+    })
 }
 
 /// Pure filter/deduplication helper supporting both fallback inline `glance::card` dedupe (when
@@ -1060,6 +1075,7 @@ mod tests {
 
     struct ChipTestHost {
         mail: Mail,
+        accounts: crate::accounts::Accounts,
         sent: Vec<Event>,
     }
 
@@ -1072,7 +1088,7 @@ mod tests {
         fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
         fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
         fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
-        fn accounts(&self) -> &crate::accounts::Accounts { unreachable!() }
+        fn accounts(&self) -> &crate::accounts::Accounts { &self.accounts }
         fn mac(&self) -> crate::native::MacState { unreachable!() }
         fn send_when_read(&mut self, _: inbox_api::Key, _: Event, _: &mut Tx) {}
         fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
@@ -1555,7 +1571,7 @@ mod tests {
             Event::RunAiAction { key: key.clone(), action: qr2.clone() }
         );
 
-        let mut host = ChipTestHost { mail, sent: Vec::new() };
+        let mut host = ChipTestHost { mail, accounts: crate::accounts::Accounts::default(), sent: Vec::new() };
         let mut tx = rune::Tx::default();
 
         assert!(trigger_shortcut(&mut host, 0, &mut tx));
@@ -1615,6 +1631,7 @@ mod tests {
 
             let host = ChipTestHost {
                 mail: make_test_mail(&key, triage),
+                accounts: crate::accounts::Accounts::default(),
                 sent: Vec::new(),
             };
             let mut rt = rune::Runtime::new(
@@ -1661,6 +1678,7 @@ mod tests {
 
         let host = ChipTestHost {
             mail: make_test_mail(&key, triage),
+            accounts: crate::accounts::Accounts::default(),
             sent: Vec::new(),
         };
         let mut rt = rune::Runtime::new(
@@ -1738,7 +1756,7 @@ mod tests {
             vec!["Sounds great".into(), "Can we do Tuesday?".into(), "Let me check".into()],
         );
 
-        let host = ChipTestHost { mail, sent: Vec::new() };
+        let host = ChipTestHost { mail, accounts: crate::accounts::Accounts::default(), sent: Vec::new() };
         let mut rt = rune::Runtime::new(
             host,
             chips_runtime_view,
@@ -1822,7 +1840,7 @@ mod tests {
         assert_eq!(before[1].legacy_chip_idx, Some(0));
         assert_eq!(before[2].legacy_chip_idx, Some(1));
 
-        let mut host = ChipTestHost { mail, sent: Vec::new() };
+        let mut host = ChipTestHost { mail, accounts: crate::accounts::Accounts::default(), sent: Vec::new() };
         let mut tx = rune::Tx::default();
 
         // Triggering pill 0 (`OpenLink`) dispatches `RunAiAction`; it stays until its page is open.

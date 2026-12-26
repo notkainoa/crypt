@@ -596,19 +596,41 @@ mod tests {
         assert!(crate::parts::reading::foot_owns_unsubscribe(&m, &key, &msg_id));
         assert!(crate::parts::reading::hides_newsletter_reply(&m, &key));
 
-        // Kept -> footer yields Unsubscribe back to header.
+        // Open newsletter: footer owns Unsubscribe in both full email and Summary views, so AI's
+        // bar button is suppressed in both.
+        assert!(crate::parts::chips::should_suppress_ai_unsubscribe(&m, &key, m.reader().page.as_ref(), false));
+        assert!(crate::parts::chips::should_suppress_ai_unsubscribe(&m, &key, m.reader().page.as_ref(), true));
+
+        // Kept -> footer yields Unsubscribe back to header: full email view suppresses AI's
+        // Unsubscribe (header draws it), while Summary view (no header drawn) keeps AI's bar
+        // Unsubscribe so the person still has one on screen.
         let _ = m.step(Event::Reading(Act::Keep(0)), 3.0);
         assert!(!crate::parts::reading::foot_owns_unsubscribe(&m, &key, &msg_id));
+        assert!(crate::parts::chips::should_suppress_ai_unsubscribe(&m, &key, m.reader().page.as_ref(), false));
+        assert!(!crate::parts::chips::should_suppress_ai_unsubscribe(&m, &key, m.reader().page.as_ref(), true));
         // Unkept -> footer owns Unsubscribe again.
         let _ = m.step(Event::Reading(Act::Keep(0)), 3.5);
         assert!(crate::parts::reading::foot_owns_unsubscribe(&m, &key, &msg_id));
-        // Muted -> footer yields Unsubscribe back to header.
+        // Opening an inline reply hides the sticky bottom bar, so footer yields Unsubscribe back
+        // to the header (full view suppresses AI's button; Summary view keeps it).
+        m.reply = crate::mail::Reply::Open { thread: key.clone() };
+        assert!(!crate::parts::reading::foot_owns_unsubscribe(&m, &key, &msg_id));
+        assert!(crate::parts::chips::should_suppress_ai_unsubscribe(&m, &key, m.reader().page.as_ref(), false));
+        assert!(!crate::parts::chips::should_suppress_ai_unsubscribe(&m, &key, m.reader().page.as_ref(), true));
+        m.reply = crate::mail::Reply::Closed;
+        assert!(crate::parts::reading::foot_owns_unsubscribe(&m, &key, &msg_id));
+        // Muted -> footer yields Unsubscribe back to header; full view suppresses AI's button,
+        // Summary view keeps it.
         let _ = m.step(Event::Reading(Act::Mute(0)), 4.0);
         assert!(!crate::parts::reading::foot_owns_unsubscribe(&m, &key, &msg_id));
-        // Unmuted + already Done (e.g. pre-unsub issue on a still_sending list) -> footer yields so no duplicate key.
+        assert!(crate::parts::chips::should_suppress_ai_unsubscribe(&m, &key, m.reader().page.as_ref(), false));
+        assert!(!crate::parts::chips::should_suppress_ai_unsubscribe(&m, &key, m.reader().page.as_ref(), true));
+        // Unmuted + already Done (e.g. pre-unsub issue on a still_sending list) -> footer yields
+        // and AI's button stays suppressed in both full and Summary views.
         let _ = m.step(Event::Reading(Act::Mute(0)), 4.5);
         m.unsub.insert(msg_id.clone(), UnsubState::Done);
         assert!(!crate::parts::reading::foot_owns_unsubscribe(&m, &key, &msg_id));
+        assert!(crate::parts::chips::should_suppress_ai_unsubscribe(&m, &key, m.reader().page.as_ref(), true));
 
         // Prized list (replied-to / starred) keeps the big Reply button.
         let prized = NewsletterReading { prized: true, ..letter("daily", 90, Advice::Keep, None) };

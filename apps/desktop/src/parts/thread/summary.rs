@@ -2438,6 +2438,7 @@ pub(crate) mod tests {
     fn compact_strips_use_zero_scale_transform_matching_native_fold() {
         struct StripHost {
             mail: Mail,
+            accounts: crate::accounts::Accounts,
             key: Key,
             page: ReaderPage,
             triage: ThreadTriage,
@@ -2451,7 +2452,7 @@ pub(crate) mod tests {
             fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
             fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
             fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
-            fn accounts(&self) -> &crate::accounts::Accounts { unreachable!() }
+            fn accounts(&self) -> &crate::accounts::Accounts { &self.accounts }
             fn mac(&self) -> crate::native::MacState { unreachable!() }
             fn send_when_read(&mut self, _: Key, _: Event, _: &mut Tx) {}
             fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
@@ -2571,7 +2572,7 @@ pub(crate) mod tests {
         set_mode(&key, ViewMode::Full);
         sync_composer_open(&key, true);
 
-        let host = StripHost { mail, key: key.clone(), page, triage };
+        let host = StripHost { mail, accounts: crate::accounts::Accounts::default(), key: key.clone(), page, triage };
         let mut rt = rune::Runtime::new(host, strip_view, (800.0, 600.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
 
@@ -2887,6 +2888,7 @@ pub(crate) mod tests {
 
     pub(crate) struct ReaderTestHost {
         pub(crate) mail: Mail,
+        accounts: crate::accounts::Accounts,
         html: crate::html::Html,
         pub(crate) composer: crate::compose::Composer,
         key: Key,
@@ -2901,6 +2903,7 @@ pub(crate) mod tests {
         pub(crate) fn writing(composer: crate::compose::Composer) -> ReaderTestHost {
             ReaderTestHost {
                 mail: Mail::new(inbox_core::Settings::default(), inbox_core::LocalClock::new(0, 0), &std::collections::HashMap::new()),
+                accounts: crate::accounts::Accounts::default(),
                 html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
                 composer,
                 key: Key::new("a1", "c1"),
@@ -2927,7 +2930,7 @@ pub(crate) mod tests {
         fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
         fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
         fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
-        fn accounts(&self) -> &crate::accounts::Accounts { unreachable!() }
+        fn accounts(&self) -> &crate::accounts::Accounts { &self.accounts }
         fn mac(&self) -> crate::native::MacState { unreachable!() }
         fn send_when_read(&mut self, _: Key, _: Event, _: &mut Tx) {}
         fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
@@ -3248,6 +3251,7 @@ pub(crate) mod tests {
         let host = ReaderTestHost {
             mail,
             html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            accounts: crate::accounts::Accounts::default(),
             composer: crate::compose::Composer::new(None),
             key: key.clone(),
             pane_w: 840.0,
@@ -3345,6 +3349,7 @@ pub(crate) mod tests {
         let nl_host = ReaderTestHost {
             mail: nl_mail,
             html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            accounts: crate::accounts::Accounts::default(),
             composer: crate::compose::Composer::new(None),
             key: nl_key.clone(),
             pane_w: 460.0,
@@ -3404,6 +3409,7 @@ pub(crate) mod tests {
         let full_host = ReaderTestHost {
             mail: full_mail,
             html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            accounts: crate::accounts::Accounts::default(),
             composer: crate::compose::Composer::new(None),
             key: full_key.clone(),
             pane_w: 840.0,
@@ -3451,6 +3457,7 @@ pub(crate) mod tests {
         let inv_host = ReaderTestHost {
             mail: inv_mail,
             html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            accounts: crate::accounts::Accounts::default(),
             composer: crate::compose::Composer::new(None),
             key: inv_key.clone(),
             pane_w: 840.0,
@@ -3518,6 +3525,7 @@ pub(crate) mod tests {
         let empty_host = ReaderTestHost {
             mail: empty_mail,
             html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            accounts: crate::accounts::Accounts::default(),
             composer: crate::compose::Composer::new(None),
             key: empty_key.clone(),
             pane_w: 840.0,
@@ -3539,6 +3547,7 @@ pub(crate) mod tests {
             mail.ai.config = Some(inbox_api::AiConfigView { auto_triage, ..Default::default() });
             let host = ReaderTestHost {
                 mail,
+                accounts: crate::accounts::Accounts::default(),
                 html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
                 composer: crate::compose::Composer::new(None),
                 key,
@@ -3580,6 +3589,7 @@ pub(crate) mod tests {
         let imp_host = ReaderTestHost {
             mail: imp_mail,
             html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            accounts: crate::accounts::Accounts::default(),
             composer: crate::compose::Composer::new(None),
             key: imp_key.clone(),
             pane_w: 840.0,
@@ -3633,6 +3643,7 @@ pub(crate) mod tests {
         let host = ReaderTestHost {
             mail,
             html: crate::html::Html::new(std::sync::Arc::new(|| {}), std::path::Path::new("/tmp"), false, None),
+            accounts: crate::accounts::Accounts::default(),
             composer: crate::compose::Composer::new(None),
             key: key.clone(),
             pane_w: 840.0,

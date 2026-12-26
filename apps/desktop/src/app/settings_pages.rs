@@ -329,6 +329,89 @@ fn opencode_on(ran: &mut Ran) {
     ran.rt.state.mail.set_opencode(OpenCode { on: true, model: None, models: vec![], address: None, absent: false, here: OpenCodeHere::Running, problem: None, resumes_at_ms: None, sorting_off: false, writes: true });
 }
 
+/// With another Mac's mail in the window, what that Mac keeps to itself isn't shown as if it were empty.
+#[test]
+fn what_another_mac_keeps_to_itself_is_not_shown_empty() {
+    let mut ran = open("another-mac");
+    let front = at(&ran);
+    let mine = AiConfigView { provider: AiProviderId::Anthropic, key_source: KeySource::Keychain, auto_triage: true, personal_context: "I am a made-up person".into(), ..AiConfigView::default() };
+    for (config, here) in [(mine.clone(), true), (AiConfigView { phone_may_change: true, ready: Some(true), ..mine }.for_another_device(), false)] {
+        ran.rt.state.settings_section = Section::Sorting;
+        with_ai(&mut ran, config);
+        assert!(words(&ran, "who-sorts").contains("Claude sorts your mail"));
+        // (The search is on the first page.)
+        ran.rt.state.settings_section = front;
+        for name in ["What the AI knows about you", "How much the AI may do in a day"] {
+            search(&mut ran, name);
+            assert_eq!(has(&ran, "settings-found") && words(&ran, "settings-found").contains(name), here, "{name}");
+        }
+        search(&mut ran, "");
+    }
+}
+
+/// Another Mac's AI: what that Mac says of it, a switch that it takes, and one sentence for all the rest.
+#[test]
+fn another_macs_ai_is_said_as_it_is_and_changed_there() {
+    use crate::mail::ai_state::AiReq;
+    let mut ran = open("their-ai");
+    let sent = "New mail is sent to OpenCode for sorting.";
+    let theirs = |auto_triage, ready| AiConfigView { provider: AiProviderId::OpenCode, auto_triage, ready: Some(ready), writes: Some(false), phone_may_change: true, reader: Some(inbox_api::triage::MailReader::Company("OpenCode".into())), what_is_sent: Some(sent.into()), ..AiConfigView::default() }.for_another_device();
+    // (This Mac's own OpenCode isn't connected, which says nothing of the other's.)
+    ran.rt.state.settings_section = Section::Sorting;
+    with_ai(&mut ran, theirs(true, true));
+    let said = words(&ran, "who-sorts");
+    assert!(said.contains("OpenCode sorts your mail") && said.contains(sent), "{said}");
+    assert!(words(&ran, "ai-there").contains("Change this on that Mac.") && !has(&ran, "ai-provider"));
+    for page in [Section::ChooseAi, Section::OtherAi, Section::AboutYou, Section::AiMore] {
+        ran.rt.state.settings_section = page;
+        ran.frames();
+        assert!(has(&ran, "ai-there"), "{page:?}");
+        for key in ["ai-provider", "ai-choices", "ai-models-grp", "ai-usage-grp", "ai-personal-context", "ai-again-grp"] {
+            assert!(!has(&ran, key), "{key} on {page:?}");
+        }
+    }
+    // The switch names who gets the mail, and says nothing the other Mac would refuse.
+    ran.rt.state.settings_section = Section::Sorting;
+    for on in [true, false] {
+        with_ai(&mut ran, theirs(!on, true));
+        ran.rt.state.mail.ai.sent.clear();
+        press(&mut ran, "ai-auto-triage-switch");
+        let asked = ran.rt.state.mail.ai.sent.iter().find_map(|r| if let AiReq::ConfigSet(p) = r { Some(p.clone()) } else { None }).expect("the switch asks");
+        assert!(asked.a_phone_may_send(), "{asked:?}");
+        assert_eq!((asked.auto_triage, asked.shown_company.as_deref()), (Some(on), on.then_some("OpenCode")));
+    }
+    // Not ready there: sorting that was left on can still be turned off, and nothing is said to read mail.
+    with_ai(&mut ran, theirs(true, false));
+    let said = words(&ran, "who-sorts");
+    assert!(said.contains("Aplos sorts your mail on that Mac.") && said.contains("No AI is ready there."), "{said}");
+    assert!(has(&ran, "ai-auto-triage-switch"));
+    with_ai(&mut ran, theirs(false, false));
+    assert!(!has(&ran, "ai-auto-triage-switch"));
+    // So with every AI: a key that is there says nothing where that Mac says it isn't ready.
+    for on in [true, false] {
+        with_ai(&mut ran, AiConfigView { provider: AiProviderId::Anthropic, key_source: KeySource::Keychain, ..theirs(on, false) });
+        assert!(words(&ran, "who-sorts").contains("No AI is ready there."), "{}", words(&ran, "who-sorts"));
+        assert_eq!(has(&ran, "ai-auto-triage-switch"), on);
+        // One that only writes helps, and sorts nothing.
+        with_ai(&mut ran, AiConfigView { writes: Some(true), ..theirs(on, false) });
+        let said = words(&ran, "who-sorts");
+        assert!(said.contains("Aplos sorts your mail on that Mac.") && said.contains("OpenCode only helps when you ask"), "{said}");
+        assert_eq!(has(&ran, "ai-auto-triage-switch"), on);
+    }
+}
+
+/// After a connection that broke, who gets the mail is asked again: a notice of it may be among those missed.
+#[test]
+fn what_was_missed_of_the_ai_is_asked_again() {
+    use crate::mail::ai_state::AiReq;
+    let mut ran = open("missed");
+    ran.rt.state.mail.ai.sent.clear();
+    ran.rt.state.refresh_missed();
+    ran.frames();
+    let sent = &ran.rt.state.mail.ai.sent;
+    assert!(sent.iter().any(|r| matches!(r, AiReq::ConfigGet)) && sent.iter().any(|r| matches!(r, AiReq::Status)));
+}
+
 /// OpenCode connected beside another AI that has no key: it writes when asked and sorts nothing, whatever
 /// the switch says. No switch is shown that would wait for the other one, and choosing it is offered.
 #[test]
