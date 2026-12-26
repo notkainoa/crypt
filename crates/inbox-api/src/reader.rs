@@ -103,6 +103,9 @@ pub struct ReaderMessage {
     /// all mail, on purpose.
     #[serde(default)]
     pub impostor: Option<Impostor>,
+    /// Its sign-in code, to copy (`SignInFacts::code_to_copy`): never read from a part of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_to_copy: Option<String>,
 }
 /// Why a message looks like an impersonation (round 24), read on the server from the people the
 /// person writes to and what authenticated the message. Rare on purpose: a false alarm on

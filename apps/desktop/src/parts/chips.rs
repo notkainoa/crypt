@@ -1311,7 +1311,7 @@ mod tests {
             revision: 1,
             total: 1,
             messages: vec![inbox_api::ReaderMessage {
-                text_cut: None,
+                text_cut: None, code_to_copy: None,
                 from_raw: "Alex <alex@example.com>".into(),
                 headers: inbox_api::MessageHeaders::default(),
                 text: inbox_api::TextState::Here,
@@ -1332,6 +1332,39 @@ mod tests {
             1.0,
         );
         mail
+    }
+
+    /// An open mail that is only partly here ("Your login code is 4829" of 482913) offers no code.
+    #[test]
+    fn an_open_mail_offers_a_code_only_once_all_of_it_is_here() {
+        use crate::mail::{Req, glance::Glance, smart::of_message};
+        let key = Key::new("acct", "code-1");
+        let mut mail = make_test_mail(&key, inbox_api::ThreadTriage::default());
+        let mut page = mail.reader().page.clone().expect("an open mail");
+        page.title = "Your login code".into();
+        page.messages[0].header.text = Some("Your login code is 4829".into());
+        let mut shows = |code: Option<&str>| {
+            page.revision += 1;
+            page.messages[0].code_to_copy = code.map(str::to_owned);
+            let _ = mail.answer(Req::Reader { key: key.clone(), after: None }, Ok(inbox_api::Answer::Reader(page.clone())), 2.0);
+            let m = &mail.reader().page.as_ref().expect("an open mail").messages[0];
+            (of_message(&mail, m).map(|g| if let Glance::Code(c) = g { c.code } else { panic!("{g:?}") }), mail.code_target().map(|(_, c)| c))
+        };
+        assert_eq!(shows(None), (None, None));
+        let whole = || Some("482913".to_owned());
+        assert_eq!(shows(Some("482913")), (whole(), whole()));
+        // The plain part is there and empty: the engine has read the HTML.
+        page.messages[0].header.text = Some(" ".into());
+        page.revision += 1;
+        let _ = mail.answer(Req::Reader { key: key.clone(), after: None }, Ok(inbox_api::Answer::Reader(page.clone())), 2.0);
+        assert_eq!(mail.code_target().map(|(_, c)| c), whole());
+        // A newer one is still on its way: not the earlier one's.
+        let mut newer = page.messages[0].clone();
+        (newer.header.id, newer.header.text, newer.content, newer.code_to_copy) = ("m-2".into(), None, inbox_api::ContentState::Loading, None);
+        page.messages.push(newer);
+        page.revision += 1;
+        let _ = mail.answer(Req::Reader { key: key.clone(), after: None }, Ok(inbox_api::Answer::Reader(page.clone())), 2.0);
+        assert_eq!(mail.code_target(), None);
     }
 
     /// Pressed on a row the moment its mail opens, before the invitation's file has been read.

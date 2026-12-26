@@ -39,7 +39,7 @@ mod mac {
     use crate::native::instance;
     use crate::native::quiet::{self, Keeper, Kind, Place};
     use crate::native::watch::{
-        AT_ONCE, FEED, PAGE, PageRow, QUIET_SUMMARY, SUMMARY, SignInNotice, extract_signin_notice, should_notify_arrival, wall_now_ms,
+        AT_ONCE, FEED, PAGE, PageRow, QUIET_SUMMARY, SUMMARY, SignInNotice, extract_signin_notice, is_signin, should_notify_arrival, wall_now_ms,
     };
     use crate::native::{Notify, Prefs};
 
@@ -335,7 +335,7 @@ mod mac {
                     return Kind::Nothing;
                 }
                 let row = page.get(key).or_else(|| seen.get(key));
-                let signin = extract_signin_notice(a, row, now_ms).is_some();
+                let signin = is_signin(a, row, now_ms);
                 match (should_notify_arrival(notify, row.map_or("", |r| r.category.as_str()), a.watched, signin), signin) {
                     (false, _) => Kind::Nothing,
                     (true, true) => Kind::SignIn,
@@ -373,7 +373,7 @@ mod mac {
                 // Read here already (the page says so): nothing to tell.
                 let unread = page.get(&key).is_none_or(|r| r.unread);
                 let signin = extract_signin_notice(&a, row, now_ms);
-                let wanted = should_notify_arrival(notify, category, a.watched, signin.is_some());
+                let wanted = should_notify_arrival(notify, category, a.watched, is_signin(&a, row, now_ms));
                 if metrics && own && unread {
                     let why = if !wanted { "its kind doesn't notify" } else { "notifies" };
                     eprintln!("inbox: away: new mail in {}:{} ({category}): {why}", key.account, key.id);

@@ -258,6 +258,8 @@ pub struct StackHead {
     pub sender_address: Option<String>,
 }
 
+/// The most characters of a message's text `newest_message` gives.
+pub const NEWEST_TEXT: usize = 65_536;
 /// What the impostor guard reads of a conversation's newest message: the one its row's facts are
 /// of (newest: not a draft, unless drafts are all it has), and nothing else.
 pub struct NewestMessage {
@@ -824,13 +826,19 @@ impl Store {
     /// The guard's fields of a conversation's newest message, by the same rule as the row's facts
     /// (newest): its sender, List-Unsubscribe, preview and stored text.
     pub fn newest_message(&self, a: &str, c: &str) -> Result<Option<NewestMessage>> {
+        self.newest_id(a, c)?.map_or(Ok(None), |id| self.message_start(a, id))
+    }
+    fn newest_id(&self, a: &str, c: &str) -> Result<Option<String>> {
         let id: Option<String> = self
             .db
             .prepare_cached(&format!("SELECT {}", newest("?1,?2", "e.id")))?
             .query_row([a, c], |r| r.get::<_, Option<String>>(0))
             .optional()?
             .flatten();
-        let Some(id) = id else { return Ok(None) };
+        Ok(id)
+    }
+    /// One message as `newest_message` gives it: who from, its preview, the start of its text.
+    pub fn message_start(&self, a: &str, id: String) -> Result<Option<NewestMessage>> {
         let Some((from, preview)) = self
             .db
             .prepare_cached("SELECT author,endpoint,coalesce(nullif(preview,''),(SELECT text FROM imap_snippet WHERE (a,entry)=(entries.a,entries.id)),'') FROM entries WHERE a=?1 AND id=?2")?
@@ -838,7 +846,7 @@ impl Store {
             .optional()? else { return Ok(None) };
         let text: Option<String> = self
             .db
-            .prepare_cached("SELECT substr(readable,1,65536) FROM parts WHERE a=?1 AND entry=?2 AND filename IS NULL ORDER BY mime='text/plain' DESC,id LIMIT 1")?
+            .prepare_cached(&format!("SELECT substr(readable,1,{NEWEST_TEXT}) FROM parts WHERE a=?1 AND entry=?2 AND filename IS NULL ORDER BY mime='text/plain' DESC,id LIMIT 1"))?
             .query_row([a, &id], |r| r.get::<_, Option<String>>(0))
             .optional()?
             .flatten();

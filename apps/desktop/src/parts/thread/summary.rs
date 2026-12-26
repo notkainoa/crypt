@@ -2314,7 +2314,7 @@ pub(crate) mod tests {
             revision: 1,
             total: 1,
             messages: vec![inbox_api::ReaderMessage {
-                text_cut: None,
+                text_cut: None, code_to_copy: None,
                 from_raw: "Alex Chen <alex@example.com>".into(),
                 headers: inbox_api::MessageHeaders::default(),
                 text: inbox_api::TextState::Here,
@@ -3150,7 +3150,7 @@ pub(crate) mod tests {
             revision: 1,
             total: 1,
             messages: vec![inbox_api::ReaderMessage {
-                text_cut: None,
+                text_cut: None, code_to_copy: None,
                 from_raw: format!("{sender_name} <{sender_addr}>"),
                 headers: inbox_api::MessageHeaders::default(),
                 text: inbox_api::TextState::Here,

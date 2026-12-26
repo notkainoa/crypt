@@ -5297,6 +5297,7 @@ mod tests {
             clipped: false,
         };
         ReaderMessage {
+            code_to_copy: None,
             text_cut: None,
             from_raw: format!("{name} <{address}>"),
             headers: MessageHeaders::default(),

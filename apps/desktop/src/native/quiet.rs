@@ -312,7 +312,7 @@ mod tests {
         /// Mail from `who`, heard of by nobody yet.
         fn arrives(&mut self, who: &str, at: &str) {
             let seq = self.feed.len() as i64 + 1;
-            self.feed.push(Arrival { seq, key: Key::new("acc", who), message: format!("m{seq}"), from: who.into(), address: None, subject: String::new(), preview: String::new(), arrived_ms: ms(at), date_ms: ms(at), watched: false });
+            self.feed.push(Arrival { code_to_copy: None, seq, key: Key::new("acc", who), message: format!("m{seq}"), from: who.into(), address: None, subject: String::new(), preview: String::new(), arrived_ms: ms(at), date_ms: ms(at), watched: false });
         }
 
         fn mail(&mut self, who: &str, at: &str) {

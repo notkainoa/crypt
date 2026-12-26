@@ -1055,7 +1055,7 @@ fn only_what_is_on_the_screen_was_seen() {
     let message = |id: &str, date: i64, mailbox: &str, from_me: bool| {
         let from = inbox_api::mail::Person { name: "Kim".into(), address: None };
         let header = inbox_api::Header { automated: None, images_allowed: false, unsubscribe: None, problem: None, arrived_at: None, starred: false, size_estimate: None, unread: true, parts: vec![], mailboxes: vec![mailbox.to_owned()], id: id.to_owned(), date, from, preview: String::new(), quoted: None, to: vec![], cc: vec![], attachments: vec![], invite: None, mime: None, fetchable: false, text: None, clipped: false };
-        ReaderMessage { text_cut: None, from_raw: String::new(), headers: inbox_api::MessageHeaders::default(), text: inbox_api::TextState::Here, from_me, header, content: ContentState::Loaded, markup: Vec::new(), authenticated_domain: None, impostor: None }
+        ReaderMessage { text_cut: None, code_to_copy: None, from_raw: String::new(), headers: inbox_api::MessageHeaders::default(), text: inbox_api::TextState::Here, from_me, header, content: ContentState::Loaded, markup: Vec::new(), authenticated_domain: None, impostor: None }
     };
     let messages = vec![message("m1", row - 9_000, "b-inbox", false), message("m2", row - 5_000, "b-inbox", false), message("own", row + 7_000, "b-sent", true), message("d", row + 9_000, "b-drafts", false)];
     mail.reader.key = Some(key.clone());
@@ -1129,7 +1129,7 @@ fn came_into_the_open_one(split: bool, more: &[(&str, i64, &str, bool, bool)]) -
     let message = |&(id, later, mailbox, from_me, unread): &(&str, i64, &str, bool, bool)| {
         let from = inbox_api::mail::Person { name: "Kim".into(), address: None };
         let header = inbox_api::Header { automated: None, images_allowed: false, unsubscribe: None, problem: None, arrived_at: None, starred: false, size_estimate: None, unread, parts: vec![], mailboxes: vec![mailbox.to_owned()], id: id.to_owned(), date: 1_000 + later, from, preview: String::new(), quoted: None, to: vec![], cc: vec![], attachments: vec![], invite: None, mime: None, fetchable: false, text: None, clipped: false };
-        ReaderMessage { text_cut: None, from_raw: String::new(), headers: inbox_api::MessageHeaders::default(), text: inbox_api::TextState::Here, from_me, header, content: ContentState::Loaded, markup: Vec::new(), authenticated_domain: None, impostor: None }
+        ReaderMessage { text_cut: None, code_to_copy: None, from_raw: String::new(), headers: inbox_api::MessageHeaders::default(), text: inbox_api::TextState::Here, from_me, header, content: ContentState::Loaded, markup: Vec::new(), authenticated_domain: None, impostor: None }
     };
     let page = |messages: Vec<ReaderMessage>| ReaderPage { earlier: None, failure: None, failed: 0, ready: messages.len(), start: None, focus: None, key: key.clone(), title: String::new(), revision: 1, total: messages.len(), messages, next: None, triage: None };
     let first = message(&("m1", 0, "b-inbox", false, true));

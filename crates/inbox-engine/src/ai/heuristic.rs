@@ -323,10 +323,9 @@ pub fn snapshot_thread(
         || looks_automated_address(&from_addr);
     let is_human = !is_automated;
 
-    let html_bytes = store
-        .html_original(account, conversation, &newest.id)
-        .ok()
-        .flatten();
+    let html_bytes = store.html_original(account, conversation, &newest.id);
+    let is_whole = crate::read::is_whole(store, account, &newest.id, &html_bytes)?;
+    let html_bytes = html_bytes.ok().flatten();
     let html_str = html_bytes
         .as_deref()
         .map(|b| String::from_utf8_lossy(&b[..b.len().min(512 * 1024)]).into_owned());
@@ -413,7 +412,13 @@ pub fn snapshot_thread(
         (None, false)
     };
     // The HTML may call it one where the words read here don't.
-    let hero = hero.filter(|h| !(pre.device_code && matches!(h, HeroFact::Code { .. })));
+    let is_a_code = |h: &HeroFact| matches!(h, HeroFact::Code { .. });
+    pre.start_only = !is_whole;
+    pre.code_to_come = pre.start_only && !pre.device_code && hero.as_ref().is_some_and(is_a_code);
+    if pre.start_only {
+        pre.otp_code = None;
+    }
+    let hero = hero.filter(|h| !(pre.no_code() && is_a_code(h)));
 
     let filing_bundle = store
         .cards_for("@live", &[(account.to_owned(), conversation.to_owned())])
@@ -587,7 +592,7 @@ fn answer_kept(partstat: &str) -> Option<&'static str> {
 /// Mail that is about a code: one to copy, or a device code, which is offered nowhere and asks nothing.
 /// (Somebody the reader writes with, who talks about one, may well ask for something.)
 fn is_code(hero: Option<&HeroFact>, pre: &PreExtracted, known: bool) -> bool {
-    pre.device_code && !known || matches!(hero, Some(HeroFact::Code { .. }))
+    pre.device_code && !known || pre.code_to_come || matches!(hero, Some(HeroFact::Code { .. }))
 }
 
 /// Effective OTP code for heuristic facts, summaries, and actions.
@@ -818,7 +823,7 @@ pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
                 "Calendar invitation",
                 false,
             ))
-        } else if effective_otp(snap).is_some() && pre.trust_tier >= 2 {
+        } else if (effective_otp(snap).is_some() || pre.code_to_come) && pre.trust_tier >= 2 {
             Some((
                 AplosJob::Update,
                 Treatment::Line,
@@ -2272,7 +2277,7 @@ fn build_actions(
         prompt_injection: false,
         trust_tier: pre.trust_tier,
         nothing_to_pay: nothing_to_pay(pre),
-        device_code: pre.device_code,
+        no_code: pre.no_code(),
     };
     let reader_actions = sanitize_reader_actions(reader_actions, &reader_ctx);
     // No answers of the app's own making: without a model, nobody has read the question.

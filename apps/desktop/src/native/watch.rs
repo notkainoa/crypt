@@ -210,6 +210,20 @@ pub(crate) fn should_notify_arrival(notify: Notify, category: &str, watched: boo
 /// - Only emits `SignInNotice::Link` when a verified `https://` URL on the sender's own
 ///   registrable domain passes [`mac_notify::is_safe_signin_url`].
 pub(crate) fn extract_signin_notice(arrival: &Arrival, row: Option<&PageRow>, now_ms: i64) -> Option<SignInNotice> {
+    // Its own, read from all of it (`Arrival::code_to_copy`): never from its preview, nor from the row,
+    // which can still have the conversation's last one.
+    signin_notice(arrival, row, now_ms, |_, _| arrival.code_to_copy.clone())
+}
+
+/// Whether an arrival notifies as a sign-in, and comes through quiet hours: it has a link to offer, or its
+/// subject and preview have what looks like a code. That decides this alone; it can be half of one, and
+/// is never shown or offered. (`code_to_copy` is only ever the whole of such a one.)
+pub(crate) fn is_signin(arrival: &Arrival, row: Option<&PageRow>, now_ms: i64) -> bool {
+    signin_notice(arrival, row, now_ms, crate::mail::glance::code).is_some()
+}
+
+/// `code`: the arrival's, from its subject and preview.
+fn signin_notice(arrival: &Arrival, row: Option<&PageRow>, now_ms: i64, code: impl Fn(&str, &str) -> Option<String>) -> Option<SignInNotice> {
     if row.is_some_and(|r| r.impostor) {
         return None;
     }
@@ -241,7 +255,7 @@ pub(crate) fn extract_signin_notice(arrival: &Arrival, row: Option<&PageRow>, no
     if !inbox_core::signin::fresh(date_ms, expires, now_ms) {
         return None;
     }
-    if let Some(code) = crate::mail::glance::code(subject, preview) {
+    if let Some(code) = code(subject, preview) {
         let shown = inbox_core::signin::shown(&code);
         return Some(SignInNotice::Code { code, shown });
     }
@@ -652,7 +666,7 @@ fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, page_ok: bool, fe
             return Kind::Nothing;
         }
         let row = page.get(key).or_else(|| w.seen.get(key));
-        let signin = extract_signin_notice(a, row, now_ms).is_some();
+        let signin = is_signin(a, row, now_ms);
         let wanted = should_notify_arrival(notify, row.map_or("", |r| r.category.as_str()), a.watched || s.mail.is_watched(key), signin);
         match (wanted, signin) {
             (false, _) => Kind::Nothing,
@@ -713,7 +727,7 @@ fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, page_ok: bool, fe
         let unread = page.get(&key).is_none_or(|r| r.unread);
         let watched = a.watched || s.mail.is_watched(&key);
         let signin = extract_signin_notice(&a, row, now_ms);
-        let wanted = should_notify_arrival(notify, category, watched, signin.is_some());
+        let wanted = should_notify_arrival(notify, category, watched, is_signin(&a, row, now_ms));
         if metrics && own && unread {
             let kind = match &signin {
                 Some(SignInNotice::Code { .. }) => "signin_code",
@@ -976,6 +990,8 @@ mod tests {
 
     fn sample_arrival(subject: &str, preview: &str, address: Option<&str>, date_ms: i64) -> Arrival {
         Arrival {
+            // As the engine reads it, once all of the message is here.
+            code_to_copy: crate::mail::glance::code(subject, preview),
             seq: 1,
             key: Key::new("acc".to_owned(), "t1".to_owned()),
             message: "m1".to_owned(),
@@ -1074,11 +1090,50 @@ mod tests {
         assert!(n.info.iter().any(|(k, v)| k == mac_notify::INFO_SIGNIN_CODE && v == "482910"));
     }
 
+    /// The preview can end inside the number, and the list can still have the conversation's last code.
+    #[test]
+    fn a_notification_has_its_own_mails_whole_code_or_none() {
+        let now = 1_700_000_000_000_i64;
+        let mut a = sample_arrival("Your Harbor verification code", "Your Harbor verification code is 4829", Some("noreply@harbor.example"), now - 1_000);
+        let row = sample_row("Updates", now - 60_000, false, Some(SignInFacts { code_to_copy: Some("111111".into()), ..SignInFacts::default() }));
+        a.code_to_copy = None;
+        assert_eq!(extract_signin_notice(&a, Some(&row), now), None, "neither half of it nor the last one");
+        // It's told all the same, though "Updates" aren't: somebody waits for it.
+        assert!(is_signin(&a, Some(&row), now));
+        assert!(!is_signin(&a, Some(&sample_row("Updates", now - 1_000, true, None)), now), "not under a warning");
+        a.code_to_copy = Some("482913".into());
+        assert!(matches!(extract_signin_notice(&a, Some(&row), now), Some(SignInNotice::Code { code, .. }) if code == "482913"));
+    }
+
+    /// Who notifies is told by the subject and the preview, as before the code was read from all of a mail;
+    /// what is offered isn't.
+    #[test]
+    fn who_notifies_and_what_is_offered_are_two_things() {
+        let now = 1_700_000_000_000_i64;
+        for (subject, preview, notifies) in [
+            // All of it read, and it has two numbers: none is offered, and somebody waits for it.
+            ("Your Harbor login code", "Your login code is 482913. It expires in 10 minutes.", true),
+            // Too long, encrypted or of pictures alone: never read whole.
+            ("Weekend picks from Harbor", "Log in and use code SPRING20 at checkout", false),
+            ("Sign in to Harbor", "Use promo code SAVE20", false),
+            ("Sign in to Harbor", "Use promo code SAVE20 when you sign in.", false),
+            ("[harbor/app] Login page: split the code", "Nadia asked for your review on a change to the login page.", false),
+            ("Your recovery codes for signing in", "Keep these codes in a safe place.", false),
+            ("Sign in to see your device code", "Your device code is on the way.", false),
+            ("Sign in to Harbor", "Your barcode and postcode are below.", false),
+        ] {
+            let mut a = sample_arrival(subject, preview, Some("hello@harbor.example"), now - 1_000);
+            a.code_to_copy = None;
+            assert_eq!(is_signin(&a, None, now), notifies, "{subject} / {preview}");
+            assert_eq!(extract_signin_notice(&a, None, now), None, "{subject} / {preview}");
+        }
+    }
+
     /// Whoever types a device code signs somebody else's device in.
     #[test]
     fn a_device_code_comes_as_any_mail_does() {
         let now = 1_700_000_000_000_i64;
-        let link = SignInFacts { link: Some("https://harbor.example/device".to_owned()), expires: None, device_code: false };
+        let link = SignInFacts { link: Some("https://harbor.example/device".to_owned()), expires: None, ..SignInFacts::default() };
         let notice = |subject: &str, preview: &str| {
             let a = sample_arrival(subject, preview, Some("auth@harbor.example"), now - 10_000);
             extract_signin_notice(&a, Some(&sample_row("Updates", now - 10_000, false, Some(link.clone()))), now)
@@ -1088,8 +1143,10 @@ mod tests {
         }
         // Said only past the preview.
         let row = sample_row("Updates", now - 10_000, false, Some(SignInFacts { device_code: true, ..SignInFacts::default() }));
-        let a = sample_arrival("Your Harbor verification code", "Your verification code is 482913.", Some("auth@harbor.example"), now - 10_000);
+        let mut a = sample_arrival("Your Harbor verification code", "Your verification code is 482913.", Some("auth@harbor.example"), now - 10_000);
         assert_eq!(extract_signin_notice(&a, Some(&row), now), None);
+        a.code_to_copy = None;
+        assert_eq!(extract_signin_notice(&a, None, now), None, "nor before the row knows it");
         for (subject, preview, code) in crate::parts::signin::tests::CODE_MAIL {
             assert!(matches!(notice(subject, preview), Some(SignInNotice::Code { code: c, .. }) if c == *code), "{subject} / {preview}");
         }
@@ -1111,7 +1168,7 @@ mod tests {
             Some(SignInFacts {
                 link: Some("https://harbor.example/auth?token=tok123".to_owned()),
                 expires: Some(now + 14 * 60_000),
-                device_code: false,
+                ..SignInFacts::default()
             }),
         );
         let found = extract_signin_notice(&a, Some(&good_row), now);
@@ -1159,7 +1216,7 @@ mod tests {
                 "Updates",
                 now - 20_000,
                 false,
-                Some(SignInFacts { link: Some(unsafe_url.to_owned()), expires: None, device_code: false }),
+                Some(SignInFacts { link: Some(unsafe_url.to_owned()), expires: None, ..SignInFacts::default() }),
             );
             assert_eq!(
                 extract_signin_notice(&a, Some(&bad_row), now),
