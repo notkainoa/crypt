@@ -116,6 +116,8 @@ impl Engine {
         });
         let join = thread::Builder::new()
             .name("inbox-owner".into())
+            // Reads what strangers wrote (a message's HTML, its JSON): more room than the usual 2 MB.
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 if let Err(f) = worker::run(
                     options,
