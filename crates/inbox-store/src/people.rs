@@ -179,7 +179,7 @@ fn index(
 }
 /// The person's own address on this account (its address, sign-in, a send-as identity or one they
 /// confirmed).
-fn own(tx: &Transaction, a: &str, addr: &str) -> Result<bool> {
+pub(super) fn own(tx: &Transaction, a: &str, addr: &str) -> Result<bool> {
     if confirmed(tx, a, addr)? {
         return Ok(true);
     }
@@ -220,9 +220,10 @@ impl Store {
         } else {
             ""
         };
-        // A message that went: the person's own address in From, an alias, or placed in Sent;
-        // and not a draft, which wins over Sent.
-        let wrote = format!("((coalesce(ac.endpoint=e.endpoint COLLATE NOCASE,0){aliases} OR EXISTS(SELECT 1 FROM account_address d WHERE d.a=e.a AND d.address=e.endpoint AND d.confirmed)) OR EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND c.role='sent')) AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND c.role='drafts')");
+        // A message that went, as `observe` tells it: the person's own address in From, an alias, or
+        // placed in Sent; not a draft, which wins over Sent, nor put away anywhere but in Sent.
+        let sent = "EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND c.role='sent')";
+        let wrote = format!("((coalesce(ac.endpoint=e.endpoint COLLATE NOCASE,0){aliases} OR EXISTS(SELECT 1 FROM account_address d WHERE d.a=e.a AND d.address=e.endpoint AND d.confirmed)) OR {sent}) AND NOT {} AND ({sent} OR NOT {})", crate::projection::unsent(&tx, "e")?, crate::projection::put_away(&tx, "e")?);
         if tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='correspondent')",
             [],
@@ -425,7 +426,8 @@ impl Store {
         Ok(hits)
     }
 }
-pub(super) fn observe(tx: &Transaction, a: &str, m: &s::Entry) -> Result<()> {
+/// `draft`: the server marks it as one, whatever folder it is in.
+pub(super) fn observe(tx: &Transaction, a: &str, m: &s::Entry, draft: bool) -> Result<()> {
     let sender = m.author.endpoint.as_deref().unwrap_or("");
     index(tx, a, &m.author.name, sender, m.date_ms, false)?;
     // Sent placement also recognizes mail sent under an alias before identity discovery.
@@ -450,9 +452,18 @@ pub(super) fn observe(tx: &Transaction, a: &str, m: &s::Entry) -> Result<()> {
     if !written {
         written=tx.prepare("SELECT EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE m.a=? AND m.entry=? AND c.role='sent')")?.query_row(params![a,m.key],|r|r.get(0))?;
     }
-    // A draft is never a message that went, even if it also carries Sent: drafts win.
+    // A draft is never a message that went, even if it also carries Sent: drafts win. Nor is one the server
+    // marks so elsewhere, or one of the person's own first met in Trash or Spam, which may have been a
+    // draft: those only where they carry Sent.
     if written {
-        written = !tx.prepare("SELECT EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE m.a=? AND m.entry=? AND c.role='drafts')")?.query_row(params![a,m.key],|r|r.get(0))?;
+        // (The mark itself comes with the headers, after the message: `draft`.)
+        let sql = format!(
+            "SELECT {},EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND c.role='sent'),{} FROM entries e WHERE e.a=? AND e.id=?",
+            crate::projection::draft("e"),
+            crate::projection::put_away(tx, "e")?
+        );
+        let (drafts, sent, away): (bool, bool, bool) = tx.prepare_cached(&sql)?.query_row(params![a, m.key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        written = !drafts && (sent || !draft && !away);
     }
     for p in m.to.iter().chain(&m.cc) {
         if let Some(addr) = &p.endpoint {

@@ -1924,9 +1924,10 @@ fn command_agent_forbidden_and_local_only_security_matrix() {
     assert!(!test_prov.agent_forbidden());
 
     // Safe read/triage/chat commands are NOT agent_forbidden.
-    let allowed_cmds: [(&str, Command); 6] = [
+    let allowed_cmds: [(&str, Command); 7] = [
         ("AiConfigGet", Command::AiConfigGet),
         ("TriageStatus", Command::TriageStatus),
+        ("TriageTotals", Command::TriageTotals),
         ("AiChatSessions", Command::AiChatSessions),
         (
             "AiUnifiedSearch",

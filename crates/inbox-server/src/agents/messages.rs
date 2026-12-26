@@ -44,7 +44,7 @@ pub(super) fn commands() -> Vec<Spec> {
     vec![
         spec(
             "read_message",
-            "Read one message without marking it read. Use account, conversation_id and message_id from search_messages, or a message id from read_conversation. Returns plain text, recipients, stored Message-ID, Reply-To, List-Unsubscribe and Delivered-To, file part IDs (including inline files), and optionally HTML.",
+            "Read one message without marking it read. Use account, conversation_id and message_id from search_messages, or a message id from read_conversation. draft: true marks the person's own draft, which was not sent. Returns plain text, recipients, stored Message-ID, Reply-To, List-Unsubscribe and Delivered-To, file part IDs (including inline files), and optionally HTML.",
             Tier::Read,
             object(read, &required),
             MailTool::Read,

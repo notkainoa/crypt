@@ -214,6 +214,15 @@ fn went_back(store: &Store, account: &str, h: &inbox_api::mail::Header, earlier:
     Ok(false)
 }
 
+/// Whether somebody else wrote last (`own`: the person's addresses, lower case). An answer begun and not
+/// sent is no last word, wherever it is.
+pub fn newest_message_is_external(store: &Store, account: &str, conversation: &str, own: &[String]) -> bool {
+    let Ok((_, _, headers)) = store.mail_page_tail(account, conversation, 1) else { return false };
+    headers.last().is_some_and(|newest| {
+        inbox_store::text::relayed(&newest.from.name) || !newest.from.address.as_deref().is_some_and(|a| own.contains(&a.trim().to_ascii_lowercase()))
+    })
+}
+
 /// Snapshot a conversation from `Store` for heuristic and/or LLM triage.
 pub fn snapshot_thread(
     store: &Store,
@@ -226,7 +235,7 @@ pub fn snapshot_thread(
     let expect_rev = store
         .triage_record(account, conversation)?
         .map_or(0, |(_, rev)| rev);
-    let (title, total, headers, _more) = store.message_page_tail(account, conversation, None, 8)?;
+    let (title, total, headers) = store.mail_page_tail(account, conversation, 8)?;
     if headers.is_empty() {
         return Ok(None);
     }
@@ -1020,6 +1029,7 @@ fn finalize_record(
         quick_replies,
         decided_from_entry: Some(snap.newest_entry_id.clone()),
         seen_upto: None,
+        old_words: false,
     };
     if !snap.pre.injection_signals.is_empty() {
         apply_injection_fallback(rec)

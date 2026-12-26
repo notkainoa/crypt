@@ -72,6 +72,9 @@ pub struct TriageRecord {
     pub decided_from_entry: Option<String>,
     /// How far the person has read; kept, never part of the content hash.
     pub seen_upto: Option<String>,
+    /// Its words may tell of a draft: a build that read drafts as mail wrote them. They stay on this
+    /// device until the conversation is sorted again (`Store::thread_triage_to_send`).
+    pub old_words: bool,
 }
 
 /// How a `put_thread_triage` went.
@@ -417,7 +420,7 @@ const LIVE_CONVS_FALLBACK_CTE: &str = "WITH live_convs(a, id, sort_ms, in_inbox)
             AND NOT EXISTS(
                 SELECT 1 FROM memberships m2
                 JOIN collections b2 ON (b2.a, b2.id) = (m2.a, m2.box)
-                WHERE (m2.a, m2.entry) = (e.a, e.id) AND b2.role IN ('junk', 'trash')
+                WHERE (m2.a, m2.entry) = (e.a, e.id) AND b2.role IN ('junk', 'trash', 'drafts')
             )
       )
 )";
@@ -463,6 +466,10 @@ fn fnv(bytes: impl IntoIterator<Item = u8>) -> String {
     format!("{h:016x}")
 }
 
+/// The name in draft_migration that says until when answers were written that may quote a draft: when the
+/// last one there was made. (Not its row: SQLite gives the numbers of deleted rows out again.)
+pub(crate) const OLD_ANSWERS: &str = "answers-from-drafts-until:";
+
 /// The kept JSON of a reader's detail (`thread_triage.detail_json`), versioned: a blob that
 /// doesn't parse reads as absent.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -479,6 +486,9 @@ struct Detail {
     /// Absent in what an earlier build kept, which an earlier build in turn leaves out unread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quote: Option<String>,
+    /// Written from mail alone, without drafts (`TriageRecord::old_words` where it's absent).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mail_only: bool,
 }
 
 impl TriageRecord {
@@ -521,6 +531,7 @@ impl TriageRecord {
             quick_replies,
             waiting_overdue: self.waiting_overdue,
             quote: self.quote.clone(),
+            mail_only: !self.old_words,
         })
         .unwrap_or_default()
     }
@@ -594,6 +605,11 @@ impl Store {
         )? {
             self.db.execute_batch("ALTER TABLE thread_triage ADD COLUMN due_date_only INTEGER NOT NULL DEFAULT 0")?;
         }
+        // Once: the last answer written by a build that read drafts as mail (`chat_messages_to_send`).
+        self.db.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS draft_migration(name TEXT PRIMARY KEY);
+             INSERT INTO draft_migration SELECT '{OLD_ANSWERS}'||(SELECT coalesce(max(created_ms),0) FROM ai_chat_messages) WHERE NOT EXISTS(SELECT 1 FROM draft_migration WHERE name LIKE '{OLD_ANSWERS}%');"
+        ))?;
         // The summaries' index is derived: rebuilt whole when a repair left it empty.
         let indexed: i64 = self.db.query_row("SELECT count(*) FROM triage_fts", [], |r| r.get(0))?;
         if indexed == 0 && self.db.query_row("SELECT EXISTS(SELECT 1 FROM thread_triage)", [], |r| r.get::<_, bool>(0))? {
@@ -775,6 +791,18 @@ impl Store {
             }
             .normalized(),
         ))
+    }
+
+    /// `thread_triage` for whatever goes to an AI: without a summary that may tell of a draft.
+    pub fn thread_triage_to_send(&self, a: &str, c: &str) -> Result<Option<ThreadTriage>> {
+        let mut triage = self.thread_triage(a, c)?;
+        if let Some(t) = &mut triage
+            && self.triage_record(a, c)?.is_some_and(|(r, _)| r.old_words)
+        {
+            t.summary = None;
+            t.row.short_summary = None;
+        }
+        Ok(triage)
     }
 
     /// Rows' triage for a page of conversations, in one read per table (the list's batch).
@@ -1349,21 +1377,26 @@ impl Store {
         }
     }
 
-    fn live_convs_cte(&self) -> Result<&'static str> {
-        if self.has_table("scope_slot")? {
-            Ok(LIVE_CONVS_SLOT_CTE)
-        } else {
-            Ok(LIVE_CONVS_FALLBACK_CTE)
-        }
+    /// (One with nothing but drafts and what was put away isn't sorted by itself, so it isn't counted or
+    /// waited for either.)
+    fn live_convs_cte(&self) -> Result<String> {
+        if self.has_table("scope_slot")? { self.but_drafts(LIVE_CONVS_SLOT_CTE) } else { Ok(LIVE_CONVS_FALLBACK_CTE.to_owned()) }
+    }
+
+    /// `cte` without the conversations that have no mail left but drafts and what was put away. Each is
+    /// asked for one message: with 100,000 emails, looking for the few marked ones first took 150 ms more.
+    fn but_drafts(&self, cte: &str) -> Result<String> {
+        Ok(format!(
+            "{}      AND {}
+)",
+            cte.trim_end_matches(')'),
+            crate::projection::mail_is_here(&self.db, "s.a", "s.id")?
+        ))
     }
 
     /// `live_convs_cte` for a question whose cutoffs are `?2` and `?3`.
-    fn live_convs_since_cte(&self) -> Result<&'static str> {
-        if self.has_table("scope_slot")? {
-            Ok(LIVE_CONVS_SINCE_SLOT_CTE)
-        } else {
-            Ok(LIVE_CONVS_FALLBACK_CTE)
-        }
+    fn live_convs_since_cte(&self) -> Result<String> {
+        if self.has_table("scope_slot")? { self.but_drafts(LIVE_CONVS_SINCE_SLOT_CTE) } else { Ok(LIVE_CONVS_FALLBACK_CTE.to_owned()) }
     }
 
     /// Live conversation counts (total and untriaged) across all four catch-up scopes,
@@ -1453,6 +1486,25 @@ impl Store {
              LEFT JOIN thread_triage t ON (t.a, t.conversation) = (lc.a, lc.id)
              WHERE {scope_where}"
         ))
+    }
+
+    /// `triage_coverage_for` where the four scopes were counted already: only what those don't say is
+    /// looked up, by its state.
+    pub fn triage_coverage_from(&self, counts: &TriageScopeCounts, disabled_accounts: &BTreeSet<String>, scope: TriageCatchupScope, now_ms: i64) -> Result<TriageCoverage> {
+        let (total, untriaged) = (counts.total_for(scope), counts.untriaged_for(scope));
+        let mut out = TriageCoverage { total, triaged: total.saturating_sub(untriaged), untriaged, failed: 0, pending: self.triage_counts()?.0 };
+        if self.has_table("thread_triage")? {
+            let sql = format!(
+                "{} SELECT count(*) FROM thread_triage t CROSS JOIN live_convs lc ON (lc.a, lc.id) = (t.a, t.conversation)
+                 WHERE t.state IN ('failed','error') AND ((?4 = 1 AND lc.in_inbox = 1 AND lc.sort_ms >= ?3) OR lc.sort_ms >= ?2)",
+                self.live_convs_since_cte()?
+            );
+            let disabled_json = serde_json::to_string(disabled_accounts).map_err(|_| Error::Invalid("disabled accounts"))?;
+            let (active, from) = (now_ms.saturating_sub(ACTIVE_INBOX_DAYS * DAY_MS), scope.days().map_or(i64::MIN, |d| now_ms.saturating_sub(d * DAY_MS)));
+            let failed: i64 = self.db.prepare_cached(&sql)?.query_row(params![disabled_json, from, active, i64::from(scope == TriageCatchupScope::ActiveAnd14Days)], |r| r.get(0))?;
+            out.failed = failed.max(0) as u64;
+        }
+        Ok(out)
     }
 
     /// Triage coverage for a specific catch-up scope, excluding `disabled_accounts`.
@@ -1561,7 +1613,7 @@ impl Store {
         if limit == 0 || !self.has_table("thread_triage")? {
             return Ok(vec![]);
         }
-        let cte = self.live_convs_cte()?;
+        let cte = self.live_convs_since_cte()?;
         let disabled_json = serde_json::to_string(disabled_accounts).map_err(|_| Error::Invalid("disabled accounts"))?;
         let active_cutoff = now_ms.saturating_sub(ACTIVE_INBOX_DAYS * DAY_MS);
         let scope_cutoff = scope.days().map_or(i64::MIN, |d| now_ms.saturating_sub(d * DAY_MS));
@@ -1676,6 +1728,18 @@ impl Store {
             .db
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM accounts WHERE kind='synthetic') AND NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')")?
             .query_row([], |r| r.get(0))?)
+    }
+
+    /// Whether the person switched the AI off for every account they see (the demo's are hidden beside
+    /// their own), or has none.
+    pub fn ai_off_everywhere(&self) -> Result<bool> {
+        let off = self.ai_config()?.disabled_accounts;
+        let seen: Vec<String> = self
+            .db
+            .prepare_cached("SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(seen.iter().all(|a| off.contains(a)))
     }
 
     /// True when `account` exists and is a synthetic demo account.
@@ -1851,6 +1915,15 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// `chat_messages` for an AI that is asked again in the same chat: without the answers an earlier
+    /// build wrote, which may quote a draft it read as mail. What the person wrote always goes.
+    pub fn chat_messages_to_send(&self, session_id: &str) -> Result<Vec<AiChatMessage>> {
+        let mut said = self.chat_messages(session_id)?;
+        let upto: i64 = self.db.prepare_cached(&format!("SELECT coalesce(max(CAST(substr(name,{}) AS INTEGER)),0) FROM draft_migration WHERE name LIKE '{OLD_ANSWERS}%'", OLD_ANSWERS.len() + 1))?.query_row([], |r| r.get(0))?;
+        said.retain(|m| m.role == AiChatRole::User || m.created_ms > upto);
+        Ok(said)
+    }
+
     /// Turns left streaming when the engine last stopped: settled as cancelled. Answers how many.
     pub fn settle_stale_chat_messages(&mut self) -> Result<usize> {
         Ok(self.db.execute("UPDATE ai_chat_messages SET status='cancelled' WHERE status='streaming'", [])?)
@@ -2019,6 +2092,7 @@ fn record_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TriageRecord> {
         quick_replies: detail.quick_replies,
         decided_from_entry: r.get(19)?,
         seen_upto: r.get(20)?,
+        old_words: !detail.mail_only,
     })
 }
 
@@ -2055,8 +2129,17 @@ fn override_from_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Triag
     })
 }
 
+/// The newest message that was sent or received and is still there, else the newest that was put away.
+/// None of the person's own that was put away, which may have been a draft, and so none in a conversation
+/// of nothing else (`mail_page_tail`).
 fn newest_entry(db: &rusqlite::Connection, a: &str, c: &str) -> Result<Option<String>> {
-    Ok(db.prepare_cached(&format!("SELECT {}", crate::projection::newest("?1,?2", "e.id")))?.query_row(params![a, c], |r| r.get(0)).optional()?.flatten())
+    let away = crate::projection::put_away(db, "e")?;
+    let sql = format!(
+        "SELECT e.id FROM entries e WHERE e.a=?1 AND e.conversation=?2 AND NOT {} AND NOT ({away} AND {}) ORDER BY {away},e.date_ms DESC,e.id DESC LIMIT 1",
+        crate::projection::unsent(db, "e")?,
+        crate::projection::own(db, "e")?
+    );
+    Ok(db.prepare_cached(&sql)?.query_row(params![a, c], |r| r.get(0)).optional()?)
 }
 
 /// Whose mail a conversation is: the last to write in it but the person (`own`: every address of
@@ -3554,9 +3637,10 @@ mod tests {
     #[test]
     fn a_settled_mailbox_is_searched_and_counted_from_the_floor_on() {
         let [search_before, search, count_before, count] = floor_steps("floor", 4_000);
-        // A sixtieth of the conversations is inside the 30 days.
-        assert!(search * 20 < search_before, "{search_before} -> {search}");
-        assert!(count * 20 < count_before, "{count_before} -> {count}");
+        // A sixtieth of the conversations is inside the 30 days. (Each of those is asked for a message that
+        // is mail and still there, with the floor and without it: 17 and 14 times fewer steps, not 20.)
+        assert!(search * 12 < search_before, "{search_before} -> {search}");
+        assert!(count * 12 < count_before, "{count_before} -> {count}");
     }
 
     #[test]

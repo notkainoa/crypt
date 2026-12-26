@@ -8,6 +8,52 @@ pub use inbox_api::mail::{AccountInfo, BoxBackfill, BoxInfo, Card, Count, FileIn
 pub(crate) fn draft(e: &str) -> String {
     format!("EXISTS(SELECT 1 FROM memberships dm CROSS JOIN collections db ON (db.a,db.id)=(dm.a,dm.box) WHERE (dm.a,dm.entry)=({e}.a,{e}.id) AND db.role='drafts')")
 }
+/// SQL: the person wrote message `e` (an entries row) and hasn't sent it: it is in Drafts, or the server
+/// marks it so in a folder nobody has named yet. (Some servers leave the mark on what went: Sent wins.
+/// Mail from somebody else can carry it too, once it was moved or imported: in the inbox it is mail,
+/// unless it is from nobody yet.)
+/// Whatever is sorted or goes to an AI asks this and `put_away`, not `draft`, which is about the folder.
+pub(crate) fn unsent(db: &rusqlite::Connection, e: &str) -> Result<String> {
+    let drafted = draft(e);
+    if !there(db, "mail_signals")? {
+        return Ok(drafted);
+    }
+    let mark = inbox_source::Signals::DRAFT;
+    let is_in = |role: &str| format!("EXISTS(SELECT 1 FROM memberships dm CROSS JOIN collections db ON (db.a,db.id)=(dm.a,dm.box) WHERE (dm.a,dm.entry)=({e}.a,{e}.id) AND db.role='{role}')");
+    let own = own(db, e)?;
+    Ok(format!(
+        "({drafted} OR EXISTS(SELECT 1 FROM mail_signals ds WHERE (ds.a,ds.entry)=({e}.a,{e}.id) AND ds.bits&{mark}) AND NOT {} AND (NOT {} OR trim(coalesce({e}.endpoint,''))='' OR {own}))",
+        is_in("sent"),
+        is_in("inbox")
+    ))
+}
+/// SQL: message `e` is from an address of the person's own (those `own_addresses` gives).
+pub(crate) fn own(db: &rusqlite::Connection, e: &str) -> Result<String> {
+    let mut own = format!("EXISTS(SELECT 1 FROM accounts wa WHERE wa.id={e}.a AND wa.endpoint=trim({e}.endpoint) COLLATE NOCASE)");
+    for (table, address, only) in [("imap_accounts", "username", ""), ("account_address", "address", " AND wa.confirmed"), ("send_as", "address", "")] {
+        if there(db, table)? {
+            own.push_str(&format!(" OR EXISTS(SELECT 1 FROM {table} wa WHERE wa.a={e}.a AND wa.{address}=trim({e}.endpoint) COLLATE NOCASE{only})"));
+        }
+    }
+    Ok(format!("({own})"))
+}
+/// SQL: conversation `c` of account `a` has a message that was sent or received and is still there. What
+/// is sorted by itself, counted as waiting for it, or found for a question goes by this one rule.
+pub(crate) fn mail_is_here(db: &rusqlite::Connection, a: &str, c: &str) -> Result<String> {
+    Ok(format!("EXISTS(SELECT 1 FROM entries o WHERE o.a={a} AND o.conversation={c} AND NOT {} AND NOT {})", unsent(db, "o")?, put_away(db, "o")?))
+}
+/// SQL: message `e` is in Trash or Spam, also where the person chose which folder is Trash.
+pub(crate) fn put_away(db: &rusqlite::Connection, e: &str) -> Result<String> {
+    let chosen = if there(db, "write_policy")? { " OR gb.id=(SELECT trash FROM write_policy gp WHERE gp.a=gb.a)" } else { "" };
+    Ok(format!("EXISTS(SELECT 1 FROM memberships gm CROSS JOIN collections gb ON (gb.a,gb.id)=(gm.a,gm.box) WHERE (gm.a,gm.entry)=({e}.a,{e}.id) AND (gb.role IN ('junk','trash'){chosen}))"))
+}
+/// SQL: what collection `b` is, the folder the person chose as Trash with the rest.
+pub(crate) fn role_of(db: &rusqlite::Connection, b: &str) -> Result<String> {
+    Ok(if there(db, "write_policy")? { format!("CASE WHEN {b}.id=(SELECT trash FROM write_policy p WHERE p.a={b}.a) THEN 'trash' ELSE {b}.role END") } else { format!("{b}.role") })
+}
+fn there(db: &rusqlite::Connection, table: &str) -> Result<bool> {
+    Ok(db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)")?.query_row([table], |r| r.get(0))?)
+}
 /// SQL: latest pending write_patch.desired for one `(a, entry, field)`, looked up via the
 /// `write_job_entry(entry, j)` index instead of scanning the `write_latest` window-function view.
 pub(crate) fn write_latest_expr(a: &str, entry: &str, field: &str) -> String {

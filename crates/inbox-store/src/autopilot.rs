@@ -338,7 +338,11 @@ impl Store {
             } else {
                 let senders: Vec<String> = self
                     .db
-                    .prepare_cached("SELECT DISTINCT lower(trim(coalesce(endpoint,''))) FROM entries WHERE a=?1 AND conversation=?2")?
+                    .prepare_cached(&format!(
+                        "SELECT DISTINCT lower(trim(coalesce(e.endpoint,''))) FROM entries e WHERE e.a=?1 AND e.conversation=?2 AND NOT {} AND NOT {}",
+                        crate::projection::unsent(&self.db, "e")?,
+                        crate::projection::put_away(&self.db, "e")?
+                    ))?
                     .query_map(params![&mail.account, &mail.conversation], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
                 senders.iter().any(|s| own.iter().any(|o| o == s))

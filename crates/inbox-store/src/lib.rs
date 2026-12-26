@@ -58,6 +58,8 @@ pub use imap::ImapAccount;
 mod query;
 mod impostor;
 pub mod invites;
+#[cfg(test)]
+mod unsent_tests;
 
 use inbox_source as s;
 pub use query::{BodyView, ReaderEntry, Row};
@@ -902,6 +904,8 @@ impl Store {
     /// The messages whose labels Change::Labels changed.
     fn apply_changes(tx: &Transaction<'_>, a: &str, changes: Vec<s::Change>) -> Result<Vec<String>> {
         let mut moved = vec![];
+        // The server's mark comes with the headers, after the message.
+        let drafts: std::collections::BTreeSet<String> = changes.iter().filter_map(|c| if let s::Change::MailHeaders { entry, headers } = c { headers.signals.draft.then(|| entry.clone()) } else { None }).collect();
         let mut changes = changes.into_iter().peekable();
         while let Some(change) = changes.next() {
             match change {
@@ -916,16 +920,34 @@ impl Store {
                         _ => &[],
                     };
                     let mut draft = false;
+                    let (mut away, mut inbox, mut sent) = (false, false, false);
                     for b in boxes {
-                        draft |= tx.query_row("SELECT EXISTS(SELECT 1 FROM collections WHERE a=?1 AND id=?2 AND role='drafts')", [a, b], |r| r.get::<_, bool>(0))?;
+                        let role: Option<String> = tx.prepare_cached(&format!("SELECT {} FROM collections b WHERE a=?1 AND id=?2", projection::role_of(tx, "b")?))?.query_row([a, b], |r| r.get(0)).optional()?;
+                        match role.as_deref() {
+                            Some("drafts") => draft = true,
+                            Some("trash" | "junk") => away = true,
+                            Some("inbox") => inbox = true,
+                            Some("sent") => sent = true,
+                            _ => {}
+                        }
                     }
+                    // Nor does one the server marks as a draft elsewhere, or that was put away, name a
+                    // conversation that has mail: it may be the person's own, never sent (`projection::unsent`).
+                    let marked = match changes.peek() {
+                        Some(s::Change::Entry(e)) if drafts.contains(&e.key) => match e.author.endpoint.as_deref().map(str::trim) {
+                            Some(from) if inbox && !from.is_empty() => people::own(tx, a, from)?,
+                            _ => !sent,
+                        },
+                        _ => false,
+                    };
+                    let unnamed = (marked || away) && tx.query_row(&format!("SELECT {}", projection::mail_is_here(tx, "?1", "?2")?), [a, &c.key], |r| r.get::<_, bool>(0))?;
                     let newest: Option<i64> = tx.query_row(&format!("SELECT max(date_ms) FROM entries e WHERE a=?1 AND conversation=?2 AND NOT {}", projection::draft("e")), [a, &c.key], |r| r.get(0))?;
                     if draft && newest.is_some() {
                         continue;
                     }
                     tx.execute("INSERT INTO conversations VALUES(?1,?2,?3,?4,?5,?6)
-                    ON CONFLICT(a,id) DO UPDATE SET title=excluded.title,last_ms=excluded.last_ms,category=excluded.category,team=excluded.team WHERE ?7 OR excluded.last_ms>=conversations.last_ms OR ((SELECT kind FROM accounts WHERE id=excluded.a)!='google' AND substr(excluded.id,length(excluded.a)+1,5)!=':gmt:')",
-                    params![a,c.key,c.title,c.last_ms,c.category,c.team,!draft && newest.is_none()])?;
+                    ON CONFLICT(a,id) DO UPDATE SET title=CASE WHEN ?8 THEN conversations.title ELSE excluded.title END,last_ms=excluded.last_ms,category=excluded.category,team=excluded.team WHERE ?7 OR excluded.last_ms>=conversations.last_ms OR ((SELECT kind FROM accounts WHERE id=excluded.a)!='google' AND substr(excluded.id,length(excluded.a)+1,5)!=':gmt:')",
+                    params![a,c.key,c.title,c.last_ms,c.category,c.team,!draft && newest.is_none(),unnamed])?;
                 }
                 s::Change::Collection(c) => {
                     tx.execute(
@@ -944,7 +966,7 @@ impl Store {
                     submission::headers(tx, a, &entry, &headers)?;
                     submission::reconcile_copy(tx, a, &entry, &headers.mid)?;
                 }
-                s::Change::Entry(m) => insert_entry(tx, a, &m)?,
+                s::Change::Entry(m) => insert_entry(tx, a, &m, drafts.contains(&m.key))?,
                 s::Change::Placements {
                     entry,
                     collections,
@@ -1050,7 +1072,8 @@ impl Store {
     }
 }
 
-fn insert_entry(tx: &Transaction<'_>, a: &str, m: &s::Entry) -> Result<()> {
+/// `draft`: the server marks it as one, whatever folder it is in.
+fn insert_entry(tx: &Transaction<'_>, a: &str, m: &s::Entry, draft: bool) -> Result<()> {
     // A seed replay must not replace accepted local filing or discard a hydrated body.
     let inserted=tx.execute("INSERT INTO entries(a,id,conversation,author,endpoint,date_ms,preview,unread,starred,quote_by,quote_text,size_estimate)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(a,id) DO NOTHING",params![
@@ -1099,7 +1122,7 @@ fn insert_entry(tx: &Transaction<'_>, a: &str, m: &s::Entry) -> Result<()> {
     if inserted != 0 {
         arrivals::note(tx, a, &m.key, &m.conversation, m.date_ms)?;
     }
-    people::observe(tx, a, m)?;
+    people::observe(tx, a, m, draft)?;
     Ok(())
 }
 

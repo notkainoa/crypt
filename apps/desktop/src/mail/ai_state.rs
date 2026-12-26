@@ -67,7 +67,8 @@ impl AiReq {
             AiReq::KeyClear { provider } => Command::AiKeyClear { provider },
             AiReq::TestProvider { provider } => Command::AiTestProvider { provider },
             AiReq::FetchModels { provider, force_refresh } => Command::AiFetchModels { provider, force_refresh },
-            AiReq::Status => Command::TriageStatus,
+            // (Without the counts of the four scopes: they take longest, and nothing here shows them.)
+            AiReq::Status => Command::TriageTotals,
             AiReq::RunInbox { mode, scope } => Command::TriageRunInbox { mode, scope },
             AiReq::ListRules => Command::TriageListRules,
             AiReq::DeleteRule { account, sender, shape } => Command::TriageDeleteRule { account, sender, shape },
@@ -735,7 +736,7 @@ mod tests {
         let rev_before = s.rev;
         s.answered(AiReq::ConfigGet, Ok(Answer::AiConfig(AiConfigView::default())));
         assert!(s.config.is_some() && s.rev == rev_before + 1);
-        assert!(matches!(AiReq::Status.command(), Command::TriageStatus));
+        assert!(matches!(AiReq::Status.command(), Command::TriageTotals));
     }
 
     /// Choosing or connecting OpenCode turns sorting by itself off in the engine: said until it is

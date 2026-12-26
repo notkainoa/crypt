@@ -137,6 +137,8 @@ pub(super) async fn search(
         let value = if messages {
             let mut value = json!(hit);
             value.as_object_mut().unwrap().remove("date_ms");
+            value.as_object_mut().unwrap().remove("unsent");
+            say_unsent(&mut value, hit.headers.unsent);
             value["date"] = json!(iso(hit.date_ms));
             value
         } else if let Some(summary) = rows.iter().find(|s| s.key == key) {

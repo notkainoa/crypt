@@ -399,11 +399,13 @@ enum Done {
         asked: inbox_api::know::Asked,
         reply: Option<String>,
     },
-    /// Search's words as the model read them, checked (know.rs).
+    /// Search's words as the model read them, checked, and what that took (know.rs).
     Interpreted {
         id: u64,
-        text: String,
-        query: Option<String>,
+        answer: inbox_api::know::KnowAnswer,
+        reserved: u64,
+        model: String,
+        usage: crate::ai::provider::TokenUsage,
     },
     /// Settings › OpenCode: a connection attempt's answer (the model list, or why not).
     OpenCodeConnected {
@@ -1883,7 +1885,8 @@ impl Worker {
                 self.aplos_fetch_models(id, provider, force_refresh)?;
                 return Ok(());
             }
-            Command::TriageStatus => self.aplos_status()?,
+            Command::TriageStatus => self.aplos_status(true)?,
+            Command::TriageTotals => self.aplos_status(false)?,
             Command::TriageRunInbox { mode, scope } => self.aplos_run_inbox(mode, scope)?,
             Command::TriageListRules => self.aplos_list_rules()?,
             Command::TriageDeleteRule { account, sender, shape } => {
@@ -5251,7 +5254,10 @@ impl Worker {
             Done::OpenCodeRead { generation, asked, results } => self.open_read(generation, asked, results),
             Done::OpenCodeLooked { id, here } => self.open_looked(id, here),
             Done::Asked { id, asked, reply } => self.finish_asked(id, asked, reply),
-            Done::Interpreted { id, text, query } => self.reply(id, Ok(Answer::Know(inbox_api::know::KnowAnswer::Interpreted { text, query, read: true }))),
+            Done::Interpreted { id, answer, reserved, model, usage } => {
+                self.settle_by_itself(reserved, &model, usage);
+                self.reply(id, Ok(Answer::Know(answer)));
+            }
             Done::ImapSnoozeFolder { a, epoch, result } => {
                 let r = result.and_then(|(catalog, folders)| {
                     if self.accounts.get(&a).is_none_or(|w| w.epoch != epoch) || !self.store.policy_enabled(&a)? {

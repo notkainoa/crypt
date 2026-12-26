@@ -86,7 +86,7 @@ impl Worker {
         })?;
 
         // Load multi-turn history before inserting the new streaming placeholder.
-        let history = self.store.chat_messages(&session_id)?;
+        let history = self.store.chat_messages_to_send(&session_id)?;
 
         let assistant_msg_id = uuid::Uuid::new_v4().to_string();
         let run_id = uuid::Uuid::new_v4().to_string();

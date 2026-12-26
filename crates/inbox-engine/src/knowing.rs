@@ -98,7 +98,8 @@ pub(crate) fn ask(st: &Store, question: &str, now_ms: i64) -> Result<Asked, Faul
 /// What goes to the model for a written answer: the question, today's date, and each source's
 /// sender's name, date, subject and passage, numbered. No addresses, nothing else of the mail.
 /// The mail is data: the model is told so, and what it says only ever becomes text on screen.
-pub(crate) fn prompt(a: &Asked) -> String {
+/// `subjects`: each source's, from its mail (`Store::mail_page_tail`). The one its row shows may be a draft's.
+pub(crate) fn prompt(a: &Asked, subjects: &[String]) -> String {
     let clock = LocalClock::now();
     let now_ms = clock.now_ms;
     let mut p = String::from(
@@ -110,7 +111,7 @@ pub(crate) fn prompt(a: &Asked) -> String {
     );
     p.push_str(&format!("Today is {}.\nQuestion: {}\n", clock.long_date(now_ms), a.question));
     for (n, s) in a.sources.iter().enumerate() {
-        let subject = if s.row.facts.subject.trim().is_empty() { "(No subject)" } else { s.row.facts.subject.trim() };
+        let subject = subjects.get(n).map(|v| v.trim()).filter(|v| !v.is_empty()).unwrap_or("(No subject)");
         let from = prompt_from(&s.from).map(|from| format!("From {from}, ")).unwrap_or_default();
         p.push_str(&format!("\n[{}] {}{}. Subject: {}\n{}\n", n + 1, from, clock.full_date(s.date_ms), subject, s.passage));
     }

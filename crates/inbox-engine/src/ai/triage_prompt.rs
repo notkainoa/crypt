@@ -1173,6 +1173,7 @@ fn verify_llm_item(
         quick_replies,
         decided_from_entry: Some(snap.newest_entry_id.clone()),
         seen_upto: None,
+        old_words: false,
     }
 }
 

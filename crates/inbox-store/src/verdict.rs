@@ -253,7 +253,8 @@ impl Store {
     /// in Spam, Trash, Sent or a draft, from someone the person hasn't written in it with, with
     /// text here already (never fetched for this), newest first.
     pub fn to_verdict(&self, after_ms: i64, limit: usize) -> Result<Vec<Letter>> {
-        let mut st = self.db.prepare(
+        let rule = |e: &str| Ok::<_, crate::Error>(format!("NOT {} AND NOT {}", crate::projection::unsent(&self.db, e)?, crate::projection::put_away(&self.db, e)?));
+        let mut st = self.db.prepare(&format!(
             "SELECT e.a,e.id,e.conversation,coalesce(e.author,''),coalesce(e.endpoint,''),
        coalesce((SELECT h.subject FROM compose_headers h WHERE (h.a,h.entry)=(e.a,e.id)),c.title),
        EXISTS(SELECT 1 FROM recipients r WHERE (r.a,r.entry)=(e.a,e.id) AND r.role='to' AND r.endpoint IS NOT NULL AND lower(r.endpoint) IN
@@ -264,13 +265,16 @@ impl Store {
      WHERE v.at_ms>=?1 AND c.last_ms>=?3 AND ac.kind IN ('google','imap')
        AND NOT EXISTS(SELECT 1 FROM mail_verdict d WHERE (d.a,d.entry)=(e.a,e.id))
        AND EXISTS(SELECT 1 FROM memberships m CROSS JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='inbox')
-       AND NOT EXISTS(SELECT 1 FROM memberships m CROSS JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role IN ('junk','trash','sent','drafts'))
-       AND NOT EXISTS(SELECT 1 FROM entries o WHERE o.a=e.a AND o.conversation=e.conversation AND o.endpoint IS NOT NULL AND lower(o.endpoint) IN
+       AND NOT EXISTS(SELECT 1 FROM memberships m CROSS JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='sent')
+       AND {}
+       AND NOT EXISTS(SELECT 1 FROM entries o WHERE o.a=e.a AND o.conversation=e.conversation AND {} AND o.endpoint IS NOT NULL AND lower(o.endpoint) IN
          (SELECT lower(endpoint) FROM accounts WHERE id=e.a AND endpoint IS NOT NULL UNION SELECT lower(address) FROM send_as WHERE a=e.a UNION SELECT lower(address) FROM account_address WHERE a=e.a AND confirmed))
        AND NOT EXISTS(SELECT 1 FROM correspondent x WHERE x.a=e.a AND x.address=lower(e.endpoint) AND x.written)
        AND EXISTS(SELECT 1 FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NULL AND p.readable IS NOT NULL AND trim(p.readable)<>'')
      ORDER BY e.date_ms DESC,v.seq DESC LIMIT ?2",
-        )?;
+            rule("e")?,
+            rule("o")?
+        ))?;
         let rows = st
             .query_map(params![after_ms, limit as i64, crate::projection::inbox_cutoff(inbox_api::LocalClock::now().now_ms)], |r| {
                 let bits: i64 = r.get(7)?;

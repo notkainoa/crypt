@@ -1261,6 +1261,7 @@ impl CachedDecision {
             quick_replies: Vec::new(),
             decided_from_entry,
             seen_upto: None,
+            old_words: false,
         }
     }
 }
@@ -2763,6 +2764,7 @@ fn build_heuristic_record(
         quick_replies: Vec::new(),
         decided_from_entry: input.decided_from_entry.clone(),
         seen_upto: None,
+        old_words: false,
     }
 }
 

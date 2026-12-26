@@ -1186,6 +1186,7 @@ fn aplos_command_lane_classification_agent_forbidden_and_wire_round_trip() {
             false,
         ),
         ("TriageStatus", Command::TriageStatus, false, true, false, false, false, false),
+        ("TriageTotals", Command::TriageTotals, false, true, false, false, false, false),
         (
             "TriageRunInbox",
             Command::TriageRunInbox { mode: TriageRunMode::CatchUp, scope: Some(TriageCatchupScope::Last30Days) },
@@ -1419,7 +1420,7 @@ fn aplos_command_lane_classification_agent_forbidden_and_wire_round_trip() {
         ),
     ];
 
-    assert_eq!(table.len(), 28, "all 28 Aplos commands accounted for");
+    assert_eq!(table.len(), 29, "all 29 Aplos commands accounted for");
 
     for (name, cmd, local_only, portable, server_scoped, is_read, is_ui_read, agent_forbidden) in table {
         assert_eq!(cmd.local_only(), local_only, "{name}.local_only()");

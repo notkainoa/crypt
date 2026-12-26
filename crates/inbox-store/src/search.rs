@@ -1127,8 +1127,9 @@ impl Store {
                 ))
             })
             .optional()?;
+        let unsent = self.is_unsent(account, id)?;
         let Some((mid, reply, list_unsubscribe, delivery, subject)) = row else {
-            return Ok(Default::default());
+            return Ok(inbox_api::MessageHeaders { unsent, ..Default::default() });
         };
         let parse = |s: &str| {
             serde_json::from_str(s).map_err(|_| crate::Error::Invalid("invalid header list"))
@@ -1143,6 +1144,7 @@ impl Store {
             list_unsubscribe,
             delivered_to: delivery.as_deref().map(parse).transpose()?,
             subject,
+            unsent,
         })
     }
 

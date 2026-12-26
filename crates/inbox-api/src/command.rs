@@ -954,6 +954,9 @@ pub enum Command {
     },
     /// How triage stands. Answers `TriageStatus`.
     TriageStatus,
+    /// The same without the counts of the four scopes, which take longest.
+    /// Answers `TriageStatus`.
+    TriageTotals,
     /// Run AI triage across the inbox (catch up or re-triage all). Answers `TriageRun`.
     TriageRunInbox {
         #[serde(default)]
@@ -1216,6 +1219,7 @@ impl Command {
             Self::AiSubscribe
             | Self::AiConfigGet
             | Self::TriageStatus
+            | Self::TriageTotals
             | Self::TriageRunInbox { .. }
             | Self::TriageListRules
             | Self::TriageDeleteRule { .. }
@@ -1429,6 +1433,7 @@ impl Command {
             Self::AiSubscribe
             | Self::AiConfigGet
             | Self::TriageStatus
+            | Self::TriageTotals
             | Self::TriageDismissAction { .. }
             | Self::TriageMarkActionExecuted { .. }
             | Self::AiChatSessions
@@ -1647,6 +1652,7 @@ impl Command {
             | Self::AiTestProvider { .. }
             | Self::AiFetchModels { .. }
             | Self::TriageStatus
+            | Self::TriageTotals
             | Self::TriageRunInbox { .. }
             | Self::TriageListRules
             | Self::TriageDeleteRule { .. }

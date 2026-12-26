@@ -394,6 +394,7 @@ impl GoldenEmail {
             quick_replies: d.quick_replies,
             decided_from_entry: Some(self.newest_msg().entry_id.to_owned()),
             seen_upto: None,
+            old_words: false,
         }
     }
 }

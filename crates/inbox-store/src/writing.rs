@@ -58,8 +58,6 @@ const COMMON: [&str; 24] = [
 ];
 /// SQL: a message's cached text: its first part that isn't a file, the plain one first.
 const BODY: &str = "(SELECT p.readable FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NULL AND p.readable IS NOT NULL ORDER BY p.mime='text/plain' DESC,p.id LIMIT 1)";
-/// SQL: message `e` is in Spam or Trash (as verdict.rs leaves them out).
-const PUT_AWAY: &str = "EXISTS(SELECT 1 FROM memberships jm CROSS JOIN collections jb ON (jb.a,jb.id)=(jm.a,jm.box) WHERE (jm.a,jm.entry)=(e.a,e.id) AND jb.role IN ('junk','trash'))";
 impl Store {
     /// What a reply to the conversation's message is written from: its messages oldest first, the
     /// person it is from and the others on it. Without a conversation, the person alone.
@@ -88,7 +86,7 @@ impl Store {
         // as whoever wrote it.
         let me_name = match self
             .db
-            .prepare_cached(&format!("SELECT e.author FROM entries e WHERE e.a=?1 AND e.author<>'' AND e.endpoint IS NOT NULL AND lower(e.endpoint) IN (SELECT lower(value) FROM json_each(?2)) AND NOT {PUT_AWAY} ORDER BY e.date_ms DESC,e.id DESC LIMIT 1"))?
+            .prepare_cached(&format!("SELECT e.author FROM entries e WHERE e.a=?1 AND e.author<>'' AND e.endpoint IS NOT NULL AND lower(e.endpoint) IN (SELECT lower(value) FROM json_each(?2)) AND NOT {} ORDER BY e.date_ms DESC,e.id DESC LIMIT 1", crate::projection::put_away(&self.db, "e")?))?
             .query_row(params![a, mine], |r| r.get::<_, String>(0))
             .optional()?
         {
@@ -116,12 +114,19 @@ impl Store {
                 .optional()?,
             None => None,
         };
+        // Not from Trash or Spam either (`mail_page_tail` says why, and when what others wrote there is
+        // read all the same): the message replied to is, wherever it is.
         let sql = format!(
             "SELECT e.id,coalesce(e.author,''),e.endpoint,e.date_ms,coalesce({BODY},e.preview)
      FROM entries e
-     WHERE e.a=?1 AND e.conversation=?2 AND (?3 IS NULL OR (e.date_ms,e.id)<=(?3,?4)) AND NOT {}
+     WHERE e.a=?1 AND e.conversation=?2 AND (?3 IS NULL OR (e.date_ms,e.id)<=(?3,?4)) AND NOT {unsent}
+       AND (NOT {away} OR (lower(trim(coalesce(e.endpoint,''))) NOT IN (SELECT value FROM json_each(?5))
+         AND (e.id IS ?4 OR NOT EXISTS(SELECT 1 FROM entries o WHERE o.a=e.a AND o.conversation=e.conversation AND NOT {other_unsent} AND NOT {other_away}))))
      ORDER BY e.date_ms DESC,e.id DESC LIMIT {CONTEXT_MESSAGES}",
-            crate::projection::draft("e")
+            unsent = crate::projection::unsent(&self.db, "e")?,
+            away = crate::projection::put_away(&self.db, "e")?,
+            other_unsent = crate::projection::unsent(&self.db, "o")?,
+            other_away = crate::projection::put_away(&self.db, "o")?,
         );
         let rows = self
             .db
@@ -131,7 +136,8 @@ impl Store {
                     a,
                     c,
                     anchor.as_ref().map(|v| v.0),
-                    anchor.as_ref().map(|v| v.1.as_str())
+                    anchor.as_ref().map(|v| v.1.as_str()),
+                    mine
                 ],
                 |r| {
                     Ok((
@@ -170,7 +176,8 @@ impl Store {
                 .prepare_cached("SELECT subject FROM compose_headers WHERE a=?1 AND entry=?2")?
                 .query_row(params![a, id], |r| r.get::<_, String>(0))
                 .optional()?,
-            None => None,
+            // Nothing but drafts: what the conversation is called may be one's subject.
+            None => Some(String::new()),
         };
         let subject = match subject {
             Some(v) => v,
@@ -244,11 +251,12 @@ impl Store {
         // To someone being written to, newest first.
         if !to.is_empty() {
             let sql = candidates(
+                &self.db,
                 sent,
                 false,
                 &format!("AND EXISTS(SELECT 1 FROM recipients r WHERE (r.a,r.entry)=(e.a,e.id) AND r.endpoint IS NOT NULL AND lower(r.endpoint) IN (SELECT lower(value) FROM json_each({step})))"),
                 "e.date_ms DESC,e.id DESC",
-            );
+            )?;
             let rows = self.step_rows(&sql, sent, a, &mine, except, Some(theirs.as_str()))?;
             self.keep_examples(a, rows, limit, &mut seen, &mut examples)?;
         }
@@ -266,7 +274,7 @@ impl Store {
         {
             let sql = format!(
                 "WITH hit AS MATERIALIZED (SELECT rowid,bm25(mail_fts,40.0,8.0,30.0,1.0) r FROM mail_fts WHERE mail_fts MATCH {step} ORDER BY r LIMIT 200) {}",
-                candidates(sent, true, "", "hit.r")
+                candidates(&self.db, sent, true, "", "hit.r")?
             );
             if let Ok(rows) = self.step_rows(&sql, sent, a, &mine, except, Some(expr.as_str())) {
                 self.keep_examples(a, rows, limit, &mut seen, &mut examples)?;
@@ -275,11 +283,12 @@ impl Store {
         // Replies, then any: the newest of the rest.
         if examples.len() < limit {
             let sql = candidates(
+                &self.db,
                 sent,
                 false,
                 "",
                 "(lower(coalesce(h.subject,c.title,'')) LIKE 're:%' OR EXISTS(SELECT 1 FROM entries o WHERE o.a=e.a AND o.conversation=e.conversation AND o.row_id<>e.row_id)) DESC,e.date_ms DESC,e.id DESC",
-            );
+            )?;
             let rows = self.step_rows(&sql, sent, a, &mine, except, None)?;
             self.keep_examples(a, rows, limit, &mut seen, &mut examples)?;
         }
@@ -298,14 +307,17 @@ impl Store {
         let sql = format!(
             "SELECT e.id,e.endpoint,coalesce({BODY},e.preview)
      FROM entries e
-     WHERE e.a=?1 AND e.conversation=?2 AND NOT {}
+     WHERE e.a=?1 AND e.conversation=?2 AND NOT {unsent}
+       AND NOT ({away} AND lower(trim(coalesce(e.endpoint,''))) IN (SELECT value FROM json_each(?3)))
      ORDER BY e.date_ms DESC,e.id DESC LIMIT 1",
-            crate::projection::draft("e")
+            unsent = crate::projection::unsent(&self.db, "e")?,
+            away = crate::projection::put_away(&self.db, "e")?,
         );
+        let mine = json_list(&own)?;
         let Some((entry, from, text)) = self
             .db
             .prepare(&sql)?
-            .query_row(params![a, conversation], |r| {
+            .query_row(params![a, conversation, mine], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<String>>(1)?,
@@ -325,12 +337,11 @@ impl Store {
         // Nothing offered for mail in Spam or Trash: a reply there is one not to make.
         let put_away: bool = self
             .db
-            .prepare_cached(&format!("SELECT {PUT_AWAY} FROM entries e WHERE e.a=?1 AND e.id=?2"))?
+            .prepare_cached(&format!("SELECT {} FROM entries e WHERE e.a=?1 AND e.id=?2", crate::projection::put_away(&self.db, "e")?))?
             .query_row(params![a, &entry], |r| r.get(0))?;
         if put_away {
             return Ok(None);
         }
-        let mine = json_list(&own)?;
         let addressed: bool = self
             .db
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM recipients WHERE a=?1 AND entry=?2 AND role='to' AND endpoint IS NOT NULL AND lower(endpoint) IN (SELECT lower(value) FROM json_each(?3)))")?
@@ -524,7 +535,7 @@ fn search_expr(text: &str) -> Option<String> {
 /// index finds its messages), else from every message of an own address. `hits` joins the rows to
 /// a `hit` CTE of search matches. ?1: the account, ?2: the conversation left out. Without a Sent
 /// collection ?3 is its own addresses (JSON) and ?4 the step's own; with one the step's own is ?3.
-fn candidates(sent: bool, hits: bool, extra: &str, order: &str) -> String {
+fn candidates(db: &rusqlite::Connection, sent: bool, hits: bool, extra: &str, order: &str) -> Result<String> {
     let from = match (sent, hits) {
         (true, false) => "collections b INDEXED BY by_role JOIN memberships m INDEXED BY in_scope ON (m.a,m.box)=(b.a,b.id) JOIN entries e ON (e.a,e.id)=(m.a,m.entry)",
         (true, true) => "hit CROSS JOIN entries e ON e.row_id=hit.rowid JOIN memberships m ON (m.a,m.entry)=(e.a,e.id) JOIN collections b ON (b.a,b.id)=(m.a,m.box)",
@@ -536,18 +547,19 @@ fn candidates(sent: bool, hits: bool, extra: &str, order: &str) -> String {
     } else {
         "e.a=?1 AND lower(coalesce(e.endpoint,'')) IN (SELECT lower(value) FROM json_each(?3))"
     };
-    format!(
+    Ok(format!(
         "SELECT e.id,coalesce(h.subject,c.title,''),coalesce(e.preview,'')
      FROM {from}
      LEFT JOIN compose_headers h ON (h.a,h.entry)=(e.a,e.id) LEFT JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
      WHERE {within} AND (?2 IS NULL OR e.conversation<>?2)
        AND NOT {}
        AND (trim(coalesce(e.preview,''))<>'' OR EXISTS(SELECT 1 FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NULL AND p.readable IS NOT NULL))
-       AND NOT {PUT_AWAY}
+       AND NOT {}
        {extra}
      ORDER BY {order} LIMIT {STEP_ROWS}",
-        crate::projection::draft("e")
-    )
+        crate::projection::unsent(db, "e")?,
+        crate::projection::put_away(db, "e")?
+    ))
 }
 /// A style example's row as read.
 fn candidate(r: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
