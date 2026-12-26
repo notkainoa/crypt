@@ -324,6 +324,28 @@ fn a_refused_setting_leaves_the_mail_for_the_next_provider() {
     assert_eq!((provider.turned_away(), provider.sorted()), (1, 1));
 }
 
+/// What another client (the phone) goes by: a key where one is needed, macOS's word for Apple
+/// Intelligence, and nothing where nobody looks.
+#[test]
+fn the_settings_say_whether_the_provider_can_be_asked() {
+    let provider = Provider::start("", BUSY);
+    let mut app = App::start("ready", &provider.address);
+    let ready = |app: &mut App, provider: AiProviderId| {
+        app.set(AiConfigPatch { provider: Some(provider), auto_triage: Some(false), ..AiConfigPatch::default() });
+        let Answer::AiConfig(c) = app.ask(Command::AiConfigGet) else { panic!("no settings") };
+        assert_eq!(c.provider, provider);
+        c.ready
+    };
+    assert_eq!(ready(&mut app, AiProviderId::OpenAi), Some(true), "its key is here");
+    let without = AiProviderId::ALL.into_iter().find(|p| p.needs_key() && *p != AiProviderId::OpenAi && p.env_var().is_some_and(|v| std::env::var_os(v).is_none()));
+    if let Some(without) = without {
+        assert_eq!(ready(&mut app, without), Some(false), "{without:?} has no key");
+    }
+    assert_eq!(ready(&mut app, AiProviderId::Ollama), None);
+    // The stand-in is still downloading; elsewhere it's never there.
+    assert_eq!(ready(&mut app, AiProviderId::AppleIntelligence), Some(false));
+}
+
 /// Mail waits for Apple Intelligence while it's away: in the queue, through a restart, with what an AI
 /// said before left as it is. It is sorted once it's back. No other provider is asked meanwhile.
 #[cfg(target_os = "macos")]

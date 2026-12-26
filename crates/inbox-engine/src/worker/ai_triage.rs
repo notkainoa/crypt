@@ -108,6 +108,8 @@ pub(super) struct TriageRunner {
     /// Apple Intelligence couldn't be asked: until when it isn't tried again, and why
     /// (`TriageProgress::reason`). The mail waits in the queue meanwhile.
     apple_away: Option<(Instant, &'static str)>,
+    /// Whether it could be asked, when macOS last said (`AiConfigView::ready`).
+    apple_ready: Option<bool>,
     /// How much mail of this run it left to the rules (too long, or refused).
     apple_passed: u64,
     /// The last batch that was sent before the provider, model, address or key changed.
@@ -207,7 +209,38 @@ impl Worker {
         let c = self.store.ai_config()?;
         let mut v = c.view(self.store.ai_tokens_today(submission::now())?);
         v.key_source = secrets::effective_key_source(&c, c.provider);
+        v.ready = match c.provider {
+            AiProviderId::AppleIntelligence => self.triage.apple_ready,
+            p if p.needs_key() => Some(v.key_source != KeySource::None),
+            _ => None,
+        };
         Ok(v)
+    }
+
+    /// `AiConfigGet`. Apple Intelligence can be switched on or off at any moment, so macOS is asked
+    /// first, off the actor; that loads no model.
+    pub(super) fn aplos_config_get(&mut self, id: u64) -> Result<()> {
+        if self.store.ai_config()?.provider == AiProviderId::AppleIntelligence {
+            self.jobs.spawn(async move { super::Done::AppleState { id, state: crate::ai::apple::state().await } });
+        } else {
+            let view = self.aplos_config_view()?;
+            self.reply(id, Ok(Answer::AiConfig(view)));
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_apple_state(&mut self, id: u64, state: inbox_api::AppleAiState) {
+        self.apple_seen(state == inbox_api::AppleAiState::Ready);
+        let view = self.aplos_config_view();
+        self.reply(id, view.map(Answer::AiConfig));
+    }
+
+    /// What macOS just said of Apple Intelligence.
+    fn apple_seen(&mut self, ready: bool) {
+        self.triage.apple_ready = Some(ready);
+        if ready && self.triage.apple_away.is_some_and(|(_, why)| why == triage_prompt::NOT_READY) {
+            self.apple_is_back();
+        }
     }
 
     pub(super) fn aplos_config_set(&mut self, patch: AiConfigPatch) -> Result<Answer> {
@@ -473,10 +506,10 @@ impl Worker {
                 .model_cache
                 .insert(provider, (Instant::now(), list.clone()));
         }
-        let apple_is_here = provider == AiProviderId::AppleIntelligence && list.source == AiModelsSource::Live;
+        let live = list.source == AiModelsSource::Live;
         self.reply(id, Ok(Answer::AiModels(list)));
-        if apple_is_here && self.triage.apple_away.is_some_and(|(_, why)| why == triage_prompt::NOT_READY) {
-            self.apple_is_back();
+        if provider == AiProviderId::AppleIntelligence {
+            self.apple_seen(live);
         }
     }
 
@@ -2004,11 +2037,15 @@ impl Worker {
         let away = result.away.filter(|_| !old).map(|why| {
             let wait = if why == triage_prompt::NOT_READY { APPLE_NOT_READY_WAIT } else { APPLE_BUSY_WAIT }.mul_f64(quicker(self.fixture));
             self.triage.apple_away = Some((Instant::now() + wait, why));
+            if why == triage_prompt::NOT_READY {
+                self.triage.apple_ready = Some(false);
+            }
             now + wait.as_millis() as i64 + 50
         });
         if away.is_none() && !old && provider == AiProviderId::AppleIntelligence {
             // It was asked and it answered, if only to say no.
             self.triage.apple_away = None;
+            self.triage.apple_ready = Some(true);
         }
 
         let mut updated_keys = Vec::new();

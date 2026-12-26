@@ -2334,6 +2334,10 @@ pub struct AiConfigView {
     pub daily_tokens_used: u64,
     /// The selected provider's key source.
     pub key_source: KeySource,
+    /// Whether the selected provider can be asked now. None: nobody knows (Ollama, and an older Mac).
+    /// Finding out only looks: it starts nothing, and asks no model anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
     /// User-authored personal context injected into triage & drafting prompts (capped at 4,000 chars).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub personal_context: String,
@@ -2360,6 +2364,7 @@ impl Default for AiConfigView {
             daily_token_cap: DEFAULT_DAILY_TOKEN_CAP,
             daily_tokens_used: 0,
             key_source: KeySource::None,
+            ready: None,
             personal_context: String::new(),
             catchup_scope: TriageCatchupScope::default(),
             disabled_accounts: std::collections::BTreeSet::new(),

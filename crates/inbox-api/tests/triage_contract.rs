@@ -693,6 +693,7 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         daily_token_cap: 250_000,
         daily_tokens_used: 12_345,
         key_source: KeySource::Keychain,
+        ready: Some(true),
         personal_context: "I lead engineering at Fieldnote.".into(),
         catchup_scope: TriageCatchupScope::Last30Days,
         disabled_accounts: std::collections::BTreeSet::from(["acct-archive".to_owned()]),
@@ -705,6 +706,7 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
     )
     .expect("legacy AiConfigView deserializes");
     assert_eq!(legacy_cfg.personal_context, "");
+    assert_eq!(legacy_cfg.ready, None, "an older Mac doesn't say");
     assert_eq!(legacy_cfg.catchup_scope, TriageCatchupScope::ActiveAnd14Days);
     assert!(legacy_cfg.disabled_accounts.is_empty());
     assert_eq!(legacy_cfg.triage_reasoning, ReasoningLevel::Auto);

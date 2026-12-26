@@ -229,6 +229,7 @@ impl StoredAiConfig {
             daily_token_cap: self.daily_token_cap,
             daily_tokens_used,
             key_source: self.keys.get(self.provider.slug()).map_or(KeySource::None, |k| k.source),
+            ready: None,
             personal_context: self.personal_context.clone(),
             catchup_scope: self.catchup_scope,
             disabled_accounts: self.disabled_accounts.clone(),

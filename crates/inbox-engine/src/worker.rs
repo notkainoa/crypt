@@ -583,6 +583,8 @@ enum Done {
         id: u64,
         result: AiProviderTestResult,
     },
+    /// macOS said whether Apple Intelligence can be asked, for `AiConfigGet`.
+    AppleState { id: u64, state: inbox_api::AppleAiState },
     /// Aplos provider model catalog fetch completed off-actor.
     AiModelsFetched {
         id: u64,
@@ -1777,7 +1779,7 @@ impl Worker {
             // ----- Aplos (worker/ai_triage.rs, worker/ai_chat.rs) -----
             // The service keeps who asked for Aplos pushes; an engine's own client hears them all.
             Command::AiSubscribe => Answer::Configured,
-            Command::AiConfigGet => Answer::AiConfig(self.aplos_config_view()?),
+            Command::AiConfigGet => return self.aplos_config_get(id),
             Command::AiConfigSet(patch) => self.aplos_config_set(patch)?,
             Command::AiKeySet { provider, key } => self.aplos_key_set(provider, key)?,
             Command::AiKeyClear { provider } => self.aplos_key_clear(provider)?,
@@ -5500,6 +5502,7 @@ impl Worker {
             Done::RuleRead { id, generation, local, merged } => self.finish_rule_read(id, generation, local, merged),
             Done::UnsubscribedAgent { id, a, message, run, result } => self.unsub_agent_done(id, a, message, run, result),
             Done::AiTested { id, result } => self.reply(id, Ok(Answer::AiTestResult(result))),
+            Done::AppleState { id, state } => self.finish_apple_state(id, state),
             Done::AiModelsFetched { id, provider, list } => {
                 self.finish_ai_models(id, provider, list);
             }
