@@ -4,6 +4,7 @@
 //! preview. Unread rows render crisp and full-brightness while read rows gently fade to calmer
 //! secondary ink and regular weight (no leading unread dot). Days part the list under quiet headings.
 
+pub(super) use inbox_engine::ai::row_line::clean_preview;
 use inbox_core::Density;
 use inbox_api::{Summary, TriageState};
 use rune::{El, col, el, icon, row, text};
@@ -503,17 +504,6 @@ fn subject_clearly_overflows(subject: &str, sz: f32, need_room: f32) -> bool {
         }
     }
     false
-}
-
-/// Strips invisible email preheader padding characters (e.g. `&#847;&zwnj;&nbsp;`) that marketing
-/// mail inserts into preview text and that trigger costly CoreText fallback font scans.
-pub(super) fn clean_preview(s: &str) -> std::borrow::Cow<'_, str> {
-    let is_pad = |c: char| matches!(c, '\u{00AD}' | '\u{034F}' | '\u{200B}' | '\u{200C}' | '\u{FEFF}');
-    if !s.chars().any(is_pad) {
-        return std::borrow::Cow::Borrowed(s);
-    }
-    let cleaned: String = s.chars().filter(|&c| !is_pad(c)).collect();
-    std::borrow::Cow::Owned(cleaned.trim().to_owned())
 }
 
 pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, state: RowState) -> El {

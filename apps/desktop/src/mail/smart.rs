@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use inbox_api::{ContentState, Key, ReaderMessage, Summary};
+use inbox_engine::ai::row_line;
 
 use super::glance::{self, Glance, Source};
 use super::{Effect, Effects, Event, Item, Mail, NoticeKind, Selection, UndoRef};
@@ -138,30 +139,12 @@ pub fn of_message(mail: &Mail, m: &ReaderMessage) -> Option<Glance> {
     .filter(|g| !(matches!(g, Glance::Code(_)) && mail.reader().page.as_ref().and_then(|p| mail.summary(&p.key)).and_then(|t| t.signin.as_ref()).is_some_and(|s| s.device_code)))
 }
 
-/// A row's card, read from its subject and the start of its newest message; its code from all of that.
+/// A row's card, read from its subject and the start of its newest message alone (`row_line::card`), once for as long as
+/// those stay as they are.
 pub fn of_row(t: &Summary) -> Option<Glance> {
-    // Under a warning a mark would lend it the app's voice.
-    if t.impostor.is_some() || t.warning.is_some() {
-        return None;
-    }
-    let f = &t.facts;
-    let from = f.sender_address.as_deref();
-    let at = stamp(&[f.subject.as_bytes(), f.preview.as_bytes(), from.unwrap_or("").as_bytes()]);
-    let read = ROWS.with(|map| {
-        kept(map, &(t.key.account.clone(), t.key.id.clone()), at, || {
-            crate::mail::shield::quietly("glance", || {
-                let source = Source { subject: &f.subject, from, text: &f.preview, html: None, authenticated: None, date_ms: f.date };
-                glance::read(&source).filter(|g| glance::may_say(&source, g, true))
-            }).flatten()
-        })
-    })
-    // A code is the engine's to say, which has read all of the message: its start can end inside a number.
-    .filter(|g| !matches!(g, Glance::Code(_)));
-    t.signin.as_ref().and_then(|s| s.code_to_copy.clone()).map(|code| Glance::Code(glance::Code { code })).or(read)
-    // An amount only where the engine says that one.
-    .filter(|g| match (g, t.triage.as_ref().and_then(|r| r.short_summary.as_deref())) {
-        (Glance::Total(total), Some(said)) => said.contains(total.amount.as_str()),
-        _ => true,
+    row_line::card(t, |source| {
+        let at = stamp(&[source.subject.as_bytes(), source.text.as_bytes(), source.from.unwrap_or("").as_bytes()]);
+        ROWS.with(|map| kept(map, &(t.key.account.clone(), t.key.id.clone()), at, || crate::mail::shield::quietly("glance", || row_line::read(source)).flatten()))
     })
 }
 
