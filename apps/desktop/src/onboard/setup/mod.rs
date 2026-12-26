@@ -223,6 +223,8 @@ pub struct Setup {
     sheet: bool,
     /// It has just closed: how many more looks at whether the button it gave the keys back to is there.
     looks: u8,
+    /// The next step with the AI picked, as last looked at (`next_step`).
+    step: Option<&'static str>,
     /// The AI that sorts was turned on by the page's own button, so what the page says of it holds.
     pub from_here: bool,
     failed: Option<String>,
@@ -267,6 +269,7 @@ impl Setup {
             has_keys: false,
             sheet: false,
             looks: 0,
+            step: None,
             from_here: false,
             failed: None,
             asked_ai: f64::NEG_INFINITY,
@@ -556,6 +559,20 @@ pub fn ready(s: &App, p: AiProviderId) -> bool {
     !p.needs_key() || !s.mail.ai_key_input.text.trim().is_empty() || kept(s, p)
 }
 
+/// Where the keys belong with an AI picked and not turned on: its key's field, or the button of what it
+/// needs next. None while there's nothing to press.
+fn next_step(s: &App, x: &Setup) -> Option<&'static str> {
+    if matches!(x.brain, Brain::On(..) | Brain::Trying(..)) {
+        return None;
+    }
+    let p = x.brain.picked()?;
+    match p {
+        AiProviderId::OpenCode => open::step(s, x),
+        _ if p.needs_key() => Some("setup-ai-key"),
+        _ => Some("setup-turn-on"),
+    }
+}
+
 /// A key for `p` is on this Mac already.
 pub fn kept(s: &App, p: AiProviderId) -> bool {
     s.mail.ai.config.as_ref().is_some_and(|c| c.provider == p && c.key_source != KeySource::None)
@@ -599,21 +616,44 @@ impl App {
         if *self.mail.overlay() != crate::mail::Overlay::None {
             return;
         }
-        let picked = self.onboard.setup.as_ref().and_then(|x| x.brain.picked());
-        let key = match self.onboard.setup.as_ref().map(|x| (x.act, x.brain.on())) {
-            Some((Act::Play, _)) if self.onboard.setup.as_ref().is_some_and(|x| x.game.over()) => "setup-next-play",
-            Some((Act::Pour, _)) => "setup-next-pour",
-            // (On another's tile, Return would pick that one instead.)
-            Some((Act::Sort, false)) if picked.is_some_and(AiProviderId::needs_key) => "setup-ai-key",
-            Some((Act::Sort, false)) => &format!("setup-ai-{}", picked.unwrap_or(AiProviderId::Gemini).slug()),
-            Some((Act::Sort, true)) => "setup-next-sort",
-            Some((Act::Yours, _)) => "setup-next-yours",
-            Some((Act::Play, _)) | None => {
-                tx.blur();
-                return;
-            }
+        let Some(x) = &self.onboard.setup else { return };
+        let key = match x.act {
+            Act::Pour => "setup-next-pour",
+            Act::Sort if x.brain.on() => "setup-next-sort",
+            Act::Sort => match (next_step(self, x), x.brain.picked()) {
+                (Some(step), _) => step,
+                (None, None) => "setup-ai-gemini",
+                // Nothing to press yet: its tile, where it has one.
+                (None, Some(p)) if x.offered.contains(&p) => &format!("setup-ai-{}", p.slug()),
+                (None, Some(_)) => return tx.blur(),
+            },
+            Act::Play if x.game.over() => "setup-next-play",
+            // The practice inbox takes the keys itself.
+            Act::Play => return tx.blur(),
+            Act::Yours => "setup-next-yours",
         };
-        tx.focus_when_shown(key, false);
+        // (By the keys to a step, it shows: one of them starts sending mail.)
+        let ring = (tx.by_keys() || tx.focus_visible()) && x.act == Act::Sort && x.brain.picked().is_some() && !x.brain.on();
+        tx.focus_when_shown(key, ring);
+    }
+
+    /// What the AI picked needs next can change while it's looked for, started and connected: the keys go
+    /// along, unless the person has gone on to something else.
+    fn setup_follow_step(&mut self, tx: &mut Tx) {
+        let Some(x) = &self.onboard.setup else { return };
+        let step = if x.act == Act::Sort { next_step(self, x) } else { None };
+        if step == x.step {
+            return;
+        }
+        let tile = x.brain.picked().map(|p| format!("setup-ai-{}", p.slug()));
+        // (OpenCode's own buttons go as it changes, and the window would hand the keys to "Not now".)
+        let theirs = tx.focused().is_some_and(|k| Some(k) != tile.as_deref() && Some(k) != x.step && !k.contains("setup-ai-key") && !k.contains("setup-open-"));
+        if let Some(x) = &mut self.onboard.setup {
+            x.step = step;
+        }
+        if !theirs {
+            self.setup_focus(tx);
+        }
     }
 
     fn setup_changed(&mut self, tx: &mut Tx) {
@@ -684,9 +724,7 @@ impl App {
                 self.ai_ask(AiReq::FetchModels { provider: p, force_refresh: false }, tx);
             }
         }
-        if p.needs_key() {
-            tx.focus_when_shown("setup-ai-key", false);
-        }
+        self.setup_focus(tx);
         self.setup_changed(tx);
     }
 
@@ -737,6 +775,8 @@ impl App {
             x.played = if event == Event::OpenCodeStart { Open::Starting } else { Open::Connecting };
             x.played_at = x.now;
         }
+        // The button pressed is gone with this very change.
+        self.setup_follow_step(tx);
         self.setup_changed(tx);
     }
 
@@ -914,6 +954,7 @@ impl App {
         self.setup_ask(now);
         self.setup_follow(now, tx);
         self.setup_try(now, tx);
+        self.setup_follow_step(tx);
         let still = crate::shell::turn::reduced() || self.mail.settings().reduce_motion;
         let here = view::download(self).0;
         let Some(x) = &mut self.onboard.setup else { return };

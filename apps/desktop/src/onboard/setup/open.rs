@@ -73,6 +73,18 @@ pub fn open(s: &App, x: &Setup) -> Open {
     }
 }
 
+/// The button of the page's one next step for it, where there's something to press.
+pub fn step(s: &App, x: &Setup) -> Option<&'static str> {
+    Some(match open(s, x) {
+        Open::Looking | Open::Starting | Open::Connecting => return None,
+        Open::Missing | Open::Old => "setup-open-get",
+        Open::Stopped => "setup-open-start",
+        Open::Found => "setup-open-connect",
+        Open::On { .. } if sorter(s, x).is_none() => "setup-open-model",
+        Open::On { .. } => "setup-turn-on",
+    })
+}
+
 /// The model it sorts with, by its id, once there is one.
 pub fn sorter(s: &App, x: &Setup) -> Option<String> {
     if x.rehearsal.is_some() {

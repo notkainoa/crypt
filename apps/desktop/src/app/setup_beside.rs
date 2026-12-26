@@ -370,3 +370,73 @@ fn continue_has_the_keys_once_the_practice_is_over() {
     key(&mut ran, rune::Key::Enter, false);
     assert_eq!((act(&ran), ran.rt.state.mail.open_key()), (Some(Act::Yours), None));
 }
+
+/// OpenCode picked where it isn't installed: it has no tile then, only a line that goes as it's pressed.
+/// Return is the page's next step all the same, and stays so as what's found of it changes.
+#[test]
+fn return_is_the_next_step_with_opencode() {
+    use inbox_api::OpenCodeHere;
+    let mut ran = window("setup-opencode-return");
+    // From here on only the test says what the engine found.
+    ran.rt.state.take_engine().expect("an engine").join();
+    let found = |ran: &mut Ran, here: OpenCodeHere, on: bool| {
+        let status = serde_json::json!({ "on": on, "model": null, "models": [], "address": null, "absent": false, "here": here, "problem": null, "resumes_at_ms": null });
+        ran.rt.state.mail.set_opencode(serde_json::from_value(status).expect("a status"));
+        ran.rt.state.accounts.revision += 1;
+        ran.wait(0.4);
+    };
+    found(&mut ran, OpenCodeHere::Missing, false);
+    go(&mut ran, Act::Sort);
+    tab_to(&mut ran, "setup-ai-open_code");
+    key(&mut ran, rune::Key::Enter, false);
+    found(&mut ran, OpenCodeHere::Missing, false);
+    assert_eq!(brain(&ran), Some(Brain::Pick(Some(AiProviderId::OpenCode))));
+    assert_eq!(on(&ran).as_deref(), Some("setup-open-get"));
+    // Installed meanwhile, and looked for again.
+    tab_to(&mut ran, "setup-open-look");
+    key(&mut ran, rune::Key::Enter, false);
+    found(&mut ran, OpenCodeHere::Stopped, false);
+    assert_eq!(on(&ran).as_deref(), Some("setup-open-start"));
+    key(&mut ran, rune::Key::Enter, false);
+    found(&mut ran, OpenCodeHere::Running, false);
+    assert_eq!(on(&ran).as_deref(), Some("setup-open-connect"));
+    key(&mut ran, rune::Key::Enter, false);
+    if let Some(c) = &mut ran.rt.state.mail.ai.config {
+        (c.provider, c.triage_model) = (AiProviderId::OpenCode, "opencode/made-up".to_owned());
+    }
+    found(&mut ran, OpenCodeHere::Running, true);
+    assert_eq!(on(&ran).as_deref(), Some("setup-turn-on"));
+    // Gone on to something else, the keys stay there.
+    tab_to(&mut ran, "setup-back");
+    found(&mut ran, OpenCodeHere::Stopped, false);
+    assert_eq!(on(&ran).as_deref(), Some("setup-back"));
+}
+
+/// One that needs no key: picked by Return, Return again turns it on.
+#[test]
+fn return_turns_on_one_that_needs_no_key() {
+    let mut ran = window("setup-ollama-return");
+    go(&mut ran, Act::Sort);
+    tab_to(&mut ran, "setup-ai-gemini");
+    ran.rt.update(|s, tx| s.setup_pick(AiProviderId::Ollama, tx));
+    ran.wait(0.4);
+    assert_eq!(on(&ran).as_deref(), Some("setup-turn-on"));
+}
+
+/// Settings opened while the first run still said "Connected": its button is gone by the time Settings
+/// closes over the setup, and has no claim to the keys.
+#[test]
+fn settings_opened_just_before_it_gives_the_keys_to_its_button() {
+    let mut ran = Ran::new("setup-just-before");
+    ran.rt.on_key = Some(on_key);
+    ran.rt.state.focus_next = Some("nav-settings".to_owned());
+    ran.frames();
+    assert_eq!(on(&ran).as_deref(), Some("nav-settings"), "a button of the page before");
+    key(&mut ran, rune::Key::Command(','), true);
+    assert_eq!(*ran.rt.state.mail.overlay(), Overlay::Settings);
+    ran.rt.state.onboard.resume_setup();
+    ran.wait(1.0);
+    key(&mut ran, rune::Key::Escape, false);
+    key(&mut ran, rune::Key::Enter, false);
+    assert_eq!(act(&ran), Some(Act::Sort));
+}
