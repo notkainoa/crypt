@@ -189,7 +189,8 @@ pub fn layer(s: &App, k: &Kit) -> El {
 }
 
 /// Quiet in-band strip shown in the band's own height when suggestions exist (zero layout shift).
-pub fn band_line(s: &App, k: &Kit, room: impl Fn() -> f32) -> Option<El> {
+/// Returns the element and its measured width (including trailing margin).
+pub fn band_line(s: &App, k: &Kit, room: impl Fn() -> f32) -> Option<(El, f32)> {
     let (named, compact) = s.mail.suggestions_line().filter(|_| !f::phone())?;
     let i = theme::ink(k.dark);
     // As quiet as the words beside it: it can wait, and the tabs are what the bar is for.
@@ -210,6 +211,9 @@ pub fn band_line(s: &App, k: &Kit, room: impl Fn() -> f32) -> Option<El> {
         Some(_) => ("Review".to_owned(), "Review suggestions".to_owned()),
         None => (compact.clone(), format!("Review {compact}")),
     };
+    let button_w = rune::text::measure(&said, &[], font, None).0.ceil() + 2.0 * pad;
+    let words_w = words.as_ref().map_or(0.0, |w| rune::text::measure(w, &[], ty::META, None).0.ceil() + gap);
+    let total_w = words_w + button_w + end;
     let button = row()
         .key("suggest-review")
         .role("button")
@@ -227,7 +231,7 @@ pub fn band_line(s: &App, k: &Kit, room: impl Fn() -> f32) -> Option<El> {
         .hover_group()
         .child(text(said).font(font).color(i.muted).group_color(i.text).a11y_hidden())
         .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::Suggest(Act::Open), tx));
-    Some(
+    Some((
         row()
             .key("suggestions-line")
             .gap(gap)
@@ -242,5 +246,6 @@ pub fn band_line(s: &App, k: &Kit, room: impl Fn() -> f32) -> Option<El> {
                     .label(w)
             }))
             .child(k.interactive(button)),
-    )
+        total_w,
+    ))
 }

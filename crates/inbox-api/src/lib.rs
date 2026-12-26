@@ -9,6 +9,7 @@ mod accounts;
 pub mod adaptive;
 mod answer;
 pub mod bytes;
+pub mod choices;
 mod command;
 pub mod drafts;
 mod fault;

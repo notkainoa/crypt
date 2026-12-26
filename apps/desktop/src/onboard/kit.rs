@@ -357,7 +357,8 @@ pub fn help_row(k: &Kit, key: &str, open: bool, options: Vec<El>) -> El {
 /// time left is its tooltip. It fades away when the download is done (the band stops drawing it).
 /// The tabs come first: with less than its `room` it says only how far it is ("7%"), with a
 /// download's arrow before it, since a figure alone doesn't say of what.
-pub fn backfill(k: &Kit, b: super::Sync, room: f32) -> El {
+/// Returns the element and its measured width (including trailing margin).
+pub fn backfill(k: &Kit, b: super::Sync, room: f32) -> (El, f32) {
     let i = theme::ink(k.dark);
     let grouped = crate::mail::dir::grouped;
     let all = b.of_about.map(grouped);
@@ -368,6 +369,9 @@ pub fn backfill(k: &Kit, b: super::Sync, room: f32) -> El {
         Some(all) => format!("{}%", (b.messages * 100 / all).min(99)),
         None => "Downloading…".to_owned(),
     };
+    let width = (if whole { 0.0 } else { 12.0 + 4.0 })
+        + rune::text::measure(&shown, &[], ty::META, None).0.ceil()
+        + 10.0;
     // The line hangs 5 points under the words; the same room over them keeps the words centred on
     // the band's line, with the count and the pills.
     let hang = if b.of_about.is_some_and(|a| a > 0) { 7.0 } else { 0.0 };
@@ -404,12 +408,13 @@ pub fn backfill(k: &Kit, b: super::Sync, room: f32) -> El {
         );
     }
     let left = b.eta_secs.map(|secs| super::words::left(&crate::mail::dir::eta_short(secs)));
-    match (left, whole) {
+    let el = match (left, whole) {
         (Some(left), true) => line.help(left),
         (Some(left), false) => line.help(crate::parts::tooltip::rows([words, left])),
         (None, false) => line.help(words),
         (None, true) => line,
-    }
+    };
+    (el, width)
 }
 
 /// A gap of `h` points.

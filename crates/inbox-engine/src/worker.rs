@@ -442,6 +442,12 @@ enum Done {
         id: u64,
         here: inbox_api::OpenCodeHere,
     },
+    /// Whether Ollama answers at this port, for a phone that asked for the AI settings.
+    OllamaLooked {
+        id: u64,
+        port: u16,
+        here: bool,
+    },
     ImapSnoozeFolder {
         a: String,
         epoch: u64,
@@ -1918,8 +1924,19 @@ impl Worker {
             // ----- Aplos (worker/ai_triage.rs, worker/ai_chat.rs) -----
             // The service keeps who asked for Aplos pushes; an engine's own client hears them all.
             Command::AiSubscribe => Answer::Configured,
+            Command::AiConfigGet if asker == Asker::AnotherDevice => return self.aplos_phone_asks(id),
             Command::AiConfigGet => Answer::AiConfig(self.aplos_config_view()?),
-            Command::AiConfigSet(patch) => self.aplos_config_set(patch)?,
+            Command::AiConfigSet(patch) => {
+                if asker == Asker::AnotherDevice {
+                    self.aplos_phone_may(&patch)?;
+                    self.aplos_config_set(patch)?;
+                    Answer::AiConfig(self.aplos_config_for_a_phone()?)
+                } else {
+                    self.aplos_config_set(patch)?
+                }
+            }
+            // The service's own, which answers them itself (inbox-server's agents/shared.rs).
+            Command::SharedChoices | Command::ChangeSharedChoices { .. } => return Err(Fault::Invalid),
             Command::AiKeySet { provider, key } => self.aplos_key_set(provider, key)?,
             Command::AiKeyClear { provider } => self.aplos_key_clear(provider)?,
             Command::AiTestProvider { provider } => {
@@ -1930,8 +1947,14 @@ impl Worker {
                 self.aplos_fetch_models(id, provider, force_refresh)?;
                 return Ok(());
             }
-            Command::TriageStatus => self.aplos_status(true)?,
-            Command::TriageTotals => self.aplos_status(false)?,
+            Command::TriageStatus | Command::TriageTotals => {
+                let mut status = self.aplos_status(matches!(c, Command::TriageStatus))?;
+                // What it costs is this computer's own (as `AiConfigView::for_another_device`).
+                if asker == Asker::AnotherDevice && let Answer::TriageStatus(s) = &mut status {
+                    (s.daily_tokens_used, s.daily_token_cap) = (0, 0);
+                }
+                status
+            }
             Command::TriageRunInbox { mode, scope } => self.aplos_run_inbox(mode, scope)?,
             Command::TriageListRules => self.aplos_list_rules()?,
             Command::TriageDeleteRule { account, sender, shape } => {
@@ -5411,6 +5434,7 @@ impl Worker {
             Done::RepliesSuggested { id, reserved, model, usage, answer } => self.replies_suggested(id, reserved, &model, usage, answer),
             Done::OpenCodeRead { generation, asked, results } => self.open_read(generation, asked, results),
             Done::OpenCodeLooked { id, here } => self.open_looked(id, here),
+            Done::OllamaLooked { id, port, here } => self.aplos_ollama_looked(id, port, here),
             Done::Asked { id, asked, reply } => self.finish_asked(id, asked, reply),
             Done::Interpreted { id, answer, reserved, model, usage } => {
                 self.settle_by_itself(reserved, &model, usage);

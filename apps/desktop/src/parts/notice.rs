@@ -262,8 +262,30 @@ pub fn reach(mail: &Mail, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// The keys on the notice's buttons: F6 again goes back to the list, and beside a sender's rule Tab
-/// goes between Undo and the rule, never on into the window's own round.
+/// Pure decision for `return_target` (also used in tests): returns `thread::KEY` when a
+/// conversation is open and either not in Split View or Split View's reader holds focus.
+fn return_target_for(open: bool, split: bool, selection: &crate::mail::Selection) -> &'static str {
+    if open
+        && (!split
+            || matches!(
+                selection,
+                crate::mail::Selection::Reading { focus: crate::mail::Focus::Reader, .. }
+            ))
+    {
+        crate::parts::thread::KEY
+    } else {
+        crate::parts::list::KEY
+    }
+}
+
+/// Where F6 / Escape / dismissing a floating banner returns focus: back to the open reader
+/// (in Zen, or in Split View while the reader holds focus), otherwise to the message list.
+pub(crate) fn return_target(mail: &Mail) -> &'static str {
+    return_target_for(mail.open_key().is_some(), theme::frame::split(), mail.selection())
+}
+
+/// The keys on the notice's buttons: F6 again goes back to the reader or list, and beside a
+/// sender's rule Tab goes between Undo and the rule, never on into the window's own round.
 fn keys<S: Host>(s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     let m = ev.mods;
     if m.cmd || m.alt || m.ctrl {
@@ -272,18 +294,7 @@ fn keys<S: Host>(s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     let Some(on) = tx.focused().filter(|f| holds(f)).map(str::to_owned) else { return false };
     match ev.key {
         rune::Key::Function(6) if !m.shift => {
-            let target = if s.mail().open_key().is_some()
-                && (!theme::frame::split()
-                    || matches!(
-                        s.mail().selection(),
-                        crate::mail::Selection::Reading { focus: crate::mail::Focus::Reader, .. }
-                    ))
-            {
-                crate::parts::thread::KEY
-            } else {
-                crate::parts::list::KEY
-            };
-            tx.focus(target, false);
+            tx.focus(return_target(s.mail()), false);
             true
         }
         rune::Key::Tab if matches!(s.mail().notice(), Notice::Shown { undo: UndoRef::AlwaysFile { .. }, .. }) => {
@@ -571,5 +582,26 @@ mod tests {
             assert!(!said.contains("\u{2026}\u{2026}"), "{said}");
         }
         assert_eq!(always_fitted("Ruta Balode", "Updates", 0, false, 380.0), "Always put Ruta Balode's mail in Updates");
+    }
+
+    #[test]
+    fn return_target_returns_to_reader_in_zen_and_split_reader_focus() {
+        let key = inbox_api::Key::new("acct", "t-1");
+        let reading_reader = crate::mail::Selection::Reading {
+            thread: key.clone(),
+            focus: crate::mail::Focus::Reader,
+        };
+        let reading_list = crate::mail::Selection::Reading {
+            thread: key,
+            focus: crate::mail::Focus::List,
+        };
+        // No open conversation -> list.
+        assert_eq!(return_target_for(false, false, &crate::mail::Selection::Empty), crate::parts::list::KEY);
+        // Zen mode (non-split) with open conversation -> reader.
+        assert_eq!(return_target_for(true, false, &reading_list), crate::parts::thread::KEY);
+        // Split View with Reader focus -> reader (used by both notice and own_addresses note).
+        assert_eq!(return_target_for(true, true, &reading_reader), crate::parts::thread::KEY);
+        // Split View with List focus -> list.
+        assert_eq!(return_target_for(true, true, &reading_list), crate::parts::list::KEY);
     }
 }

@@ -3090,10 +3090,13 @@ pub struct OpenCodeState {
     pub busy: bool,
     /// It starts OpenCode first.
     pub starting: bool,
+    /// Set once an OpenCodeStatus probe has finished (ok or error) so a failed first probe does
+    /// not suppress the no-AI banner indefinitely.
+    pub probed: bool,
 }
 impl Default for OpenCodeState {
     fn default() -> Self {
-        Self { status: None, remote: false, address: rune::TextEdit::default(), password: rune::TextEdit::default(), busy: false, starting: false }
+        Self { status: None, remote: false, address: rune::TextEdit::default(), password: rune::TextEdit::default(), busy: false, starting: false, probed: false }
     }
 }
 
@@ -6091,6 +6094,9 @@ impl Mail {
         let opencode = (self.opencode_on() == Some(true)).then_some(inbox_api::AiProviderId::OpenCode);
         if cfg.off {
             None
+        } else if cfg.phone_may_change {
+            // Another Mac's: it says so itself, and what is connected here says nothing of it.
+            (cfg.ready == Some(true) || cfg.writes == Some(true)).then_some(cfg.provider)
         } else if cfg.provider == inbox_api::AiProviderId::OpenCode {
             opencode
         } else if cfg.can_ask() {
@@ -6100,15 +6106,26 @@ impl Mail {
         }
     }
     /// Who sorts the mail where no AI is connected, over the inbox's tabs until the person has
-    /// read it. Hidden when an AI is connected (even with auto-sorting off by choice) and while
-    /// OpenCode's startup status is still loading, without marking it read so someone who later
-    /// disconnects is still told once.
+    /// read it. Hidden whenever an AI is connected (even with auto-sorting off by choice, or when
+    /// OpenCode is connected while not yet running at launch) and while OpenCode's initial startup
+    /// probe is still in flight, without marking it read so someone who later disconnects is still
+    /// told once.
     pub fn sorted_here_line(&self) -> Option<&'static str> {
-        let cfg = self.ai.config.as_ref()?;
-        if cfg.auto_triage || self.ai_in_use().is_some() {
+        // (Of another Mac's mail its own window says it.)
+        let cfg = self.ai.config.as_ref().filter(|c| !c.phone_may_change)?;
+        if self.ai_in_use().is_some() {
             return None;
         }
-        if !cfg.off && self.opencode_on().is_none() {
+        // If OpenCode is the chosen auto-sorting provider and hasn't explicitly reported `on: false`,
+        // the engine can connect to it on its own once it starts — never claim nothing is sent.
+        if !cfg.off
+            && cfg.auto_triage
+            && cfg.provider == inbox_api::AiProviderId::OpenCode
+            && self.opencode_on() != Some(false)
+        {
+            return None;
+        }
+        if !cfg.off && self.opencode_on().is_none() && !self.opencode.probed {
             return None;
         }
         (!self.sorted_here_read && self.splits_here() && self.finder.is_none() && self.settings().ai_home_sorting).then_some(crate::words::SORTED_HERE)
@@ -6545,10 +6562,18 @@ impl Mail {
     pub fn opencode_mut(&mut self) -> &mut OpenCodeState {
         &mut self.opencode
     }
+    /// Clears stale OpenCode state when switching to another server (`EngineEvent::Moved`).
+    pub fn clear_opencode(&mut self) {
+        self.opencode.status = None;
+        self.opencode.busy = false;
+        self.opencode.starting = false;
+        self.opencode.probed = false;
+    }
     /// The engine's answer (asked as Settings opens, on every connect, and on model change).
     pub fn set_opencode(&mut self, status: inbox_api::OpenCode) {
         self.opencode.busy = false;
         self.opencode.starting = false;
+        self.opencode.probed = true;
         self.ai.sorting_went_off |= status.sorting_off;
         if !status.on && status.address.is_none() && self.opencode.status.as_ref().is_some_and(|s| s.address.is_some()) {
             // Forgotten: its address isn't left standing in the field either.
@@ -7520,10 +7545,13 @@ impl Mail {
     pub fn engine_ready(&mut self) {
         self.ready = true;
         self.want_dir = true;
-        self.unsub_asks.push(Req::SetAutoImages(self.settings.auto_images));
-        // Only "Keep" is said unasked: the engine has its own note of the choice, and one an agent
-        // changed while the window was closed is newer than the window's. Told the older "true", it
-        // would put mail away before the service's answer (control.rs) brings the right one.
+        // Only "off" and "Keep" are said unasked: the engine has its own note of both choices, and one an
+        // agent or the person's phone changed while the window was closed is newer than the window's. Told
+        // the older "on", it would fetch pictures, and put mail away, before the service's answer
+        // (control.rs) brings the right one.
+        if !self.settings.auto_images {
+            self.unsub_asks.push(Req::SetAutoImages(false));
+        }
         if !self.settings.auto_archive_signin_codes {
             self.unsub_asks.push(Req::SetAutoArchiveSignin(false));
         }
@@ -16904,6 +16932,11 @@ impl Mail {
     }
     pub fn doubtful(&self) -> &[(String, String)] {
         &self.doubtful
+    }
+    #[cfg(test)]
+    pub(crate) fn set_people_for_test(&mut self, people: Vec<(String, String)>, doubtful: Vec<(String, String)>) {
+        self.people = people;
+        self.doubtful = doubtful;
     }
     pub fn composing_new(&self) -> bool {
         self.reply == Reply::New

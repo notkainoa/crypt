@@ -254,6 +254,21 @@ impl Hub {
         let _stopped = self.control.send(Control::Mesh);
     }
 
+    /// Why a command isn't this server's as it was addressed, for one the hub itself never sees.
+    pub(crate) fn not_for_here(&self, message: &ClientMessage) -> Option<Fault> {
+        if message.at.is_none() && message.key.is_none() {
+            return None;
+        }
+        let servers = self.servers.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        misaddressed(message.at.as_deref(), message.key.as_deref(), servers.id.as_deref(), &message.command)
+    }
+
+    /// A choice the person's devices share changed: every client is told, as of a change to the
+    /// accounts, for they read it again with those.
+    pub(crate) fn choices_changed(&self) {
+        let _stopped = self.control.send(Control::Choices);
+    }
+
     /// The servers as a client here, or on another device, sees them; None before the first
     /// publish_mesh.
     pub fn mesh(&self, local: bool) -> Option<MeshView> {
@@ -532,6 +547,8 @@ enum Control {
     Repair(RepairProgress),
     /// The servers changed (publish_mesh).
     Mesh,
+    /// A choice the person's devices share changed (choices_changed).
+    Choices,
 }
 
 /// Forwards one of the engine's broadcast subscriptions into the hub's channel. A receiver that
@@ -574,6 +591,8 @@ struct HubThread {
     failed: Arc<Mutex<Option<Fault>>>,
     servers: Arc<Mutex<Servers>>,
     repairing: Option<RepairProgress>,
+    /// The mail's, as last said.
+    revision: u64,
     stopped: bool,
     /// What the engine was last told about foreground windows, and what it should be told.
     engine_foreground: bool,
@@ -653,6 +672,7 @@ fn run(engine: Engine, controls: mpsc::Receiver<Control>, files: Arc<Files>, acc
         failed,
         servers,
         repairing: None,
+        revision: 0,
         stopped: false,
         engine_foreground: false,
         foreground_after: None,
@@ -693,6 +713,10 @@ fn run(engine: Engine, controls: mpsc::Receiver<Control>, files: Arc<Files>, acc
                 hub.broadcast(ServerMessage::Repair { progress });
             }
             Control::Mesh => hub.mesh_changed(),
+            Control::Choices => {
+                let notice = inbox_api::Notice::Changed { revision: hub.revision, accounts: vec![], threads: vec![], directory: true, list: false, reader: false, whole_account: false };
+                hub.broadcast(ServerMessage::Notice { notice });
+            }
         }
     }
 }
@@ -802,6 +826,9 @@ impl HubThread {
             }
         }
         if let Some(notice) = pending_changed {
+            if let inbox_api::Notice::Changed { revision, .. } = &notice {
+                self.revision = *revision;
+            }
             self.broadcast(ServerMessage::Notice { notice });
         }
         self.pump();

@@ -144,7 +144,8 @@ impl Mail {
         self.finder().is_some_and(|f| matches!(&self.know.interpreting, Some((t, true)) if *t == f.query.trim()))
     }
 
-    /// Whether OpenCode is connected, as Settings last heard.
+    /// Whether OpenCode is connected (configured on), as Settings last heard — regardless of
+    /// whether its daemon was already running when the startup probe fired.
     pub fn opencode_on(&self) -> Option<bool> {
         self.opencode.status.as_ref().map(|s| s.on)
     }

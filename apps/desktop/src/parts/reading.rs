@@ -54,10 +54,14 @@ fn word_for<S: Host>(k: &Kit, key: String, words: &'static str, label: String, s
 }
 
 /// True when `reading::foot` owns the single Unsubscribe button for `msg_id` on `key`:
-/// `reading_open` matches `msg_id`, the sender is still `Open` or `Failed` (not Kept/Muted),
-/// `r.unsubscribe` and `mail.unsubscribe_of(msg_id)` are present, and no unsubscribe is already
-/// in flight or finished (`Sending | Mailing | Done`).
+/// `reading_open` matches `msg_id`, no inline reply/forward is hiding the sticky bottom bar,
+/// the sender is still `Open` or `Failed` (not Kept/Muted), `r.unsubscribe` and
+/// `mail.unsubscribe_of(msg_id)` are present, and no unsubscribe is already in flight or
+/// finished (`Sending | Mailing | Done`).
 pub fn foot_owns_unsubscribe(mail: &Mail, key: &inbox_api::Key, msg_id: &str) -> bool {
+    if *mail.reply() != crate::mail::Reply::Closed {
+        return false;
+    }
     let Some((_, r, message)) = mail.reading_open(key) else {
         return false;
     };

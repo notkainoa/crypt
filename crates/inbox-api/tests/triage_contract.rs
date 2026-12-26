@@ -696,6 +696,11 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         catchup_scope: TriageCatchupScope::Last30Days,
         disabled_accounts: std::collections::BTreeSet::from(["acct-archive".to_owned()]),
         off: true,
+        ready: Some(false),
+        writes: Some(false),
+        phone_may_change: true,
+        reader: Some(inbox_api::triage::MailReader::Host("proxy.example.test".into())),
+        what_is_sent: Some("New mail is sent to proxy.example.test for sorting.".into()),
     };
     assert_eq!(round_trip(&custom_cfg), custom_cfg);
 
@@ -707,6 +712,8 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
     assert_eq!(legacy_cfg.personal_context, "");
     assert_eq!(legacy_cfg.catchup_scope, TriageCatchupScope::ActiveAnd14Days);
     assert!(legacy_cfg.disabled_accounts.is_empty());
+    // What a phone needs beside it is left out where nobody said it: an older one passes over it.
+    assert_eq!((legacy_cfg.ready, legacy_cfg.phone_may_change, &legacy_cfg.reader, &legacy_cfg.what_is_sent), (None, false, &None, &None));
     // An AI somebody has on stays on, and one that is on isn't sent as anything new.
     assert!(!legacy_cfg.off && !serde_json::to_string(&legacy_cfg).unwrap().contains("\"off\""));
     assert_eq!(legacy_cfg.triage_reasoning, ReasoningLevel::Auto);
@@ -736,6 +743,7 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         catchup_scope: Some(TriageCatchupScope::Last90Days),
         set_account_enabled: Some(("work".into(), false)),
         off: Some(false),
+        shown_company: Some("Anthropic".into()),
     };
     assert_eq!(round_trip(&patch), patch);
 
@@ -811,6 +819,7 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         in_flight_done: 50,
         in_flight_total: 60,
         last_run_summary: Some("Paused on budget".into()),
+        settings: u64::MAX,
     };
     assert_eq!(round_trip(&progress), progress);
 
@@ -818,7 +827,7 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
     let legacy_progress: TriageProgress =
         serde_json::from_str(r#"{"active":true,"pending":4,"done":9,"paused":false,"triage_rev":11}"#)
             .expect("legacy TriageProgress deserializes");
-    assert_eq!(legacy_progress.total_count, 0);
+    assert_eq!((legacy_progress.total_count, legacy_progress.settings), (0, 0));
     assert_eq!(legacy_progress.in_flight_mode, None);
     assert_eq!(legacy_progress.last_run_summary, None);
 
@@ -1648,4 +1657,91 @@ fn what_sorting_sends_is_said_whole() {
     let open = with(AiProviderId::OpenCode, None, near);
     assert_eq!(says(&open, true), "New mail is sent to OpenCode for sorting.");
     assert!(says(&AiConfigView { chat_model: "mine/plain-1".into(), ..open }, true).ends_with("Opening a mail that asks you something sends it too, to suggest replies."));
+}
+
+/// Who gets the mail, in the form a phone reads.
+#[test]
+fn who_gets_the_mail_travels_as_the_phone_reads_it() {
+    use inbox_api::triage::MailReader;
+    for (reader, json, shown) in [
+        (MailReader::Company("Anthropic".into()), r#"{"company":"Anthropic"}"#, "Anthropic"),
+        (MailReader::Host("box.example.com".into()), r#"{"host":"box.example.com"}"#, "box.example.com"),
+        (MailReader::ThisMac, r#""ThisMac""#, "ThisMac"),
+    ] {
+        assert_eq!(serde_json::to_string(&reader).unwrap(), json);
+        assert_eq!((round_trip(&reader), reader.shown()), (reader.clone(), shown));
+    }
+}
+
+/// Another device gets what its page shows and no more: nothing the person wrote about themselves, no
+/// address of their own, no models or costs, and of the key only that there is one.
+#[test]
+fn another_device_gets_only_what_its_page_shows() {
+    use inbox_api::triage::MailReader;
+    let mine = AiConfigView {
+        provider: AiProviderId::OpenAi,
+        triage_model: "model-one".into(),
+        chat_model: "model-two".into(),
+        triage_reasoning: ReasoningLevel::High,
+        chat_reasoning: ReasoningLevel::High,
+        custom_base_url: Some("https://me:made-up@box.example.com:8443/v1".into()),
+        auto_triage: true,
+        daily_token_cap: 7_777,
+        daily_tokens_used: 5_555,
+        key_source: KeySource::Env,
+        personal_context: "I am a made-up person".into(),
+        catchup_scope: TriageCatchupScope::Everything,
+        disabled_accounts: ["work".to_owned()].into(),
+        off: false,
+        ready: Some(true),
+        writes: Some(false),
+        phone_may_change: true,
+        reader: Some(MailReader::Host("box.example.com".into())),
+        what_is_sent: Some("New mail is sent to box.example.com for sorting.".into()),
+    };
+    let told = mine.clone().for_another_device();
+    let json: serde_json::Value = serde_json::to_value(&told).unwrap();
+    let shown = [
+        ("provider", serde_json::json!("open_ai")),
+        ("auto_triage", serde_json::json!(true)),
+        ("key_source", serde_json::json!("keychain")),
+        ("disabled_accounts", serde_json::json!(["work"])),
+        ("ready", serde_json::json!(true)),
+        ("writes", serde_json::json!(false)),
+        ("phone_may_change", serde_json::json!(true)),
+        ("reader", serde_json::json!({"host": "box.example.com"})),
+        ("what_is_sent", serde_json::json!("New mail is sent to box.example.com for sorting.")),
+    ];
+    for (name, value) in &shown {
+        assert_eq!(&json[*name], value, "{name}");
+    }
+    let empty = serde_json::to_value(AiConfigView { provider: AiProviderId::OpenAi, triage_model: String::new(), chat_model: String::new(), daily_token_cap: 0, ..AiConfigView::default() }).unwrap();
+    for (name, value) in json.as_object().unwrap() {
+        assert!(shown.iter().any(|(n, _)| n == name) || *value == empty[name], "{name}: {value}");
+    }
+    // Who gets the mail is still said right by whoever has only this much.
+    assert_eq!(told.sent_to().as_deref(), Some("box.example.com"));
+    assert_eq!(AiConfigView { key_source: KeySource::None, ..mine }.for_another_device().key_source, KeySource::None);
+}
+
+/// What another device can't do: the person's Google clients, and the app's own word to its engine about
+/// what it changes as a shared choice. And a choice is of the Mac that was asked, never of another.
+#[test]
+fn what_is_for_the_computer_itself_is_refused_to_a_phone() {
+    let source = inbox_api::GoogleClientSource::Parts { client_id: "x".into(), secret: "y".into() };
+    for (n, command) in [
+        Command::AddGoogleClient { name: "x".into(), source, domain: None, api_base: None },
+        Command::AdoptClients,
+        Command::RemoveGoogleClient { client: "x".into() },
+        Command::SetAutoImages(true),
+        Command::SetAutoArchiveSignin(false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(command.local_only(), "{n}");
+    }
+    let change = Command::ChangeSharedChoices { changes: Default::default() };
+    assert!(!Command::SharedChoices.local_only() && !change.local_only());
+    assert!(!Command::SharedChoices.portable() && !change.portable());
 }

@@ -1548,11 +1548,12 @@ impl App {
                 }
                 EngineEvent::RefreshRequired { .. } => {
                     changed = true;
-                    self.mail.refresh_all();
+                    self.refresh_missed();
                 }
                 EngineEvent::Moved { to, .. } => {
                     changed = true;
                     self.moved(to, now);
+                    self.mail.clear_opencode();
                     // Another Mac's: its own follow-ups, mutes and blocks.
                     self.ask_followups();
                     self.ask_quiet();
@@ -3600,9 +3601,9 @@ impl App {
                 }
             }
         }
-        // Settings closing with a snippet open: one left empty goes, as closing it would.
+        // Settings closing with a snippet or signature open: that is closed too, and an empty snippet goes.
         if *before == Overlay::Settings && now != Overlay::Settings {
-            self.snippets_closed();
+            self.lists_closed();
         }
         // Any modal/sheet closing back to Overlay::None (via Esc, ×, or click-outside): blur
         // overlay TextEdits (including Settings › AI fields) and return keyboard focus to the
@@ -6033,6 +6034,7 @@ impl App {
                 _ => {
                     self.mail.opencode_mut().busy = false;
                     self.mail.opencode_mut().starting = false;
+                    self.mail.opencode_mut().probed = true;
                 }
             }
             // Connected or not any more: the models to pick from, and what the settings say now.
@@ -7288,9 +7290,9 @@ impl Host for App {
             Action::SkipAddresses => self.asked_addresses(true),
             Action::PutOffAddresses(account) => {
                 self.addresses_answered(&account);
-                // The keys were on it (never put there by itself): back to the list.
+                // The keys were on it (never put there by itself): back to where one was.
                 if tx.focused().is_some_and(crate::parts::own_addresses::note_holds) {
-                    tx.focus(crate::parts::list::KEY, false);
+                    tx.focus(crate::parts::notice::return_target(&self.mail), false);
                 }
             }
             Action::ShowAddresses(account) => {
@@ -7531,6 +7533,8 @@ impl Host for App {
                 self.accounts.confirm_unsent = self.unsent_with(&account);
                 self.accounts.confirm_unsure = self.unsure_with(&account);
                 self.accounts.confirm = Some(account);
+                tx.scroll_into_view_in("settings-scroll", "confirm");
+                tx.scroll_into_view_in("settings-scroll", "confirm-remove");
             }
             Action::StartRename(account) => {
                 let name = self.mail.directory().account(&account).map(|a| a.info.name.clone()).unwrap_or_default();
@@ -7834,6 +7838,9 @@ impl Host for App {
         self.settings_section
     }
     fn set_settings_section(&mut self, section: crate::parts::settings::Section) {
+        if section != self.settings_section {
+            self.lists_closed();
+        }
         self.settings_section = section;
         self.settings_search = TextEdit::new("");
         self.accounts.detail = None;
@@ -7859,12 +7866,19 @@ impl Host for App {
 }
 
 impl App {
+    /// Notices were missed, as over a connection that broke: all that is on screen is read again, and who
+    /// gets the mail with it.
+    fn refresh_missed(&mut self) {
+        self.mail.refresh_all();
+        self.mail.ai.read_again();
+    }
+
     /// Hydrates AI settings, status, recent searches, and chat sessions on engine startup / server switch.
     fn ask_ai_startup(&mut self) {
         use crate::mail::ai_state::AiReq;
+        self.ask_opencode();
         self.mail.ai.ask(AiReq::Subscribe);
-        self.mail.ai.ask(AiReq::ConfigGet);
-        self.mail.ai.ask(AiReq::Status);
+        self.mail.ai.read_again();
         self.mail.ai.ask(AiReq::ChatSessions);
         self.mail.ai.ask(AiReq::RecentSearches);
     }

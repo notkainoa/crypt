@@ -574,3 +574,92 @@ fn an_invitation_the_demo_cannot_answer_says_so() {
         assert!(told(&ran), "{id}: {:?}", ran.rt.state.mail.notice());
     }
 }
+
+/// Settings › an account › Remove scrolls the confirmation box into sight so both Cancel and Remove
+/// are visible without manual scrolling, including at the smallest window size (520×520).
+#[test]
+fn account_remove_confirmation_scrolls_into_view_in_small_window() {
+    for (w, h) in [(520.0_f32, 520.0_f32), (1180.0_f32, 760.0_f32)] {
+        let ran = super::quiet_rounds::Ran::new(&format!("remove-scroll-{w}x{h}"), &[("work", "imap"), ("home", "imap")]);
+        let mut rt = Runtime::new(ran.app, crate::shell::view, (w, h), Env::new(true, 1.0));
+        rt.update(|s, tx| {
+            s.send(Event::OpenSettings, tx);
+            s.account(crate::accounts::Action::OpenDetail("work".into()), tx);
+        });
+        for _ in 0..4 {
+            rt.frame(0.1);
+        }
+        rt.update(|s, tx| s.account(crate::accounts::Action::AskRemove("work".into()), tx));
+        for _ in 0..4 {
+            rt.frame(0.1);
+        }
+        let all = rt.elements();
+        let rect = |key: &str| all.iter().find(|e| !e.exiting && e.key.as_deref() == Some(key)).map(|e| e.rect);
+        let scroll = rect("settings-scroll").unwrap_or_else(|| panic!("no settings-scroll at {w}x{h}"));
+        let confirm = rect("confirm").unwrap_or_else(|| panic!("no confirm box at {w}x{h}"));
+        let cancel = rect("cancel-remove").unwrap_or_else(|| panic!("no cancel-remove button at {w}x{h}"));
+        let remove = rect("confirm-remove").unwrap_or_else(|| panic!("no confirm-remove button at {w}x{h}"));
+        for (name, r) in [("cancel-remove", cancel), ("confirm-remove", remove)] {
+            assert!(
+                r[1] >= scroll[1] - 0.5 && r[1] + r[3] <= scroll[1] + scroll[3] + 0.5,
+                "{name} ({r:?}) clipped outside settings-scroll ({scroll:?}) at {w}x{h} (confirm={confirm:?})"
+            );
+        }
+    }
+}
+
+/// A newsletter just marked Keep keeps Unsubscribe reachable in the bottom ••• menu and in ⌘K,
+/// both in Full reader and in Summary view.
+#[test]
+fn kept_newsletter_offers_unsubscribe_in_more_menu_and_commands_in_full_and_summary() {
+    let mut ran = Ran::new("kept-newsletter-unsub");
+    ran.send(Event::SetScope(crate::mail::dir::bucket_scope(inbox_api::SidebarBucket::Newsletters)));
+    let all_rows = rows(&ran);
+    let mut found = None;
+    for key in all_rows {
+        open_at_rest(&mut ran, &key);
+        if let Some((n, _, msg_id)) = ran.rt.state.mail.reading_open(&key).filter(|(_, r, id)| r.unsubscribe.is_some() && ran.rt.state.mail.unsubscribe_of(id).is_some()) {
+            found = Some((key, n, msg_id));
+            break;
+        }
+    }
+    let (key, n, msg_id) = found.expect("demo has an openable newsletter with List-Unsubscribe");
+    // Mark the newsletter as Keep (prized).
+    ran.send(Event::Reading(crate::mail::reading::Act::Keep(n)));
+    let menu_item_id = format!("unsubscribe:{msg_id}");
+
+    for want_summary in [false, true] {
+        if want_summary {
+            if !crate::parts::thread::summary::is_summary(&ran.rt.state.mail, &key, false)
+                && crate::parts::thread::summary::can_toggle(&ran.rt.state.mail, &key)
+            {
+                crate::parts::thread::summary::toggle_mode(&ran.rt.state.mail, &key, false);
+                ran.frames();
+            }
+        } else {
+            crate::parts::thread::summary::ensure_full(&key);
+            ran.frames();
+        }
+        // 1. ⌘K command palette has Unsubscribe for this message.
+        assert!(
+            ran.rt.state.mail.commands().iter().any(|c| matches!(&c.event, Event::Unsubscribe(id) if id == &msg_id)),
+            "⌘K must include Unsubscribe (want_summary={want_summary})"
+        );
+        // 2. Bottom bar ••• menu (`conversation_menu` + `reply-more` popup) has Unsubscribe.
+        let menu = crate::parts::list::conversation_menu(&ran.rt.state.mail, &key);
+        assert!(
+            menu.find(&menu_item_id).is_some(),
+            "bottom ••• conversation_menu must include {menu_item_id} (want_summary={want_summary})"
+        );
+        assert_eq!(
+            crate::parts::list::menu_event(&menu_item_id),
+            Some(Event::Unsubscribe(msg_id.clone()))
+        );
+        ran.press("reply-more");
+        assert!(
+            ran.rt.popup_menu().is_some_and(|m| m.find(&menu_item_id).is_some()),
+            "pressing reply-more must open popup with {menu_item_id} (want_summary={want_summary})"
+        );
+        ran.answer(None);
+    }
+}

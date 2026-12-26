@@ -12,7 +12,7 @@ use inbox_core::settings::{Badge, Theme};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -29,13 +29,87 @@ const NO_THEME: &str = "No theme with that id; list_themes lists them.";
 struct Snapshot {
     revision: u64,
     values: BTreeMap<String, Value>,
+    /// Those a phone set last: they stay when a desktop's own arrive for the first time.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    by_phone: BTreeSet<String>,
+    /// Of the lists (`LISTS`), the entries a phone set or removed, by the list's key: only those stay then,
+    /// and all others are the desktop's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    entries: BTreeMap<String, BTreeSet<String>>,
+    /// The lists written here before any desktop's own had come: not whole yet, so no window is told
+    /// them. It would remove what isn't in them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    not_whole: BTreeSet<String>,
+}
+
+/// The choices that are many: each entry is the person's own words.
+const LISTS: [&str; 2] = ["signatures", "snippets"];
+
+/// A list's entries in their order, by their address or name; a second of one name counts as its own.
+/// None: it isn't such a list.
+fn in_order(value: &Value) -> Option<Vec<(String, &Value)>> {
+    match value {
+        Value::Object(map) => Some(map.iter().map(|(address, signature)| (address.clone(), signature)).collect()),
+        Value::Array(all) => {
+            let mut seen = BTreeMap::new();
+            let mut key = |name: &str| {
+                let n = seen.entry(name.to_owned()).and_modify(|n| *n += 1).or_insert(1);
+                if *n == 1 { name.to_owned() } else { format!("{name}\0{n}") }
+            };
+            all.iter().map(|snippet| Some((key(snippet["name"].as_str()?), snippet))).collect()
+        }
+        _ => None,
+    }
+}
+fn entries(value: &Value) -> Option<BTreeMap<String, &Value>> {
+    in_order(value).map(|all| all.into_iter().collect())
+}
+
+/// Which entries differ between two states of a list.
+fn changed(old: Option<&Value>, new: &Value) -> BTreeSet<String> {
+    let (old, new) = (old.and_then(entries).unwrap_or_default(), entries(new).unwrap_or_default());
+    old.keys().chain(new.keys()).filter(|name| old.get(*name) != new.get(*name)).cloned().collect()
+}
+
+/// An edit of one of the lists (`LISTS`), from `before` to `mine`, put onto the list as it is by now: what
+/// was changed in it since stays. None: one of them is no such list.
+pub fn edited_onto(before: &Value, mine: &Value, now: &Value) -> Option<Value> {
+    if before == now {
+        return entries(mine).map(|_| mine.clone());
+    }
+    entries(before)?;
+    joined(now, mine, &changed(Some(before), mine))
+}
+
+/// The desktop's list with these entries as they are kept here: set, or gone. None: one of them is no list.
+fn joined(desktops: &Value, kept: &Value, ours: &BTreeSet<String>) -> Option<Value> {
+    let (theirs, here) = (entries(desktops)?, entries(kept)?);
+    // In the desktop's order, and what it didn't have at the end.
+    let as_kept = in_order(desktops)?.into_iter().filter_map(|(key, entry)| if ours.contains(&key) { here.get(&key).map(|own| (key, *own)) } else { Some((key, entry)) });
+    let new = in_order(kept)?.into_iter().filter(|(key, _)| ours.contains(key) && !theirs.contains_key(key));
+    let all = as_kept.chain(new);
+    match (desktops, kept) {
+        (Value::Object(_), Value::Object(_)) => Some(Value::Object(all.map(|(address, signature)| (address, signature.clone())).collect())),
+        (Value::Array(_), Value::Array(_)) => Some(Value::Array(all.map(|(_, snippet)| snippet.clone()).collect())),
+        _ => None,
+    }
+}
+
+/// Whose values are written.
+#[derive(Clone, Copy, PartialEq)]
+enum By {
+    /// The desktop's own as it attaches: only what isn't kept yet.
+    Seed,
+    /// A choice made now, on this computer.
+    Here,
+    Phone,
 }
 
 impl Snapshot {
     /// An old true only means enabled: until the desktop seeds its more precise choice,
     /// report Important. Keep the boolean on disk so a later seed can recover All unread.
     fn wire(&self) -> Value {
-        let mut result = json!(self);
+        let mut result = json!({ "revision": self.revision, "values": self.values });
         if let Some(enabled) = self.values.get("badge").and_then(Value::as_bool) {
             result["values"]["badge"] = json!(Badge::from_flags(enabled, false));
         }
@@ -53,6 +127,8 @@ pub(crate) struct Preferences {
     themes: PathBuf,
     state: Mutex<Result<Snapshot, &'static str>>,
     revision: watch::Sender<u64>,
+    /// What the engine was last told of the choices it acts on by itself (`shared::tell`).
+    pub(super) told: Mutex<BTreeMap<&'static str, bool>>,
 }
 
 impl Preferences {
@@ -64,7 +140,8 @@ impl Preferences {
             _ => Err(UNREADABLE),
         };
         let (revision, _) = watch::channel(snapshot.as_ref().map_or(0, |s| s.revision));
-        Self { file, themes: inbox_core::themes::folder(profile), revision, state: Mutex::new(snapshot) }
+        let told = snapshot.as_ref().map(|s| super::shared::for_the_engine(&s.values).collect()).unwrap_or_default();
+        Self { file, themes: inbox_core::themes::folder(profile), revision, told: Mutex::new(told), state: Mutex::new(snapshot) }
     }
 
     pub(super) fn themes(&self) -> &Path {
@@ -75,6 +152,17 @@ impl Preferences {
         self.state.lock().await.as_ref().map(Snapshot::wire).map_err(|e| *e)
     }
 
+    /// The same for the app's own window, which takes a list as all there is.
+    async fn for_the_window(&self) -> Result<Value, &'static str> {
+        let state = self.state.lock().await;
+        let now = state.as_ref().map_err(|e| *e)?;
+        let mut wire = now.wire();
+        if let Some(values) = wire["values"].as_object_mut() {
+            values.retain(|name, _| !now.not_whole.contains(name));
+        }
+        Ok(wire)
+    }
+
     pub(crate) async fn splits(&self) -> Result<Vec<inbox_api::SavedSplit>, &'static str> {
         let state = self.state.lock().await;
         match state.as_ref().map_err(|e| *e)?.values.get("splits") {
@@ -83,9 +171,36 @@ impl Preferences {
         }
     }
 
-    pub(super) async fn update(&self, patch: &Value, only_unset: bool) -> Result<Value, &'static str> {
-        let fields = patch.as_object().ok_or("Expected an object of desktop preferences.")?;
+    /// Every choice kept, by its key.
+    pub(super) async fn values(&self) -> Result<BTreeMap<String, Value>, &'static str> {
+        self.state.lock().await.as_ref().map(|now| now.values.clone()).map_err(|e| *e)
+    }
+
+    /// Wakes with every change.
+    pub(super) fn changes(&self) -> watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+
+    /// A phone's change, worked into what is kept at that moment.
+    pub(super) async fn change(&self, changes: &inbox_api::choices::SharedChanges) -> Result<(), inbox_api::Fault> {
+        use inbox_api::Fault;
         let mut locked = self.state.lock().await;
+        let patch = super::shared::onto(changes, &locked.as_ref().map_err(|_| Fault::Storage)?.values).ok_or(Fault::Invalid)?;
+        match self.write(&mut locked, &json!(patch), By::Phone) {
+            Ok(_) => Ok(()),
+            Err(UNREADABLE | UNSAVED) => Err(Fault::Storage),
+            Err(_) => Err(Fault::Invalid),
+        }
+    }
+
+    pub(super) async fn update(&self, patch: &Value, only_unset: bool) -> Result<Value, &'static str> {
+        let mut locked = self.state.lock().await;
+        self.write(&mut locked, patch, if only_unset { By::Seed } else { By::Here })
+    }
+
+    fn write(&self, locked: &mut Result<Snapshot, &'static str>, patch: &Value, by: By) -> Result<Value, &'static str> {
+        let only_unset = by == By::Seed;
+        let fields = patch.as_object().ok_or("Expected an object of desktop preferences.")?;
         let current = locked.as_mut().map_err(|e| *e)?;
         let mut next = current.clone();
         // A desktop from before themes kept no theme here: its accent moved with its new
@@ -96,10 +211,16 @@ impl Preferences {
         // "Keep" for sign-in mail stays whoever chose it: mail kept too long costs nothing.
         let desktop_newer = only_unset && fields.contains_key("fold_senders") && !current.values.contains_key("fold_senders");
         for (name, value) in fields {
+            let list = LISTS.contains(&name.as_str());
+            let first = !current.values.contains_key(name);
+            // A desktop's whole list, where a phone changed some of it before that came.
+            let join = only_unset && list && !first && (current.not_whole.contains(name) || desktop_newer);
             let kept = name == "auto_archive_signin_codes" && current.values.get(name) == Some(&json!(false));
+            let kept = kept || current.by_phone.contains(name);
             if only_unset
                 && let Some(stored) = next.values.get(name)
                 && !(theme_arrives && name == "accent")
+                && !join
                 && (!desktop_newer || kept)
             {
                 // A legacy disabled badge stays off. For an enabled badge the desktop
@@ -120,7 +241,7 @@ impl Preferences {
                 }
                 return Err("Unknown desktop preference.");
             };
-            let valid = catalog::matches_schema(value, &rule.schema["properties"]["value"])
+            let valid = |value: &Value| catalog::matches_schema(value, &rule.schema["properties"]["value"])
                 && match name.as_str() {
                     "splits" => value.as_array().is_some_and(|items| {
                         let mut ids = std::collections::HashSet::new();
@@ -131,6 +252,10 @@ impl Preferences {
                         .is_some_and(|map| map.keys().all(|address| !address.is_empty() && address == &address.trim().to_lowercase())),
                     _ => true,
                 };
+            // (Too many together: the desktop's, as nothing the person wrote there may go.)
+            let whole = current.values.get(name).filter(|_| join).and_then(|kept| joined(value, kept, current.entries.get(name).unwrap_or(&BTreeSet::new()))).filter(&valid);
+            let value = whole.as_ref().unwrap_or(value);
+            let valid = valid(value);
             if valid && !only_unset && name == "theme" && !self.theme_exists(value.as_str().unwrap_or_default()) {
                 return Err(NO_THEME);
             }
@@ -146,9 +271,27 @@ impl Preferences {
             } else {
                 value.clone()
             };
+            if list {
+                match by {
+                    By::Seed => drop(next.not_whole.remove(name)),
+                    _ if by == By::Phone || first || current.not_whole.contains(name) => {
+                        next.entries.entry(name.clone()).or_default().extend(changed(current.values.get(name), &stored_value));
+                        if first {
+                            next.not_whole.insert(name.clone());
+                        }
+                    }
+                    _ => drop(next.entries.remove(name)),
+                }
+            } else {
+                match by {
+                    By::Phone => drop(next.by_phone.insert(name.clone())),
+                    By::Here => drop(next.by_phone.remove(name)),
+                    By::Seed => {}
+                }
+            }
             next.values.insert(name.clone(), stored_value);
         }
-        if next.values == current.values {
+        if (&next.values, &next.by_phone, &next.entries, &next.not_whole) == (&current.values, &current.by_phone, &current.entries, &current.not_whole) {
             return Ok(current.wire());
         }
         next.revision = current.revision.checked_add(1).ok_or(UNSAVED)?;
@@ -207,7 +350,7 @@ pub(super) async fn get(
     if since.after == Some(*changes.borrow_and_update()) {
         let _elapsed = tokio::time::timeout(Duration::from_secs(3), changes.changed()).await;
     }
-    match agents.preferences.snapshot().await {
+    match agents.preferences.for_the_window().await {
         Ok(v) => http::json(StatusCode::OK, &v),
         Err(why) => http::error(StatusCode::INTERNAL_SERVER_ERROR, why),
     }
@@ -234,7 +377,11 @@ pub(super) async fn put(
     }
     let seed = map.contains_key("seed");
     let Some(values) = map.get(if seed { "seed" } else { "changes" }) else { return http::empty(StatusCode::BAD_REQUEST) };
-    match agents.preferences.update(values, seed).await {
+    let kept = match agents.preferences.update(values, seed).await {
+        Ok(_) => agents.preferences.for_the_window().await,
+        Err(why) => Err(why),
+    };
+    match kept {
         Ok(v) => http::json(StatusCode::OK, &v),
         Err(why) => http::error(if matches!(why, UNREADABLE | UNSAVED) { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::BAD_REQUEST }, why),
     }
@@ -271,6 +418,20 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Two saved replies of one name stay two, whichever is changed.
+    #[test]
+    fn two_of_one_name_stay_two() {
+        let of = |texts: [&str; 3]| json!([{"name": "x", "text": texts[0]}, {"name": "y", "text": texts[1]}, {"name": "x", "text": texts[2]}]);
+        let (before, now) = (of(["1", "y", "2"]), of(["1", "phone", "2"]));
+        for (mine, both) in [(of(["mine", "y", "2"]), of(["mine", "phone", "2"])), (of(["1", "y", "mine"]), of(["1", "phone", "mine"]))] {
+            assert_eq!(edited_onto(&before, &mine, &now), Some(both));
+        }
+        // The first of them removed: the other is left.
+        let one = json!([{"name": "y", "text": "y"}, {"name": "x", "text": "2"}]);
+        let left = edited_onto(&before, &one, &now).unwrap();
+        assert_eq!(left, json!([{"name": "x", "text": "2"}, {"name": "y", "text": "phone"}]));
+    }
+
     /// Choices made while none of them arrived aren't undone by the older ones kept here.
     #[tokio::test]
     async fn choices_that_never_arrived_win_over_older_ones() {
@@ -282,9 +443,49 @@ mod tests {
         assert_eq!(now["values"]["density"], "roomy");
         assert_eq!(now["values"]["auto_archive_signin_codes"], false);
         assert_eq!(now["values"]["fold_senders"], false);
-        // From then on what is kept here wins, as before.
+        // From then on what is kept here wins, as before. (What a phone chose meanwhile, in any case: below.)
         let now = prefs.update(&json!({"density": "compact", "auto_archive_signin_codes": true, "fold_senders": true}), true).await.unwrap();
         assert_eq!((&now["values"]["density"], &now["values"]["auto_archive_signin_codes"], &now["values"]["fold_senders"]), (&json!("roomy"), &json!(false), &json!(false)));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // What a phone chose before the desktop's own ever arrived stays, and the rest is the desktop's.
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefs = Preferences::open(&dir);
+        let change: inbox_api::choices::SharedChanges = serde_json::from_str(r#"{"auto_images":false,"morning_brief":true,"snippets":[{"name":"ty","text":"Thanks!"}]}"#).unwrap();
+        prefs.change(&change).await.unwrap();
+        let prefs = Preferences::open(&dir);
+        let now = prefs.update(&json!({"auto_images": true, "morning_brief": false, "snippets": [], "fold_senders": true, "ai_row_actions": false}), true).await.unwrap();
+        assert_eq!((&now["values"]["auto_images"], &now["values"]["morning_brief"], &now["values"]["ai_row_actions"]), (&json!(false), &json!(true), &json!(false)));
+        assert_eq!(now["values"]["snippets"][0]["name"], "ty");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Of the lists only what the phone changed: every other signature and saved reply is the desktop's,
+        // and until its own have come the window is told of neither list. It would take them for all there is.
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefs = Preferences::open(&dir);
+        for change in [r#"{"signatures":{"a@example.com":"From the phone"},"snippets":[{"name":"ty","text":"Thanks!"},{"name":"new","text":"New"},{"name":"gone","text":"x"}]}"#, r#"{"snippets":[{"name":"gone","text":null}]}"#] {
+            prefs.change(&serde_json::from_str(change).unwrap()).await.unwrap();
+        }
+        let prefs = Preferences::open(&dir);
+        let told = prefs.for_the_window().await.unwrap();
+        assert!(told["values"].get("signatures").is_none() && told["values"].get("snippets").is_none(), "{told}");
+        let own = json!({"signatures": {"a@example.com": {"text": "Old"}, "b@example.com": {"text": "B"}}, "snippets": [{"name": "one", "text": "1"}, {"name": "ty", "text": "old"}, {"name": "one", "text": "2"}, {"name": "gone", "text": "x"}], "fold_senders": true});
+        prefs.update(&own, true).await.unwrap();
+        let now = prefs.for_the_window().await.unwrap();
+        assert_eq!((&now["values"]["signatures"]["a@example.com"]["text"], &now["values"]["signatures"]["b@example.com"]["text"]), (&json!("From the phone"), &json!("B")));
+        assert_eq!(now["values"]["snippets"], json!([{"name": "one", "text": "1"}, {"name": "ty", "text": "Thanks!"}, {"name": "one", "text": "2"}, {"name": "new", "text": "New"}]));
+        // From then on the lists are whole: an old one of a window's brings nothing back.
+        let again = prefs.update(&own, true).await.unwrap();
+        assert_eq!(again["values"]["snippets"], now["values"]["snippets"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // A desktop whose newer lists never arrived: they come now, with what the phone changed since.
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefs = Preferences::open(&dir);
+        prefs.update(&json!({"snippets": [{"name": "ty", "text": "old"}, {"name": "gone", "text": "x"}]}), true).await.unwrap();
+        prefs.change(&serde_json::from_str(r#"{"snippets":[{"name":"gone","text":null}]}"#).unwrap()).await.unwrap();
+        let now = prefs.update(&json!({"snippets": [{"name": "ty", "text": "newer"}, {"name": "gone", "text": "x"}, {"name": "more", "text": "m"}], "fold_senders": true}), true).await.unwrap();
+        assert_eq!(now["values"]["snippets"], json!([{"name": "ty", "text": "newer"}, {"name": "more", "text": "m"}]));
         std::fs::remove_dir_all(&dir).unwrap();
 
         // "Keep" chosen for the service itself stays too.

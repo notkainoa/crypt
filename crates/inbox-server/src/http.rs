@@ -723,6 +723,11 @@ async fn converse(socket: &mut WebSocket, connection: &mut Connection, served: &
                                     return None;
                                 }
                                 let id = message.id;
+                                if let Some(result) = crate::agents::shared::answer(served, &message).await {
+                                    let json = serde_json::to_string(&inbox_api::wire::ServerMessage::Reply { id, result }).ok()?;
+                                    send(socket, Message::Text(json.into())).await?;
+                                    continue;
+                                }
                                 match connection.submit(message, text.len()) {
                                     Submitted::Queued => continue,
                                     Submitted::Full => (id, inbox_api::Fault::Full),
@@ -875,7 +880,10 @@ async fn command(State(served): State<Arc<Served>>, method: Method, headers: Hea
     drop(bytes);
     let CommandRequest { at, key, command } = request;
     let message = inbox_api::wire::ClientMessage { id: 0, at, key, command };
-    let answer = served.hub.command(asking(&served, &standing), message, length).await;
+    let answer = match crate::agents::shared::answer(&served, &message).await {
+        Some(answer) => answer,
+        None => served.hub.command(asking(&served, &standing), message, length).await,
+    };
     // Signed out while it waited or ran: what it found is not for this client any more.
     if let Err(response) = still_in(&served, &standing) {
         return response;

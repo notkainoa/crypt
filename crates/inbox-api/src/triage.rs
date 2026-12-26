@@ -1237,6 +1237,10 @@ pub struct TriageProgress {
     pub in_flight_total: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_summary: Option<String>,
+    /// Which AI settings this goes by: another number when any of them changed, also from another device.
+    /// Whoever shows them reads them again (`AiConfigGet`). 0: a service that doesn't say.
+    #[serde(default)]
+    pub settings: u64,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2286,6 +2290,23 @@ pub struct AiConfigView {
     /// (Its key, models and the rest stay for then.)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
+    /// Whether the chosen provider can sort now, the same question the switch goes by; None: nobody looked.
+    /// This and the four below are for a paired phone and said to it alone. Only looked at, never tried: nothing starts, signs in or
+    /// is sent because a phone reads these settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
+    /// Whether it can write now, as Polish and drafts need. (One of OpenCode's models that only sort can't.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<bool>,
+    /// A paired phone may turn sorting by itself on and off, and accounts in and out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub phone_may_change: bool,
+    /// Who gets the mail (`reads`), and all that sorting sends (`sorting_sends`), for a phone to say as
+    /// they are before it turns anything on. None under "No AI": nobody gets any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader: Option<MailReader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub what_is_sent: Option<String>,
 }
 
 impl AiConfigView {
@@ -2295,16 +2316,75 @@ impl AiConfigView {
         !self.off && (!self.provider.needs_key() || self.key_source != KeySource::None)
     }
 
-    /// Who gets what this AI reads: the company as people know it, or the host of an address of the
-    /// person's own. None: it runs on the computer the mail is on.
-    pub fn sent_to(&self) -> Option<String> {
+    /// What another device gets of these settings: what its page shows. Not "About you", an address of the
+    /// person's own, the models, what it costs or where the key is kept: only that there is one, which
+    /// iPhone versions before `ready` go by. Every field is named, so a new one has to choose.
+    pub fn for_another_device(self) -> Self {
+        let Self {
+            provider,
+            triage_model: _,
+            chat_model: _,
+            triage_reasoning: _,
+            chat_reasoning: _,
+            custom_base_url: _,
+            auto_triage,
+            daily_token_cap: _,
+            daily_tokens_used: _,
+            key_source,
+            personal_context: _,
+            catchup_scope: _,
+            disabled_accounts,
+            off,
+            ready,
+            writes,
+            phone_may_change,
+            reader,
+            what_is_sent,
+        } = self;
+        Self {
+            provider,
+            triage_model: String::new(),
+            chat_model: String::new(),
+            triage_reasoning: ReasoningLevel::Auto,
+            chat_reasoning: ReasoningLevel::Auto,
+            custom_base_url: None,
+            auto_triage,
+            daily_token_cap: 0,
+            daily_tokens_used: 0,
+            key_source: if key_source == KeySource::None { KeySource::None } else { KeySource::Keychain },
+            personal_context: String::new(),
+            catchup_scope: TriageCatchupScope::default(),
+            disabled_accounts,
+            off,
+            ready,
+            writes,
+            phone_may_change,
+            reader,
+            what_is_sent,
+        }
+    }
+
+    /// Who gets what this AI reads.
+    pub fn reads(&self) -> MailReader {
+        // As the Mac told it: another device doesn't get the address to tell it by.
+        if let Some(told) = &self.reader {
+            return told.clone();
+        }
         let own = self.custom_base_url.as_deref().map(host).filter(|h| !h.is_empty());
         match (self.provider, own) {
-            (AiProviderId::Ollama, None) => None,
-            (AiProviderId::Ollama, Some(h)) if h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) => None,
-            (_, Some(h)) => Some(h.to_owned()),
-            (AiProviderId::Gemini, None) => Some("Google".to_owned()),
-            (p, None) => Some(p.label().to_owned()),
+            (AiProviderId::Ollama, None) => MailReader::ThisMac,
+            (AiProviderId::Ollama, Some(h)) if h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) => MailReader::ThisMac,
+            (_, Some(h)) => MailReader::Host(h.to_owned()),
+            (AiProviderId::Gemini, None) => MailReader::Company("Google".to_owned()),
+            (p, None) => MailReader::Company(p.label().to_owned()),
+        }
+    }
+
+    /// `reads`, by name; None: it runs on the computer the mail is on.
+    pub fn sent_to(&self) -> Option<String> {
+        match self.reads() {
+            MailReader::ThisMac => None,
+            MailReader::Company(name) | MailReader::Host(name) => Some(name),
         }
     }
 
@@ -2330,6 +2410,29 @@ impl AiConfigView {
             said.push_str(" Opening a mail that asks you something sends it too, to suggest replies.");
         }
         said
+    }
+}
+
+/// Who gets the mail an AI reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MailReader {
+    /// The company, as people know it.
+    #[serde(rename = "company")]
+    Company(String),
+    /// An address of the person's own.
+    #[serde(rename = "host")]
+    Host(String),
+    /// It runs on the computer the mail is on.
+    ThisMac,
+}
+
+impl MailReader {
+    /// As a phone shows it, and sends it back with what it turns on (`AiConfigPatch::shown_company`).
+    pub fn shown(&self) -> &str {
+        match self {
+            Self::Company(name) | Self::Host(name) => name,
+            Self::ThisMac => "ThisMac",
+        }
     }
 }
 
@@ -2363,6 +2466,11 @@ impl Default for AiConfigView {
             catchup_scope: TriageCatchupScope::default(),
             disabled_accounts: std::collections::BTreeSet::new(),
             off: false,
+            ready: None,
+            writes: None,
+            phone_may_change: false,
+            reader: None,
+            what_is_sent: None,
         }
     }
 }
@@ -2403,6 +2511,44 @@ pub struct AiConfigPatch {
     /// turning sorting by itself on, ends it without being said here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off: Option<bool>,
+    /// Who the mail goes to as the phone showed it (`MailReader::shown`), with whatever it turns on: by
+    /// now it may be another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_company: Option<String>,
+}
+
+impl AiConfigPatch {
+    /// Whether mail goes to the AI by this that didn't before.
+    pub fn turns_on(&self) -> bool {
+        self.auto_triage == Some(true) || self.set_account_enabled.as_ref().is_some_and(|(_, on)| *on)
+    }
+
+    /// Whether this is one of the two changes a paired phone may make: sorting by itself on or off, and
+    /// one account in or out; turned on only with who the phone said gets the mail. Every field is
+    /// named, so a new one has to choose.
+    pub fn a_phone_may_send(&self) -> bool {
+        let Self {
+            provider: None,
+            triage_model: None,
+            chat_model: None,
+            triage_reasoning: None,
+            chat_reasoning: None,
+            custom_base_url: None,
+            clear_custom_base_url: false,
+            auto_triage,
+            from_now: false,
+            daily_token_cap: None,
+            personal_context: None,
+            catchup_scope: None,
+            set_account_enabled,
+            off: None,
+            shown_company,
+        } = self
+        else {
+            return false;
+        };
+        (auto_triage.is_some() || set_account_enabled.is_some()) && (!self.turns_on() || shown_company.is_some())
+    }
 }
 
 /// A provider's connection test.

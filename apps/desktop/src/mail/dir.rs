@@ -977,6 +977,8 @@ pub fn sentence(f: Fault) -> &'static str {
         Fault::Certificate => "The server's certificate isn't trusted.",
         Fault::ServerRefused => "The server refused. Try again in a moment.",
         Fault::Provider(p) if p.reason == "noSecretService" => p.sentence(),
+        Fault::Provider(p) if p.reason == "companyChanged" => "Nothing was turned on: another AI is chosen on that Mac by now. Read who gets the mail, then turn it on again.",
+        Fault::Provider(p) if p.reason == "aiNotReady" => "Nothing was turned on: the AI on that Mac isn't ready.",
         Fault::Provider(p) if p.reason == "onlyOnTheMac" => crate::words::ONLY_ON_THE_MAC,
         // The mailbox's own reasons (inbox-store's `Fault::from`), each after what didn't happen.
         Fault::Provider(p) if p.reason == "cameMeanwhile" => "New mail has just come in, so it stays.",

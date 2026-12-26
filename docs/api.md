@@ -649,6 +649,21 @@ Ask once for a baseline, keep `last`, then ask again with it. Only unread messag
 
 `top` is how many of the first hits are also listed again in date order. `total` is every matching conversation in the scope, counted up to 1,000 (`more` says there were more); `next` is the cursor for the next page. `indexing` is messages not yet in the index, so results can be incomplete. `SearchServer` runs the same search on IMAP and Microsoft servers for mail not downloaded here; Gmail is not asked.
 
+## Settings from a paired phone
+
+A phone changes two short lists and nothing else; the service refuses the rest itself. An older service doesn't know the first list's commands: over the socket it answers `Invalid`, and `POST /api/command` answers `400`. It leaves the second's fields out.
+
+**Choices the person's devices share.** `"SharedChoices"` answers all of them, one never changed with its usual value:
+
+    {"SharedChoices":{"inbox_layout":"tabs","auto_archive_signin_codes":true,"morning_brief":false,
+      "ai_row_summaries":true,"ai_row_actions":true,"auto_images":true,
+      "quiet_hours":{"enabled":false,"start_min":1320,"end_min":420,"days":"every_day"},
+      "signatures":{"jordan@work.example":"Jordan"},"snippets":[{"name":"ty","text":"Thanks!"}]}}
+
+`{"ChangeSharedChoices":{"changes":{…}}}` carries only what changes and answers `"Configured"`. It is taken whole or not at all: a field that isn't one of these, or a wrong value, is `Invalid`. `inbox_layout` is `tabs`, `bundles` or `list`. `signatures` names only the addresses that change, in small letters. `snippets` changes one at a time, `{"name","text"}` to set and `{"name","text":null}` to remove, so an old copy of the list can't wipe out a new entry; a renamed one is a removal and a new one. Both commands are for the Mac they are addressed to alone (`at`): another answers `Stale`, not with its own choices. The service keeps them with the desktop app's own, which follows; whoever changes one, every client hears a `Changed` notice with `directory` true.
+
+**AI.** `"AiConfigGet"` also tells a phone (and only a phone) `ready` (the chosen AI can sort now), `writes` (it can write now, for Polish and drafts: one of OpenCode's models that only sort can't), `phone_may_change`, `reader` (who gets the mail: `{"company":"Anthropic"}`, `{"host":"box.example.com"}` for an address the person set, or `"ThisMac"`) and `what_is_sent`, the sentence to show before anything is turned on. Under "No AI" (`off`) the last two are left out. What a phone's page doesn't show it doesn't get: the models, `custom_base_url`, `personal_context`, the daily limit and use, and `catchup_scope` are empty or 0 for it, and `key_source` says only `"keychain"` (there is a key) or `"none"`. Whoever changes these settings, every client hears a `Changed` notice with `directory` true. A phone may send `{"AiConfigSet":{"auto_triage":true|false}}` and `{"AiConfigSet":{"set_account_enabled":["<account id>",true|false]}}`, with `shown_company` (the company or host it showed, or `"ThisMac"`) whenever it turns something on. Anything else in it, or an account that isn't there, is `Invalid`. Turned on while no AI is ready it is `Provider` `aiNotReady`, and with another reader by now `companyChanged`; then nothing was changed. The person's Google clients, `SetAutoImages` and `SetAutoArchiveSignin` are for clients on the Mac itself.
+
 ## What a phone cannot do, and what is awkward
 
 These are limits and rough edges in the service as it stands, not instructions to change it.

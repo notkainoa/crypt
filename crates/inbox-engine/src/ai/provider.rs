@@ -310,6 +310,19 @@ fn looks_like_bare_loopback(raw: &str) -> bool {
     is_loopback_host(host)
 }
 
+/// The port Ollama is asked at on this computer; None where it is on another.
+pub(crate) fn port_here(custom: Option<&str>) -> Option<u16> {
+    let base = resolve_base_url(AiProviderId::Ollama, custom).ok()?;
+    let url = url::Url::parse(&base).ok()?;
+    is_loopback_url(&base).then(|| url.port_or_known_default()).flatten()
+}
+/// Whether something answers at this port of this computer. A look at the port alone.
+pub(crate) async fn answers_here(port: u16) -> bool {
+    let there = async |ip: std::net::IpAddr| matches!(tokio::time::timeout(std::time::Duration::from_millis(500), tokio::net::TcpStream::connect((ip, port))).await, Ok(Ok(_)));
+    let (four, six) = tokio::join!(there(std::net::Ipv4Addr::LOCALHOST.into()), there(std::net::Ipv6Addr::LOCALHOST.into()));
+    four || six
+}
+
 /// True when `url` parses cleanly and points to a loopback address (`localhost`, `127.0.0.1`, `::1`).
 pub fn is_loopback_url(url: &str) -> bool {
     url::Url::parse(url)

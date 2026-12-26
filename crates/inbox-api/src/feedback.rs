@@ -333,51 +333,126 @@ pub fn sanitize_crash_line(raw: &str) -> Option<String> {
     Some(out)
 }
 
+const ALLOWED_THREADS: &[&str] = &[
+    "main",
+    "unnamed",
+    "crypt-sign-in",
+    "inbox-agents",
+    "open-in-browser",
+    "inbox-file",
+    "inbox-control",
+    "inbox-native-control",
+    "html-prepare-ui",
+    "html-prepare-bg",
+    "html-trim",
+    "html-images-pool",
+    "html-images-bridge",
+    "faces",
+    "inbox-pictures",
+    "inbox-stop",
+    "inbox-away",
+    "inbox-instance",
+    "inbox-stamp",
+    "inbox-login-item",
+    "inbox-mail-links",
+    "inbox-update",
+    "inbox-remote",
+    "inbox-servers",
+    "inbox-reach",
+    "inbox-enrol",
+    "settings-writer",
+    "themes",
+    "inbox-link",
+    "inbox-queries-ui",
+    "inbox-queries-bg",
+    "inbox-ppd-probe",
+    "inbox-linux-sleep",
+    "inbox-linux-wake",
+    "inbox-linux-net",
+    "inbox-win-wake",
+    "inbox-keeper-clock",
+    "tokio-runtime-worker",
+];
+
 fn sanitize_thread_name(raw: &str) -> String {
     let first = raw.trim().trim_end_matches([':', ',', ';']);
-    if first.is_empty()
-        || first.contains('@')
-        || first.contains('/')
-        || first.contains('\\')
-        || !first.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return "unnamed".to_owned();
+    if ALLOWED_THREADS.contains(&first) {
+        return first.to_owned();
     }
-    first.chars().take(32).collect()
+    if let Some(n) = first.strip_prefix("inbox-html-")
+        && !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+    {
+        return first.to_owned();
+    }
+    "unnamed".to_owned()
 }
 
-/// Keeps only a repo-relative source path and line number (`apps/desktop/src/app.rs:42` or
-/// `file.rs:42`), stripping home directories, drive letters, usernames, and any trailing panic
-/// payload.
+/// Exact workspace crate prefixes permitted in public GitHub crash locations.
+/// Matching the rightmost occurrence of `<crate>/src/` or `<crate>/tests/` ensures parent user
+/// directories (even ones named `apps` or `crates`) can never leak into a public URL.
+const WORKSPACE_CRATES: &[&str] = &[
+    "apps/desktop/",
+    "apps/inboxctl/",
+    "apps/web/",
+    "crates/inbox-api/",
+    "crates/inbox-client/",
+    "crates/inbox-core/",
+    "crates/inbox-domain/",
+    "crates/inbox-engine/",
+    "crates/inbox-html/",
+    "crates/inbox-html-rune/",
+    "crates/inbox-mac/",
+    "crates/inbox-mail/",
+    "crates/inbox-mesh/",
+    "crates/inbox-platform/",
+    "crates/inbox-server/",
+    "crates/inbox-source/",
+    "crates/inbox-store/",
+    "crates/source-gmail/",
+    "crates/source-imap/",
+    "crates/source-synthetic/",
+];
+
+/// Strictly allow-lists only our own workspace source locations (`<crate>/src/...` or
+/// `<crate>/tests/...`) ending in `.rs:<line>` (optional `:<col>`), taking the **rightmost**
+/// match so parent user folders (including ones named `apps` or `crates`, or with spaces) can
+/// never leak into a public URL. Everything else is left out.
 fn sanitize_source_place(raw: &str) -> Option<String> {
-    // Cut at ", " or ": " or whitespace — panic payloads follow ": " or ", the app went on:".
-    let cut = raw
+    // Panic payloads follow ", " or ": " or newline; keep spaces before the workspace crate
+    // intact so a user folder with spaces (`C:\Users\j.smith work\aplos\apps\...`) still resolves
+    // strictly to `apps/desktop/src/...` without leaking the prefix.
+    let head_end = raw
         .find(", ")
         .into_iter()
         .chain(raw.find(": "))
-        .chain(raw.find(char::is_whitespace))
+        .chain(raw.find(['\r', '\n']))
         .min()
         .unwrap_or(raw.len());
-    let candidate = raw[..cut].trim().trim_end_matches(':');
-    if candidate.is_empty() || candidate.contains('@') {
+    let norm = raw[..head_end].trim().replace('\\', "/");
+
+    let mut best: Option<usize> = None;
+    for crate_prefix in WORKSPACE_CRATES {
+        for sub in ["src/", "tests/"] {
+            let needle = format!("{crate_prefix}{sub}");
+            let candidate = norm
+                .rfind(&format!("/{needle}"))
+                .map(|idx| idx + 1)
+                .or_else(|| norm.starts_with(&needle).then_some(0));
+            if let Some(idx) = candidate {
+                best = Some(best.map_or(idx, |prev| prev.max(idx)));
+            }
+        }
+    }
+    let start = best?;
+
+    let rel = norm[start..].split_whitespace().next().unwrap_or("").trim_end_matches(':');
+    let (path_part, line_suffix) = split_file_line(rel);
+    let line_suffix = line_suffix?;
+    if !path_part.ends_with(".rs") || !is_safe_source_path(path_part) {
         return None;
     }
-
-    let norm = candidate.replace('\\', "/");
-
-    // Extract optional trailing :line or :line:col so path stripping never loses the line number.
-    let (path_part, line_suffix) = split_file_line(&norm);
-
-    let clean_path = strip_to_repo_relative(path_part)?;
-    let full = match line_suffix {
-        Some(sfx) => format!("{clean_path}{sfx}"),
-        None => clean_path,
-    };
-    let clean = redact(&full);
-    if clean.is_empty() || clean.contains('@') || clean.contains("[address]") {
-        return None;
-    }
-    Some(clean)
+    Some(format!("{path_part}{line_suffix}"))
 }
 
 fn split_file_line(s: &str) -> (&str, Option<&str>) {
@@ -402,36 +477,12 @@ fn split_file_line(s: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn strip_to_repo_relative(path: &str) -> Option<String> {
-    // Already repo-relative: keep intact (idempotent when sanitized twice).
-    for prefix in ["apps/", "crates/", "src/"] {
-        if path.starts_with(prefix) && is_safe_source_path(path) {
-            return Some(path.to_owned());
-        }
-    }
-    // Prefer a known repository/toolchain relative root so full local paths (including
-    // `/Users/<name>/...` or a Windows user home directory) never leak.
-    for anchor in ["/apps/", "/crates/", "/src/", "/.cargo/registry/src/", "/rustc/"] {
-        if let Some(idx) = path.find(anchor) {
-            let rel = &path[idx + 1..];
-            if is_safe_source_path(rel) {
-                return Some(rel.to_owned());
-            }
-        }
-    }
-    // Any other path (including absolute paths like `/Users/alice/secret/foo.rs` or
-    // a Windows home path): keep ONLY the basename (`foo.rs`), never parent folders.
-    let file = path.rsplit('/').next().unwrap_or(path);
-    if !file.is_empty() && is_safe_source_path(file) && file.contains('.') {
-        Some(file.to_owned())
-    } else {
-        None
-    }
-}
-
 fn is_safe_source_path(p: &str) -> bool {
-    !p.is_empty()
-        && !p.contains("..")
+    WORKSPACE_CRATES.iter().any(|c| {
+        p.strip_prefix(c)
+            .is_some_and(|rest| rest.starts_with("src/") || rest.starts_with("tests/"))
+    }) && !p.contains("..")
+        && !p.contains("//")
         && !p.contains('@')
         && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
 }
@@ -746,8 +797,11 @@ mod tests {
                 "inbox: warn failed to parse message from bob@fieldnote.example in folder Confidential".into(),
                 // Mac home path + panic payload quoting an email.
                 "crash report 2026-12-25 14:30: panicked on thread main at /Users/jordan.ellis/src/aplos/apps/desktop/src/app.rs:42: failed on Alice Vance <alice@acme.example> subject=\"Q4 Payroll\"".into(),
-                // Windows home path + non-repo folder with username.
-                r#"crash report 2026-12-25 14:31: caught a panic on thread worker-1 at C:\Users\ana.smith\private-folder\custom_pane.rs:99, the app went on: folder='HR'"#.into(),
+                // Windows home path WITH SPACE in username -> repo path kept cleanly, username never leaks.
+                "crash report 2026-12-25 14:31: caught a panic on thread inbox-html-1 at C:\\Users\\j.smith work\\aplos\\apps\\desktop\\src\\parts\\thread.rs:99, the app went on: folder='HR'".into(),
+                // Non-repo path with space in username or /src/ -> place left out completely, unknown thread -> unnamed.
+                "crash report 2026-12-25 14:32: panicked on thread ProjectApollo at C:\\Users\\j.smith work\\private-folder\\custom_pane.rs:99: acme.corp".into(),
+                "crash report 2026-12-25 14:33: panicked on thread main at /Users/alice.doe/src/secret_project/foo.rs:12".into(),
                 // Thread name carrying an email address must be replaced with unnamed.
                 "Panicked on thread alice@acme.example at /home/secretuser/work/crates/inbox-store/src/lib.rs:17: token=abcd1234efgh5678ijkl9012".into(),
             ],
@@ -756,17 +810,24 @@ mod tests {
         let url = issue_url(&facts);
         let decoded = decode(&url);
 
-        // Kept: relative source location and fixed words only.
+        // Kept: only allow-listed thread names and apps/... or crates/... `.rs:line` places.
         assert!(decoded.contains("crash report 2026-12-25 14:30: panicked on thread main at apps/desktop/src/app.rs:42"), "{decoded}");
-        assert!(decoded.contains("crash report 2026-12-25 14:31: caught a panic on thread worker-1 at custom_pane.rs:99"), "{decoded}");
+        assert!(decoded.contains("crash report 2026-12-25 14:31: caught a panic on thread inbox-html-1 at apps/desktop/src/parts/thread.rs:99"), "{decoded}");
+        assert!(decoded.contains("crash report 2026-12-25 14:32: panicked on thread unnamed\n"), "{decoded}");
+        assert!(decoded.contains("crash report 2026-12-25 14:33: panicked on thread main\n"), "{decoded}");
         assert!(decoded.contains("panicked on thread unnamed at crates/inbox-store/src/lib.rs:17"), "{decoded}");
 
-        // Never leaked: names, addresses, subjects, folders, servers, user paths, or mail logs.
+        // Never leaked: names, addresses, subjects, folders, servers, user paths (with spaces), unknown threads, or mail logs.
         for forbidden in [
             "jordan.ellis",
-            "ana.smith",
+            "j.smith",
+            "alice.doe",
+            "secret_project",
             "secretuser",
             "private-folder",
+            "custom_pane",
+            "ProjectApollo",
+            "acme.corp",
             "Alice",
             "Vance",
             "alice@acme.example",
@@ -779,6 +840,48 @@ mod tests {
             "imap.harborbank.example",
             "abcd1234efgh5678ijkl9012",
         ] {
+            assert!(!decoded.contains(forbidden), "leaked {forbidden:?} in {decoded}");
+            assert!(!url.contains(forbidden), "leaked {forbidden:?} in url");
+        }
+    }
+
+    #[test]
+    fn crash_sanitization_never_leaks_user_folders_named_apps_or_crates() {
+        let facts = Facts {
+            version: "0.1.0 (343) · eb9ef36".into(),
+            system: "macOS 26.1".into(),
+            chip: "Apple M2 Max".into(),
+            log: vec![
+                // macOS checkout inside a user folder named `apps` -> rightmost workspace crate only.
+                "crash report 2026-12-25 14:30: panicked on thread main at /Users/alice/apps/secret-corp/aplos/apps/desktop/src/app.rs:42".into(),
+                "crash report 2026-12-25 14:31: panicked on thread main at /Users/alice/apps/secret-corp/aplos/crates/inbox-store/src/lib.rs:17".into(),
+                // Windows checkout inside a user folder named `crates` -> rightmost workspace crate only.
+                "crash report 2026-12-25 14:32: panicked on thread main at C:\\Users\\bob\\crates\\client-x\\aplos\\crates\\inbox-store\\src\\lib.rs:17".into(),
+                "crash report 2026-12-25 14:33: panicked on thread main at C:\\Users\\bob\\crates\\client-x\\aplos\\apps\\desktop\\tests\\smoke.rs:9".into(),
+                // Decoy nested path mimicking apps/desktop/src before the real crate -> rightmost wins.
+                "crash report 2026-12-25 14:34: panicked on thread main at /Users/alice/apps/desktop/src/decoy-secret/crates/inbox-api/src/feedback.rs:5".into(),
+                // Unknown crate under apps/ or crates/ -> no place at all.
+                "crash report 2026-12-25 14:35: panicked on thread main at /Users/alice/apps/secret-corp/src/main.rs:10".into(),
+                "crash report 2026-12-25 14:36: panicked on thread main at C:\\Users\\bob\\crates\\private-tool\\src\\lib.rs:3".into(),
+                // File outside src/ and tests/ -> no place at all.
+                "crash report 2026-12-25 14:37: panicked on thread main at /Users/alice/aplos/apps/desktop/build.rs:8".into(),
+            ],
+            ..Facts::default()
+        };
+
+        let url = issue_url(&facts);
+        let decoded = decode(&url);
+
+        assert!(decoded.contains("crash report 2026-12-25 14:30: panicked on thread main at apps/desktop/src/app.rs:42\n"), "{decoded}");
+        assert!(decoded.contains("crash report 2026-12-25 14:31: panicked on thread main at crates/inbox-store/src/lib.rs:17\n"), "{decoded}");
+        assert!(decoded.contains("crash report 2026-12-25 14:32: panicked on thread main at crates/inbox-store/src/lib.rs:17\n"), "{decoded}");
+        assert!(decoded.contains("crash report 2026-12-25 14:33: panicked on thread main at apps/desktop/tests/smoke.rs:9\n"), "{decoded}");
+        assert!(decoded.contains("crash report 2026-12-25 14:34: panicked on thread main at crates/inbox-api/src/feedback.rs:5\n"), "{decoded}");
+        assert!(decoded.contains("crash report 2026-12-25 14:35: panicked on thread main\n"), "{decoded}");
+        assert!(decoded.contains("crash report 2026-12-25 14:36: panicked on thread main\n"), "{decoded}");
+        assert!(decoded.contains("crash report 2026-12-25 14:37: panicked on thread main\n"), "{decoded}");
+
+        for forbidden in ["alice", "bob", "secret-corp", "client-x", "decoy-secret", "private-tool", "build.rs"] {
             assert!(!decoded.contains(forbidden), "leaked {forbidden:?} in {decoded}");
             assert!(!url.contains(forbidden), "leaked {forbidden:?} in url");
         }

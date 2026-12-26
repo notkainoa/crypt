@@ -296,6 +296,29 @@ pub(crate) fn ai_in_use(mail: &Mail) -> Option<AiProviderId> {
     mail.ai_in_use()
 }
 
+/// The settings are another Mac's, whose mail is in this window (or, in a browser, the Mac's it is a page
+/// of). That Mac says itself who gets the mail, and what of it; only sorting and its accounts change from here.
+fn another_macs(mail: &Mail) -> Option<&inbox_api::AiConfigView> {
+    mail.ai.config.as_ref().filter(|c| c.phone_may_change)
+}
+/// Where the mail is sorted.
+const THERE: &str = if cfg!(target_arch = "wasm32") { mac!() } else { "that Mac" };
+fn sorted_on(mail: &Mail) -> &'static str {
+    if another_macs(mail).is_some() { THERE } else { mac!() }
+}
+/// Whether sorting can be turned on from here: another Mac takes that only while its AI can sort.
+pub(super) fn may_turn_on(mail: &Mail) -> bool {
+    another_macs(mail).is_none_or(|c| c.ready == Some(true))
+}
+/// A change to sorting as whoever keeps the settings takes it: another Mac's with who gets the mail, as it
+/// is said here, and what is new it knows itself.
+pub(super) fn for_whom(mail: &Mail, patch: AiConfigPatch) -> AiConfigPatch {
+    match another_macs(mail) {
+        Some(c) => AiConfigPatch { from_now: false, shown_company: patch.turns_on().then(|| c.reads().shown().to_owned()), ..patch },
+        None => patch,
+    }
+}
+
 /// OpenCode is connected and isn't the chosen AI: it writes when asked. The engine sorts with the chosen
 /// one alone, so nothing here may say that OpenCode does, nor offer a switch that waits for the other.
 fn drafts_only(mail: &Mail) -> bool {
@@ -314,7 +337,7 @@ fn all_left_out(mail: &Mail) -> bool {
 }
 
 fn sorts_by_itself(mail: &Mail) -> bool {
-    ai_in_use(mail).is_some() && mail.ai.sorts_new_mail() && !drafts_only(mail) && !all_left_out(mail)
+    ai_in_use(mail).is_some() && may_turn_on(mail) && mail.ai.sorts_new_mail() && !drafts_only(mail) && !all_left_out(mail)
 }
 
 /// How people know it.
@@ -338,6 +361,9 @@ fn sent_to(mail: &Mail, p: AiProviderId) -> Option<String> {
 /// All that goes to the chosen AI while it sorts by itself (`AiConfigView::sorting_sends`).
 pub(crate) fn sorting_sends(mail: &Mail) -> String {
     let Some(cfg) = &mail.ai.config else { return String::new() };
+    if let Some(told) = &cfg.what_is_sent {
+        return told.clone();
+    }
     // One of OpenCode's that only answer set questions, as is the one it begins with before the list of
     // them has come.
     let decides = |m: &inbox_api::OpenCodeModel| cfg.triage_model.split_once('/') == Some((m.provider.as_str(), m.id.as_str()));
@@ -347,24 +373,28 @@ pub(crate) fn sorting_sends(mail: &Mail) -> String {
 
 /// Who sorts the mail now, and what an AI gets to read: said the same everywhere.
 fn who_sorts(c: &Ctx) -> (String, String) {
-    let here = concat!("Aplos sorts your mail on ", mac!(), ".");
+    let on = sorted_on(c.mail);
+    let here = format!("Aplos sorts your mail on {on}.");
     let Some(p) = ai_in_use(c.mail) else {
+        if let Some(cfg) = another_macs(c.mail) {
+            return (here, if cfg.off { "No AI is chosen there." } else { "No AI is ready there." }.to_owned());
+        }
         let tools = c.agents.clients.as_deref().is_some_and(|x| !x.is_empty());
         let none = match (&c.mail.ai.config, tools) {
             (None, _) => "",
             (_, true) => "No AI is on here. The AI tools you connected can still read your mail.",
             (_, false) => "No AI is on, so none reads your mail.",
         };
-        return (here.to_owned(), none.to_owned());
+        return (here, none.to_owned());
     };
     let name = ai_name(p);
     if all_left_out(c.mail) {
-        return (here.to_owned(), format!("{name} may not read {}.", if left_out(c.mail).1 == 1 { "your account" } else { "any of your accounts" }));
+        return (here, format!("{name} may not read {}.", if left_out(c.mail).1 == 1 { "your account" } else { "any of your accounts" }));
     }
     match (sorts_by_itself(c.mail), sent_to(c.mail, p)) {
         (true, _) => (format!("{name} sorts your mail."), format!("{} What you move yourself stays where you put it.", sorting_sends(c.mail))),
-        (false, None) => (here.to_owned(), format!("{name} only helps when you ask, on {} alone.", mac!())),
-        (false, Some(who)) => (here.to_owned(), format!("{name} only helps when you ask, and what you ask about is sent to {who}.")),
+        (false, None) => (here, format!("{name} only helps when you ask, on {on} alone.")),
+        (false, Some(who)) => (here, format!("{name} only helps when you ask, and what you ask about is sent to {who}.")),
     }
 }
 
@@ -664,6 +694,10 @@ fn is_here(c: &Ctx, id: &str) -> bool {
         "devices" => c.remote.available,
         "agents" => native && c.remote.available,
         "account-name" | "check-mail" | "folders" | "remove-account" | "addresses" | "signatures" => own_accounts(c.mail).next().is_some(),
+        // With another Mac's mail in the window: that Mac keeps these to itself, and none is shown as empty.
+        // (Left on there, it can always be turned off.)
+        "ai-sort" => may_turn_on(c.mail) || c.mail.ai.sorts_new_mail(),
+        "ai" | "about-you" | "ai-limit" | "ai-models" | "ai-thinking" | "how-far" => another_macs(c.mail).is_none(),
         _ => true,
     }
 }
@@ -690,7 +724,7 @@ fn item<S: AiSettingsHost>(c: &Ctx, id: &str, found: bool) -> Option<El> {
     let page = |note: Option<&'static str>, state: String| open(note, state, Go::To(section));
     let switch = |note: Option<&'static str>, on: bool, to: fn(bool) -> Event| row(note, toggle_switch::<S>(k, key, name, on, move |s, v, tx| s.send(to(v), tx)));
     // What only an AI has isn't there without one (`sheet` leads a search to choosing one).
-    let no_ai = || ai_in_use(mail).is_none().then(|| open(None, "No AI is on".to_owned(), Go::To(Section::Sorting)));
+    let no_ai = || (ai_in_use(mail).is_none() && another_macs(mail).is_none()).then(|| open(None, "No AI is on".to_owned(), Go::To(Section::Sorting)));
     match id {
         "accounts" => page(None, accounts_state(c).0),
         "add-account" => row(None, act::<S>(k, "settings-add-account", name, "Add", pick(|s: &mut S, tx| s.account(Action::Open, tx)))),
@@ -719,7 +753,8 @@ fn item<S: AiSettingsHost>(c: &Ctx, id: &str, found: bool) -> Option<El> {
                 // (What an OpenCode model that only sorts gets is new from now, as the line says, not since
                 // it was connected.)
                 let from_now = v && s.mail().ai.config.as_ref().is_some_and(|c| c.provider == AiProviderId::OpenCode);
-                s.ai_ask(AiReq::ConfigSet(AiConfigPatch { auto_triage: Some(v), from_now, ..AiConfigPatch::default() }), tx);
+                let patch = for_whom(s.mail(), AiConfigPatch { auto_triage: Some(v), from_now, ..AiConfigPatch::default() });
+                s.ai_ask(AiReq::ConfigSet(patch), tx);
             })))
         }),
         "ai-accounts" => no_ai().unwrap_or_else(|| {
@@ -909,7 +944,8 @@ fn front<S: AiSettingsHost>(c: &Ctx) -> El {
         (Some(p), _) if all_left_out(mail) => (format!("Aplos sorts. {} may not read your mail.", ai_name(p)), false),
         (Some(p), false) => (format!("Aplos sorts. {} helps when you ask.", ai_name(p)), false),
         (None, _) if mail.ai.config.is_none() => (concat!("Aplos sorts on ", mac!()).to_owned(), false),
-        (None, _) => (concat!("Aplos sorts on ", mac!(), ". No AI is on.").to_owned(), false),
+        (None, _) if another_macs(mail).is_some_and(|c| !c.off) => (format!("Aplos sorts on {THERE}. No AI is ready there."), false),
+        (None, _) => (format!("Aplos sorts on {}. No AI is on.", sorted_on(mail)), false),
     };
     let native = !cfg!(target_arch = "wasm32");
     let hours = if s.quiet_hours.enabled { format!(", quiet {}", quiet_words(mail)) } else { String::new() };
@@ -1063,9 +1099,21 @@ fn ai_choices<S: AiSettingsHost>(c: &Ctx, others: bool) -> Vec<El> {
     out
 }
 
+/// All else about another Mac's AI.
+fn change_there(k: &Kit) -> El {
+    line(k, "ai-there", "Which AI, its key, models and limits", Some(&format!("Change this on {THERE}.")), el())
+}
+
 fn sorting<S: AiSettingsHost>(c: &Ctx) -> El {
     let (k, mail) = (c.k, c.mail);
     let mut out = col().key("settings-sorting").w_full().gap(16.0).child(statement(c));
+    if another_macs(mail).is_some() {
+        let some = ai_in_use(mail).is_some();
+        let mut rows: Vec<El> = item::<S>(c, "ai-sort", false).into_iter().collect();
+        rows.extend((some && (left_out(mail).0 > 0 || left_out(mail).1 > 1)).then(|| item::<S>(c, "ai-accounts", false)).flatten());
+        rows.push(change_there(k));
+        return out.child(group_card(k, "sorting-ai", None, None, rows)).children(card::<S>(c, "sorting-rules", &["rules"])).children(card::<S>(c, "ai-again-grp", &["sort-again"]));
+    }
     if ai_in_use(mail).is_none() {
         out = out.child(small_head(k, "Let an AI help")).children(ai_choices::<S>(c, false));
     } else {
@@ -1181,6 +1229,9 @@ fn page<S: AiSettingsHost>(c: &Ctx, section: Section) -> El {
         Section::Accounts => card_box(k, "accounts-group", None, accounts::section::<S>(k, mail, c.accounts)),
         Section::Notifications => notifications::<S>(c),
         Section::Sorting => sorting::<S>(c),
+        Section::ChooseAi | Section::OtherAi | Section::AboutYou | Section::AiMore if another_macs(c.mail).is_some() => {
+            col().key("settings-ai-there").w_full().gap(16.0).child(statement(c)).child(group_card(c.k, "ai-there-grp", None, None, vec![change_there(c.k)]))
+        }
         Section::ChooseAi | Section::OtherAi => col().key("settings-choose-ai").w_full().gap(16.0).child(statement(c)).children(choosing_stops(c)).children(ai_choices::<S>(c, section == Section::OtherAi)),
         Section::AiAccounts => group_card(k, "ai-accounts-grp", None, None, c.ai::<S, _>(|a| std::mem::take(&mut a.accounts))),
         Section::AboutYou => group_card(k, "ai-context-grp", None, None, c.ai::<S, _>(|a| a.context.take()).into_iter().collect()),
@@ -1360,8 +1411,8 @@ pub(super) fn sheet<S: AiSettingsHost>(
     let found = (first_page && !query.is_empty()).then(|| {
         let mut f = finder::find(&search.text);
         f.ids.retain(|id| is_here(&c, id));
-        // With no AI on, all that is an AI's comes down to choosing one.
-        if ai_in_use(mail).is_none() {
+        // With no AI on, all that is an AI's comes down to choosing one. (Another Mac's is chosen there.)
+        if ai_in_use(mail).is_none() && another_macs(mail).is_none() {
             for id in &mut f.ids {
                 if ["ai-sort", "ai-accounts", "about-you", "ai-limit", "ai-models", "ai-thinking"].contains(id) {
                     *id = "ai";

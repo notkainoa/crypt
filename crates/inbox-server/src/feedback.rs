@@ -119,12 +119,36 @@ fn crash_lines(folder: &Path) -> Vec<String> {
     let skip = reports.len().saturating_sub(CRASH_FILES);
     let mut out = Vec::new();
     for (_, path, name) in reports.into_iter().skip(skip) {
-        // inbox-2026-11-30-101010-1234.log: its date and minute.
-        let stamp = name.get(6..23).filter(|s| s.len() == 17).map(|s| format!("{} {}:{}", &s[..10], &s[11..13], &s[13..15])).unwrap_or_default();
+        // inbox-2026-11-30-101010-1234.log: its date and minute (ASCII digits/dashes only so
+        // non-ASCII filenames never panic on byte slices and custom names never leak).
+        let stamp = name
+            .get(6..23)
+            .filter(|s| {
+                let b = s.as_bytes();
+                b.len() == 17
+                    && s.is_ascii()
+                    && b[4] == b'-'
+                    && b[7] == b'-'
+                    && b[10] == b'-'
+                    && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 13, 14, 15, 16]
+                        .into_iter()
+                        .all(|i| b[i].is_ascii_digit())
+            })
+            .map(|s| format!("{} {}:{}", &s[..10], &s[11..13], &s[13..15]))
+            .unwrap_or_default();
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         for line in text.lines() {
+            // Only parse crash.rs's own header lines — never arbitrary panic payload lines, which
+            // may quote mail text containing words like "on thread ... at ...".
+            let is_crash_header = line.starts_with("Panicked on thread ")
+                || line.starts_with("Then, on thread ")
+                || line.starts_with("Again: caught on thread ")
+                || (line.starts_with("Aplos Mail ") && line.contains(": caught on thread "));
+            if !is_crash_header {
+                continue;
+            }
             let Some(on) = line.find("on thread ") else { continue };
-            let lead = if line.contains("caught") { "caught a panic" } else { "panicked" };
+            let lead = if line[..on].contains("caught") { "caught a panic" } else { "panicked" };
             let candidate = if stamp.is_empty() {
                 format!("{lead} {}", &line[on..])
             } else {
@@ -159,22 +183,34 @@ mod tests {
         )
         .unwrap();
 
-        // Write a crash report containing a home path with username and a panic payload quoting mail.
+        // Write a crash report containing a home path with spaces/username and a panic payload
+        // quoting mail that even mimics "on thread ... at ...".
         std::fs::write(
             crashes.join("inbox-2026-12-25-143000-42.log"),
             "Aplos Mail 0.1.0, macOS 26.1\n\n\
              Panicked on thread main at /Users/jordan.ellis/code/aplos/apps/desktop/src/app.rs:77:\n\
-             could not decode message from Mira Sato <mira@northwind.example> subject=\"Secret Offer\"\n",
+             could not decode message from Mira Sato <mira@northwind.example> subject=\"Secret Offer\"\n\
+             on thread ProjectApollo at acme.corp\n",
+        )
+        .unwrap();
+
+        // Non-ASCII filename whose byte range 6..23 lands on valid UTF-8 boundaries (17 bytes)
+        // while indices 10..15 fall inside multi-byte characters: must never panic or leak.
+        std::fs::write(
+            crashes.join("inbox-éééééééé1.log"),
+            "Aplos Mail 0.1.0, macOS 26.1\n\n\
+             Panicked on thread main at /Users/jordan.ellis/apps/secret-corp/aplos/crates/inbox-store/src/lib.rs:17:\n",
         )
         .unwrap();
 
         let f = facts(&profile, "0.1.0 (343) · eb9ef36".into(), "Slate, dark".into(), vec![("Gmail".into(), "up to date".into())], Some(crashes.clone()));
         let url = feedback::issue_url(&f);
         assert!(url.starts_with("https://github.com/notkainoa/crypt/issues/new?"));
-        assert_eq!(f.log, vec!["crash report 2026-12-25 14:30: panicked on thread main at apps/desktop/src/app.rs:77"]);
+        assert!(f.log.contains(&"crash report 2026-12-25 14:30: panicked on thread main at apps/desktop/src/app.rs:77".to_owned()), "{:?}", f.log);
+        assert!(f.log.contains(&"panicked on thread main at crates/inbox-store/src/lib.rs:17".to_owned()), "{:?}", f.log);
 
         let joined = format!("{url} {}", f.log.join(" "));
-        for forbidden in ["Board Minutes", "imap.northwind.example", "claire@northwind.example", "Acquisition", "jordan.ellis", "Mira", "mira@northwind.example", "Secret Offer"] {
+        for forbidden in ["Board Minutes", "imap.northwind.example", "claire@northwind.example", "Acquisition", "jordan.ellis", "secret-corp", "é", "Mira", "mira@northwind.example", "Secret Offer", "ProjectApollo", "acme.corp"] {
             assert!(!joined.contains(forbidden), "leaked {forbidden:?} in {joined}");
         }
 

@@ -1055,6 +1055,39 @@ fn a_typed_rule_waits_and_suggested_replies_count() {
     assert!((50..2_000).contains(&used), "{used} tokens counted");
 }
 
+/// A phone is told whether OpenCode sorts by the same question its switch goes by, and beside it whether it
+/// writes: with a model that only sorts it is ready, turns on, and offers no Polish.
+#[test]
+fn a_phone_is_told_what_opencode_can_do() {
+    if !alone("a_phone_is_told_what_opencode_can_do") {
+        return;
+    }
+    let it = StandIn::default().start();
+    register(&registration(), it.port, me());
+    let mut app = App::open();
+    app.choose();
+    let phone = |app: &mut App, command: Command| {
+        let id = app.engine.submit_from(command, inbox_engine::Asker::AnotherDevice).expect("submit");
+        app.until("an answer", |e| match e {
+            Event::Reply { id: got, result } if got == id => Some(result),
+            _ => None,
+        })
+    };
+    let told = |answer| match answer {
+        Ok(Answer::AiConfig(c)) => (c.ready, c.writes, c.auto_triage),
+        other => panic!("not the settings: {:?}", other.is_ok()),
+    };
+    assert_eq!(told(phone(&mut app, Command::AiConfigGet)), (Some(false), Some(false), false), "not connected");
+    assert!(app.opencode(CONNECT).on);
+    app.ask(Command::AiFetchModels { provider: AiProviderId::OpenCode, force_refresh: true });
+    app.set(AiConfigPatch { triage_model: Some("opencode/jev-1.13-free".into()), chat_model: Some(String::new()), ..AiConfigPatch::default() });
+    assert_eq!(told(phone(&mut app, Command::AiConfigGet)), (Some(true), Some(false), false));
+    let on = AiConfigPatch { auto_triage: Some(true), shown_company: Some("OpenCode".into()), ..AiConfigPatch::default() };
+    assert_eq!(told(phone(&mut app, Command::AiConfigSet(on))), (Some(true), Some(false), true));
+    app.set(AiConfigPatch { chat_model: Some("mine/plain-1".into()), ..AiConfigPatch::default() });
+    assert_eq!(told(phone(&mut app, Command::AiConfigGet)), (Some(true), Some(true), true));
+}
+
 /// "Sort again" with a model that only sorts new mail says so, and leaves the mail as it is.
 #[test]
 fn sort_again_says_why_it_cannot() {
