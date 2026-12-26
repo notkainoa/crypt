@@ -307,9 +307,6 @@ impl Hub {
 
     /// Stops the engine (network work ends, the profile lock is released), up to the limit.
     pub async fn stop(&self, limit: Duration) -> bool {
-        if *self.stopped.borrow() {
-            return true;
-        }
         let (answer, reply) = oneshot::channel();
         if self.control.send(Control::Stop { limit, answer }).is_err() {
             return *self.stopped.borrow();
@@ -776,11 +773,17 @@ impl HubThread {
                     self.ready = true;
                     self.broadcast(ServerMessage::Ready);
                 }
+                // It had started: an error has ended it since, and it can start again.
+                Event::StartupFailed(fault) if self.ready => crate::say!("inbox: the engine ended: {fault}"),
                 Event::StartupFailed(fault) => {
                     *self.failed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fault);
                     self.broadcast(ServerMessage::StartupFailed { fault });
                 }
-                Event::Stopped => self.finish_stopped(),
+                Event::Stopped => {
+                    // One of its threads may have ended by a fault: the others wind up too.
+                    self.engine.shutdown();
+                    self.finish_stopped();
+                }
                 // A client's own event.
                 Event::Moved { .. } => {}
             }
@@ -947,9 +950,7 @@ impl HubThread {
     }
 
     fn stop(&mut self, limit: Duration) -> bool {
-        if self.stopped {
-            return true;
-        }
+        // (One that a fault has stopped may still be winding up: a mail being sent.)
         let stopped = self.engine.stop_within(limit);
         if stopped {
             self.finish_stopped();

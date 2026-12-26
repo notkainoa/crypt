@@ -907,10 +907,25 @@ fn arrived(k: &Kit, mail: &Mail) -> Option<El> {
     Some(k.interactive(b))
 }
 
+/// The words about the service in the band: what it says, and what is drawn of it.
+fn link_words(s: &App) -> Option<(&'static str, &'static str)> {
+    let all = s.link_line()?;
+    let drawn = if all == crate::words::SERVICE_KEEPS_STOPPING && f::width() < 1100.0 { crate::words::SERVICE_KEEPS_STOPPING_SHORT } else { all };
+    Some((all, drawn))
+}
+
 /// The service is away (more than 3 s): said in the band, before what ends it.
 pub(super) fn away(s: &App, k: &Kit) -> Option<El> {
-    let words = s.link_line()?;
-    Some(text(words).key("link-line").font(ty::META).color(theme::ink(k.dark).muted).truncate().shrink().min_w(0.0).mr(10.0).role("status").label(words))
+    let (words, drawn) = link_words(s)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if words == crate::words::SERVICE_KEEPS_STOPPING {
+        let i = theme::ink(k.dark);
+        let line = text(drawn).key("link-line").font(ty::META).color(i.muted).truncate().shrink().min_w(0.0).mr(10.0).role("button").label(words);
+        // (In a narrow window the pointer brings the whole sentence.)
+        let help = if drawn == words { crate::words::SHOW_REPORTS } else { words };
+        return Some(k.interactive(line.help(help).focusable(true).focus_ring(2.0, 1.0, i.accent).cursor(rune::Cursor::Pointer).on_press(|_: &mut App| crate::native::show_reports())));
+    }
+    Some(text(drawn).key("link-line").font(ty::META).color(theme::ink(k.dark).muted).truncate().shrink().min_w(0.0).mr(10.0).role("status").label(words))
 }
 
 /// What the list's band has left for the screener's line (parts/clean.rs) once everything else
@@ -923,7 +938,7 @@ fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
     let docked = crate::parts::sidebar::docked(mail);
     let inner = f::width() - tabs_band_pl(chrome, docked) - trail - super::split::tail_wide(s);
     let button = if docked { 0.0 } else { f::target() + TOGGLE_TAB_GAP };
-    let away = s.link_line().map_or(0.0, |w| wide(w, ty::META) + 10.0) + sorting_wide(mail);
+    let away = link_words(s).map_or(0.0, |(_, drawn)| wide(drawn, ty::META) + 10.0) + sorting_wide(mail);
     // "3 new" after the tabs or place pill, with the gap before it.
     let n = news(mail);
     let chip = if n > 0 { 14.0 + 16.0 + 11.0 + 5.0 + wide(&format!("{n} new"), weight(ty::META, 520.0)) } else { 0.0 };

@@ -128,6 +128,11 @@ pub struct App {
     link_opened: bool,
     link_last: inbox_client::Link,
     link_said: Option<&'static str>,
+    /// Whether this computer's service keeps ending by a fault, and when that was last looked up.
+    service_stops: bool,
+    service_looked: Option<Instant>,
+    /// The engine in this process has ended by itself.
+    engine_ended: bool,
     /// Settings › Servers: the Macs, and Remote access.
     pub servers: crate::servers::Servers,
     pub remote: crate::remote::Remote,
@@ -538,6 +543,9 @@ impl App {
             link_opened: false,
             link_last: inbox_client::Link::Connecting,
             link_said: None,
+            service_stops: false,
+            service_looked: None,
+            engine_ended: false,
             repair_dismissed: None,
             waker,
             reply: TextEdit::new(""),
@@ -1471,6 +1479,7 @@ impl App {
                             }
                             #[cfg(target_arch = "wasm32")]
                             self.service_seen();
+                            self.engine_ended |= self.engine.as_ref().is_some_and(|e| !e.remote());
                             self.engine = None;
                         }
                     }
@@ -4756,6 +4765,7 @@ impl App {
         }
         self.link_away = None;
         self.link_last = inbox_client::Link::Open;
+        self.service_stops = false;
         self.accounts.revision += 1;
     }
 
@@ -4795,6 +4805,15 @@ impl App {
         if link != self.link_last && self.metrics.report {
             eprintln!("inbox: link {link:?}");
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if link != self.link_last || self.service_looked.is_none_or(|at| at.elapsed() >= SERVICE_LOOK) {
+            self.service_looked = Some(Instant::now());
+            self.service_stops = !self.engine.as_ref().is_some_and(Mailer::away) && inbox_server::keeper::ends(&self.profile.path).is_some_and(|ends| ends.count >= inbox_server::keeper::MANY);
+        }
+        // (The line goes once the service has stood for a while.)
+        if self.service_stops {
+            tx.wake_after(SERVICE_LOOK);
+        }
         self.link_last = link;
         let line = self.link_line();
         std::mem::replace(&mut self.link_said, line) != line
@@ -4808,8 +4827,13 @@ impl App {
             return Some(crate::words::UPDATED);
         }
         let away = self.link_away.is_some_and(|t| t.elapsed() >= LINK_QUIET);
+        if self.engine_ended {
+            return Some(crate::words::SERVICE_REFUSED);
+        }
         match self.link_last {
             Link::Unauthorized => Some(crate::words::SERVICE_REFUSED),
+            // Also in the moments it's there: it won't be for long.
+            _ if self.service_stops => Some(crate::words::SERVICE_KEEPS_STOPPING),
             Link::Lost if away => Some(crate::words::RECONNECTING),
             Link::Connecting if away => Some(crate::words::CONNECTING),
             _ => None,
@@ -7980,6 +8004,9 @@ impl Drop for App {
 const RESTORE_CURSOR: Duration = Duration::from_millis(700);
 /// How long the service may be away before the window says so.
 const LINK_QUIET: Duration = Duration::from_secs(3);
+/// How often it's looked up whether this computer's service keeps ending.
+#[cfg(not(target_arch = "wasm32"))]
+const SERVICE_LOOK: Duration = Duration::from_secs(15);
 /// How long a service that can't be started again is waited for.
 const LINK_GIVE_UP: Duration = Duration::from_secs(20);
 

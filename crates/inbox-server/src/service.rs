@@ -37,6 +37,16 @@ pub const BUSY: i32 = 75;
 /// The exit code when another service holds the service lock: one that is stopping, or one just
 /// started. Whoever started this one looks again.
 pub const HELD: i32 = 76;
+/// The exit code when a fault ended the engine and the service with it (EX_SOFTWARE).
+pub const FAULT: i32 = 70;
+
+/// Whether a service that ended with this code was ended by a fault: a signal, the system, a panic, or its
+/// engine's end. Not one that said it couldn't start, nor one that was asked to stop.
+pub fn ended_by_a_fault(code: Option<i32>) -> bool {
+    // (Windows gives what ended a program as a code whose top bit is set, or as one of its own for a program
+    // that gave up: 3, 0x40000015. 101 is Rust's for a panic.)
+    code.is_none_or(|code| code < 0 || matches!(code, FAULT | 101) || cfg!(windows) && matches!(code, 3 | 0x4000_0015))
+}
 /// How often the registration is read to see whether this service is still the one it names.
 const CHECK: Duration = Duration::from_secs(5);
 /// The engine's limit for stopping: its network work ends and its profile lock is released.
@@ -66,31 +76,31 @@ pub fn run(config: Config) -> i32 {
 pub fn run_at(config: Config, port: u16) -> i32 {
     let profile = config.options.profile.clone();
     if let Err(error) = inbox_engine::private_folder(&profile) {
-        eprintln!("inbox: the profile folder could not be made: {error}");
+        crate::say!("inbox: the profile folder could not be made: {error}");
         return 1;
     }
     // Held for the whole run: two services for one profile would fight over the mail.
     let _lock = match service_lock(&profile) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
-            eprintln!("inbox: another service has this profile");
+            crate::say!("inbox: another service has this profile");
             return HELD;
         }
         Err(error) => {
-            eprintln!("inbox: the service lock could not be taken: {error}");
+            crate::say!("inbox: the service lock could not be taken: {error}");
             return 1;
         }
     };
     // Left by a service that was killed: nobody must be sent to its port.
     if let Err(error) = registration::remove_left(&profile) {
-        eprintln!("inbox: the last registration could not be removed: {error}");
+        crate::say!("inbox: the last registration could not be removed: {error}");
         return 1;
     }
     let files = connections::raise_files();
     let runtime = match Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("inbox: the runtime could not start: {error}");
+            crate::say!("inbox: the runtime could not start: {error}");
             return 1;
         }
     };
@@ -104,7 +114,7 @@ async fn start(config: Config, profile: PathBuf, files: u64, first: u16, handle:
     let auth = match Auth::open(&profile) {
         Ok(auth) => Arc::new(auth),
         Err(error) => {
-            eprintln!("inbox: the service's password file could not be opened: {error}");
+            crate::say!("inbox: the service's password file could not be opened: {error}");
             return 1;
         }
     };
@@ -119,7 +129,7 @@ async fn start(config: Config, profile: PathBuf, files: u64, first: u16, handle:
         Ok(hub) => hub,
         Err(inbox_engine::Fault::Busy) => return BUSY,
         Err(fault) => {
-            eprintln!("inbox: the engine could not start: {fault}");
+            crate::say!("inbox: the engine could not start: {fault}");
             return 1;
         }
     };
@@ -129,7 +139,7 @@ async fn start(config: Config, profile: PathBuf, files: u64, first: u16, handle:
     let Listening { listener, port, tunnel_listener, tunnel_port } = match listen(first).await {
         Ok(listening) => listening,
         Err(error) => {
-            eprintln!("inbox: the service could not listen: {error}");
+            crate::say!("inbox: the service could not listen: {error}");
             hub.stop(STOP).await;
             return 1;
         }
@@ -137,7 +147,7 @@ async fn start(config: Config, profile: PathBuf, files: u64, first: u16, handle:
     let registration = match registration::register(&profile, &version, &format!("http://127.0.0.1:{port}")) {
         Ok(registration) => registration,
         Err(error) => {
-            eprintln!("inbox: the registration could not be written: {error}");
+            crate::say!("inbox: the registration could not be written: {error}");
             hub.stop(STOP).await;
             return 1;
         }
@@ -146,7 +156,7 @@ async fn start(config: Config, profile: PathBuf, files: u64, first: u16, handle:
     let guard = match Guard::new(auth.clone(), registration.secret.clone(), port, remote.status()) {
         Ok(guard) => Arc::new(guard.with_mesh(others.clone())),
         Err(error) => {
-            eprintln!("inbox: the service's guard could not be made: {error}");
+            crate::say!("inbox: the service's guard could not be made: {error}");
             unregister(&profile, &registration);
             hub.stop(STOP).await;
             return 1;
@@ -169,7 +179,7 @@ async fn start(config: Config, profile: PathBuf, files: u64, first: u16, handle:
     if served.auth.remote() {
         served.remote.enable();
     }
-    eprintln!("inbox: serving on 127.0.0.1:{port}, version {}", served.version);
+    crate::say!("inbox: serving on 127.0.0.1:{port}, version {}", served.version);
     let places = Arc::new(Places::new(files, served.guard.clone()));
     serve(&served, (listener, tunnel_listener), places, stopped, &profile, &registration).await
 }
@@ -196,9 +206,10 @@ async fn serve(
     let code = match cause {
         Cause::Busy => BUSY,
         Cause::Failed(_) => 1,
-        Cause::Asked | Cause::Signal(_) | Cause::Engine | Cause::Registration => 0,
+        Cause::Engine => FAULT,
+        Cause::Asked | Cause::Signal(_) | Cause::Registration => 0,
     };
-    eprintln!("inbox: stopping ({})", cause.words());
+    crate::say!("inbox: stopping ({})", cause.words());
     // The other servers are told first, while this one still answers them.
     let (_let_go, ()) = tokio::join!(served.remote.stop(TUNNEL), mesh.leave());
     unregister(profile, registration);
@@ -377,7 +388,7 @@ fn service_lock(profile: &Path) -> io::Result<Option<File>> {
 /// Removes this service's registration so no client is sent to a port that is closing.
 fn unregister(profile: &Path, registration: &Registration) {
     if let Err(error) = registration::remove_if_ours(profile, registration) {
-        eprintln!("inbox: the registration could not be removed: {error}");
+        crate::say!("inbox: the registration could not be removed: {error}");
     }
 }
 
@@ -387,7 +398,7 @@ enum Cause {
     Asked,
     /// The system's signal, by name.
     Signal(&'static str),
-    /// The engine stopped by itself.
+    /// The engine stopped by itself: only a fault does that.
     Engine,
     /// The engine couldn't open the profile.
     Failed(inbox_engine::Fault),

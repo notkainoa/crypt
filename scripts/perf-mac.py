@@ -184,7 +184,7 @@ def trip(binary, profile, work, events=None, scenes=SCENES):
 def opened(binary, profile, work):
     env = environment(profile, f"{work}/profile")
     with open(f"{work}/service.log", "w") as f:
-        p = subprocess.Popen([binary, "--serve"], env=env, stdout=f, stderr=subprocess.STDOUT)
+        p = subprocess.Popen([binary, "--serve"], env=env | {"INBOX_TEST_NO_KEEPER": "1"}, stdout=f, stderr=subprocess.STDOUT)
     try:
         # Listening, and past the work it does as it starts.
         time.sleep(4)
@@ -205,7 +205,7 @@ def start(binary, profile, work, env=None):
 def serve(binary, profile, work, settle=8, rest=12):
     env = environment(profile, f"{work}/profile")
     with open(f"{work}/log", "w") as f:
-        p = subprocess.Popen([binary, "--serve"], env=env, stdout=f, stderr=subprocess.STDOUT)
+        p = subprocess.Popen([binary, "--serve"], env=env | {"INBOX_TEST_NO_KEEPER": "1"}, stdout=f, stderr=subprocess.STDOUT)
     try:
         time.sleep(settle)
         a = usage(p.pid); time.sleep(rest); b = usage(p.pid)

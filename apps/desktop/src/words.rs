@@ -1749,6 +1749,11 @@ pub fn bulk_partly(did: &str, verb: &str, done: usize, missed: usize, names: &[S
     }
 }
 
+/// The background service has ended by a fault several times in a row (`inbox_server::keeper`).
+pub const SERVICE_KEEPS_STOPPING: &str = "The mail service keeps stopping. New mail may be missing.";
+/// The same where the band has no room for more beside the tabs.
+pub const SERVICE_KEEPS_STOPPING_SHORT: &str = "Mail may be missing";
+pub const SHOW_REPORTS: &str = "Show its reports in their folder";
 pub const RECONNECTING: &str = "Reconnecting…";
 pub const CONNECTING: &str = "Opening your mail…";
 pub const SERVICE_REFUSED: &str = concat!("Aplos Mail can't reach its mail. Quit Aplos Mail", mac!(on), " and open it again.");

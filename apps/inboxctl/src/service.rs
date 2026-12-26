@@ -45,6 +45,10 @@ pub fn run(profile: &Path, c: &[&str]) -> Result<()> {
             None => match registration::unanswered(profile) {
                 // A port the lock doesn't vouch for is not asked anything.
                 registration::Unanswered::Unknown(_) => return Err("the service's lock can't be read".into()),
+                registration::Unanswered::NotAnswering(_) | registration::Unanswered::None if inbox_server::keeper::is_there(profile) => {
+                    inbox_server::keeper::let_go(profile, None);
+                    println!("not running, and not started again");
+                }
                 registration::Unanswered::NotAnswering(_) | registration::Unanswered::None => println!("not running"),
             },
         },

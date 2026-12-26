@@ -5,14 +5,20 @@
 
 use crate::backend::{Profile, options};
 
-/// Runs the service until it is told to stop; the program's exit code.
+/// Runs the service until it is told to stop; the program's exit code. Started by anyone but its keeper,
+/// this is the keeper, and the service a process of its own (`inbox_server::keeper`).
 pub fn run() -> i32 {
     let profile = Profile::choose(crate::app::APP_ID, false);
     if let Err(e) = inbox_engine::private_folder(&profile.path) {
-        eprintln!("inbox: the profile's folder can't be made: {e}");
+        inbox_server::say!("inbox: the profile's folder can't be made: {e}");
         return 73;
     }
     crate::native::log_panics();
+    // (A test's rig that ends the process it started would leave the service running.)
+    let alone = inbox_api::lab_var_os!("INBOX_TEST_NO_KEEPER").is_some();
+    if std::env::var_os(inbox_server::keeper::KEPT_BY).is_none() && !alone {
+        return keep(&profile);
+    }
     // The engine's notes in service.log too, where Help › Send Feedback… reads them.
     inbox_engine::mirror_to_stderr();
     // While no copy of the app runs, the service tells of new mail itself (`native::away`).
@@ -26,6 +32,28 @@ pub fn run() -> i32 {
         Some(port) => inbox_server::service::run_at(config, port),
         None => inbox_server::service::run(config),
     }
+}
+
+fn keep(profile: &Profile) -> i32 {
+    use inbox_server::keeper;
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            inbox_server::say!("inbox: this program's file can't be found: {e}");
+            return 1;
+        }
+    };
+    let version = crate::mailer::version();
+    let ended = |ends: &keeper::Ends| crate::native::service_ended(&version, &profile.path, ends);
+    keeper::keep(&keeper::Keeping {
+        profile: &profile.path,
+        exe,
+        args: vec![crate::mailer::SERVE.into()],
+        version: version.clone(),
+        wait: keeper::patiently,
+        stood: keeper::STOOD,
+        ended: &ended,
+    })
 }
 
 /// `inbox --serve --profile-check`: what it would open, opening nothing.

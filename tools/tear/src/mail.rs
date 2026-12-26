@@ -1025,6 +1025,8 @@ impl MailHost {
             .arg("--serve")
             .env("INBOX_PROFILE", self.profile())
             .env("INBOX_TEST_SERVICE_PORT", self.port.to_string())
+            // This process is the service itself, to be ended with it.
+            .env("INBOX_TEST_NO_KEEPER", "1")
             .env("INBOX_GOOGLE_API_BASE", &self.origin)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)

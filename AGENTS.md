@@ -79,6 +79,7 @@ cargo build -p inbox-desktop
 ## Where Things Live
 
 - `crates/inbox-engine` — sync, actions, AI (`src/ai/`, `src/worker/`); `crates/inbox-store` — SQLite mailbox and schema; `crates/source-imap`, `crates/source-gmail` — providers; `crates/inbox-api` — types shared by the app and engine; `crates/inbox-server` — the background service the app talks to.
+- `inbox --serve` is a small keeper that starts the background service as a second process, and again after a crash (`crates/inbox-server/src/keeper.rs`). A tool that ends the process it started sets `INBOX_TEST_NO_KEEPER=1`; then it is the service itself.
 - The installed app runs the engine in a separate background service (`inbox --serve`, restarted by `install-app.sh`); the demo runs it inside the window's own process. Anything about the service itself needs checking beyond the demo.
 
 Read before working in the area (these are upstream's, so they say "Crypt" or "Inbox"):
