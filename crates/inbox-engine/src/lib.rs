@@ -19,6 +19,7 @@ mod shown;
 pub use api::*;
 /// The test-only environment readers (inbox-source), for the app.
 pub use inbox_source::{lab_var, lab_var_os};
+pub use inbox_source::html::catching as catching_decode;
 pub use inbox_store::image_cache;
 pub use inbox_store::private_folder;
 pub use source_gmail::oauth::client_callback;

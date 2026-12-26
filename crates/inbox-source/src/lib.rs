@@ -1,6 +1,7 @@
 //! Account-bound, transport-independent changes. All resource keys are scoped to the source.
 pub mod download;
 pub mod domain;
+pub mod html;
 
 /// An environment variable that exists for tests (a test profile's servers, a stand-in's
 /// settings, INBOX_TEST_* and INBOX_FIXTURE_*), read only in a build with the `lab` feature,
@@ -360,7 +361,7 @@ pub struct Entry {
     pub quoted: Option<(String, String)>,
     pub invite: Option<Invite>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct MailHeaders {
     /// List-Unsubscribe as written, and whether List-Unsubscribe-Post offers RFC 8058 one-click.
     pub unsubscribe: Option<String>,

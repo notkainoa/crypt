@@ -2758,6 +2758,7 @@ dependencies = [
 name = "inbox-source"
 version = "0.1.0"
 dependencies = [
+ "html2text",
  "inbox-domain",
  "serde",
  "thiserror 2.0.21",
@@ -5636,7 +5637,6 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
- "html2text",
  "httpdate",
  "inbox-api",
  "inbox-domain",
@@ -5664,7 +5664,6 @@ dependencies = [
  "apple-native-keyring-store",
  "base64 0.22.1",
  "chrono",
- "html2text",
  "imap-codec",
  "imap-next",
  "inbox-api",

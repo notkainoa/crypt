@@ -27,12 +27,19 @@ pub fn install(version: String) {
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("unnamed").to_owned();
         let place = info.location().map_or_else(String::new, |l| format!("{}:{}", l.file(), l.line()));
-        let caught = crate::mail::shield::catching() || inbox_html_rune::catching() || drawing(&name);
-        let what = info.payload().downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_else(|| "(no message)".to_owned());
-        // Caught one message at a time by the reader (mail::shield): written down, and the app
-        // goes on, so no alert, and the report's first failure stays a real one.
+        let from_decode = inbox_engine::catching_decode();
+        let caught = from_decode || crate::mail::shield::catching() || inbox_html_rune::catching() || drawing(&name);
+        let what = if from_decode {
+            "(caught while reading a message)".to_owned()
+        } else {
+            info.payload().downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_else(|| "(no message)".to_owned())
+        };
+        // Caught one message at a time by the reader (mail::shield) or decoder: written down,
+        // and the app goes on, so no alert, and the report's first failure stays a real one.
         if caught {
-            eprintln!("inbox: caught on thread {name} at {place}: {what}");
+            if !from_decode {
+                eprintln!("inbox: caught on thread {name} at {place}: {what}");
+            }
             caught_report(&version, &name, &place, &what);
             return;
         }
@@ -89,6 +96,10 @@ pub fn install_quiet(version: String) {
     std::panic::set_hook(Box::new(move |info| {
         let name = std::thread::current().name().unwrap_or("unnamed").to_owned();
         let place = info.location().map_or_else(String::new, |l| format!("{}:{}", l.file(), l.line()));
+        if inbox_engine::catching_decode() {
+            caught_report(&version, &name, &place, "(caught while reading a message)");
+            return;
+        }
         let what = info.payload().downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_else(|| "(no message)".to_owned());
         let _written = write(&version, &name, &place, &what);
         previous(info);

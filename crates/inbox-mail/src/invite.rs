@@ -897,13 +897,13 @@ fn byday(s: &str) -> Option<(Option<i32>, u32)> {
         return Some((None, wd));
     }
     let n: i32 = n.strip_prefix('+').unwrap_or(n).parse().ok()?;
-    ((1..=53).contains(&n.abs())).then_some((Some(n), wd))
+    ((1..=53).contains(&n.unsigned_abs())).then_some((Some(n), wd))
 }
 
 /// The day of month of the n-th weekday wd in a month.
 fn nth_weekday(y: i64, m: u32, n: i32, wd: u32) -> Option<u32> {
     let dim = days_in_month(y, m);
-    if dim == 0 || n == 0 || n.abs() > 5 {
+    if dim == 0 || n == 0 || n.unsigned_abs() > 5 {
         return None;
     }
     let n_abs = n.unsigned_abs();
@@ -955,7 +955,7 @@ fn tz_rule(v: &str) -> Option<TzRule> {
         },
         (None, Some(md)) => {
             let md = md.trim();
-            let n: i32 = md.parse().ok().filter(|n: &i32| (1..=31).contains(&n.abs()))?;
+            let n: i32 = md.parse().ok().filter(|n: &i32| (1..=31).contains(&n.unsigned_abs()))?;
             TzDay::MonthDay(n)
         }
         (Some(d), Some(md)) => match byday(d)? {

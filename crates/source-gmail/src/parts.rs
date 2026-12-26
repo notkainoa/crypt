@@ -84,6 +84,9 @@ pub(crate) fn encrypted(n: &Node) -> bool {
             && !n.header("Content-Type").is_some_and(|v| v.to_ascii_lowercase().contains("signed-data")))
 }
 pub(crate) fn envelope(n: &Node) -> Result<(String, Actor, Vec<Actor>, Vec<Actor>)> {
+    inbox_source::html::decode_guarded(|| envelope_inner(n), || Err(Error::Protocol))
+}
+fn envelope_inner(n: &Node) -> Result<(String, Actor, Vec<Actor>, Vec<Actor>)> {
     let mut raw = String::new();
     for k in ["Subject", "From", "To", "Cc"] {
         for h in n.headers.iter().filter(|h| h.name.eq_ignore_ascii_case(k)) {
@@ -115,6 +118,9 @@ pub(crate) fn envelope(n: &Node) -> Result<(String, Actor, Vec<Actor>, Vec<Actor
     ))
 }
 pub(crate) fn compose_headers(n: &Node) -> inbox_source::MailHeaders {
+    inbox_source::html::decode_guarded(|| compose_headers_inner(n), Default::default)
+}
+fn compose_headers_inner(n: &Node) -> inbox_source::MailHeaders {
     let text = format!(
         "Reply-To: {}\r\nSubject: {}\r\n\r\n",
         n.header("Reply-To")
@@ -576,13 +582,53 @@ pub(crate) async fn materialize(
                 trace.set(&n.part_id, "byteLimit");
                 return Err(Error::Limit);
             }
-            let bytes = URL_SAFE_NO_PAD
-                .decode(&data)
-                .or_else(|_| URL_SAFE.decode(&data))
-                .map_err(|_| {
+            enum DecodeOutcome {
+                Ok(Vec<u8>, String, BTreeSet<String>),
+                BadEncoding,
+                TooLarge,
+                Panicked,
+            }
+            let (bytes, display, part_refs) = match inbox_source::html::decode_guarded(
+                || {
+                    let Ok(bytes) = URL_SAFE_NO_PAD
+                        .decode(&data)
+                        .or_else(|_| URL_SAFE.decode(&data))
+                    else {
+                        return DecodeOutcome::BadEncoding;
+                    };
+                    if bytes.len() > max {
+                        return DecodeOutcome::TooLarge;
+                    }
+                    let t = inbox_mail::html_body::gmail_decode(&bytes, charset.as_deref());
+                    let part_refs = if mime == "text/html" {
+                        inbox_mail::html_body::references(&t)
+                    } else {
+                        BTreeSet::new()
+                    };
+                    let display = if mime == "text/html" {
+                        inbox_source::html::html_to_text_or_fallback(&t)
+                    } else {
+                        t
+                    };
+                    DecodeOutcome::Ok(bytes, display, part_refs)
+                },
+                || DecodeOutcome::Panicked,
+            ) {
+                DecodeOutcome::Ok(bytes, display, part_refs) => (bytes, display, part_refs),
+                DecodeOutcome::BadEncoding => {
                     trace.set(&n.part_id, "invalidTextEncoding");
-                    invalid("invalidTextEncoding")
-                })?;
+                    return Err(invalid("invalidTextEncoding"));
+                }
+                DecodeOutcome::TooLarge => {
+                    trace.set(&n.part_id, "byteLimit");
+                    return Err(Error::Limit);
+                }
+                DecodeOutcome::Panicked => {
+                    trace.set(&n.part_id, "htmlTextConversionFailed");
+                    return Err(invalid("htmlTextConversionFailed"));
+                }
+            };
+            refs.extend(part_refs);
             if let Some(s) = trace.0.get_mut(&n.part_id) {
                 s.length = Some(bytes.len());
                 s.check = if bytes.len() as u64 != n.body.size {
@@ -591,22 +637,7 @@ pub(crate) async fn materialize(
                     "none"
                 };
             }
-            if bytes.len() > max {
-                trace.set(&n.part_id, "byteLimit");
-                return Err(Error::Limit);
-            }
             part.bytes = bytes.len() as u64;
-            let t = inbox_mail::html_body::gmail_decode(&bytes, charset.as_deref());
-            if mime == "text/html" {
-                refs.extend(inbox_mail::html_body::references(&t));
-            }
-            let display = if mime == "text/html" {
-                trace.set(&n.part_id, "htmlTextConversionFailed");
-                html_to_text(&t)
-                    .map_err(|_| invalid("htmlTextConversionFailed"))?
-            } else {
-                t
-            };
             trace.set(
                 &n.part_id,
                 if bytes.len() as u64 != n.body.size {
@@ -838,35 +869,6 @@ pub(crate) async fn part_bytes(api: &Api, id: &str, key: &str, cap: usize) -> Re
     Ok(bytes)
 }
 
-/// Convert HTML to plain text while clamping oversized table spans so html2text cannot overflow
-/// column totals on hostile `colspan` / `rowspan` attributes.
-fn html_to_text(html: &str) -> std::result::Result<String, html2text::Error> {
-    let cfg = html2text::config::plain();
-    let dom = cfg.parse_html(html.as_bytes())?;
-    let mut stack = vec![dom.document.clone()];
-    while let Some(node) = stack.pop() {
-        if let html2text::Element { ref attrs, .. } = node.data {
-            for attr in attrs.borrow_mut().iter_mut() {
-                if &attr.name.local == "colspan" {
-                    if let Ok(n) = attr.value.parse::<usize>()
-                        && n > 1000
-                    {
-                        attr.value = "1000".into();
-                    }
-                } else if &attr.name.local == "rowspan"
-                    && let Ok(n) = attr.value.parse::<usize>()
-                    && n > 65_534
-                {
-                    attr.value = "65534".into();
-                }
-            }
-        }
-        stack.extend(node.children.borrow().iter().cloned());
-    }
-    let tree = cfg.dom_to_render_tree(&dom)?;
-    cfg.render_to_string(tree, 100)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,7 +877,7 @@ mod tests {
     #[test]
     fn html_to_text_oversized_colspan_does_not_panic() {
         let valid = "<table><tr><td colspan=\"2\">ab</td></tr><tr><td>a</td><td>b</td></tr></table>";
-        let plain = html_to_text(valid).expect("valid table");
+        let plain = inbox_source::html::html_to_text(valid).expect("valid table");
         assert!(plain.contains("ab"));
 
         for html in [
@@ -884,7 +886,7 @@ mod tests {
             "<table><tr><td colspan=\"0\">a</td><td colspan=\"18446744073709551615\">b</td></tr></table>",
             "<table><tr><td rowspan=\"18446744073709551615\">a</td></tr><tr><td>b</td></tr></table>",
         ] {
-            let text = html_to_text(html).expect("oversized span");
+            let text = inbox_source::html::html_to_text(html).expect("oversized span");
             assert!(text.contains('a'));
         }
     }
