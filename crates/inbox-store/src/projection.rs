@@ -1905,11 +1905,7 @@ impl Store {
         if cards.is_empty() {
             return Ok(out);
         }
-        let mut parts = vec![];
-        let mut args = vec![];
         for (c, _) in cards {
-            parts.push("(?,?)");
-            args.extend([c.account.as_str(), c.id.as_str()]);
             out.insert(
                 (c.account.clone(), c.id.clone()),
                 Addresses {
@@ -1922,104 +1918,115 @@ impl Store {
                 },
             );
         }
-        let with = format!("WITH keys(a,c) AS (VALUES {}) ", parts.join(","));
         let writes = self.has_active_writes()?;
         let queued = self.has_queued_ops(None)?;
-        let q = with.clone()
-            + &format!("SELECT e.a,e.conversation,e.author,e.endpoint FROM keys k CROSS JOIN entries e ON(e.a,e.conversation)=(k.a,k.c) WHERE {} GROUP BY e.a,e.conversation,coalesce(e.endpoint,e.author) ORDER BY min(e.date_ms),min(e.id)", real("e"));
-        for r in self
-            .db
-            .prepare_cached(&q)?
-            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
-                Ok((
-                    (r.get(0)?, r.get(1)?),
-                    Person {
-                        name: r.get(2)?,
-                        address: r.get(3)?,
-                    },
-                ))
-            })?
-        {
-            let (k, p) = r?;
-            if let Some(x) = out.get_mut(&k)
-                && x.from.len() < 64
-            {
-                x.from.push(p);
+        // Chunk `WITH keys(a,c) AS (VALUES ...)` at 200 tuples so large Receipts snapshots (up to
+        // 2,000 rows) stay well below SQLite's SQLITE_MAX_COMPOUND_SELECT (500) and reuse cached
+        // prepared statements cleanly.
+        for chunk in cards.chunks(200) {
+            let mut parts = Vec::with_capacity(chunk.len());
+            let mut args = Vec::with_capacity(chunk.len() * 2);
+            for (c, _) in chunk {
+                parts.push("(?,?)");
+                args.extend([c.account.as_str(), c.id.as_str()]);
             }
-        }
-        let q = with.clone()
-            + "SELECT k.a,k.c,r.name,r.endpoint FROM keys k CROSS JOIN recipients r ON r.a=k.a AND r.entry=(SELECT e.id FROM entries e WHERE e.a=k.a AND e.conversation=k.c ORDER BY date_ms,id LIMIT 1) AND r.role='to' AND r.ordinal=0";
-        for r in self
-            .db
-            .prepare_cached(&q)?
-            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
-                Ok((
-                    (r.get(0)?, r.get(1)?),
-                    Person {
-                        name: r.get(2)?,
-                        address: r.get(3)?,
-                    },
-                ))
-            })?
-        {
-            let (k, p) = r?;
-            if let Some(x) = out.get_mut(&k) {
-                x.first_to = Some(p);
-            }
-        }
-        let q = with.clone()
-            + &format!("SELECT k.a,k.c,r.name,r.endpoint FROM keys k CROSS JOIN recipients r ON r.a=k.a AND r.entry={} AND r.role IN ('to','cc') ORDER BY k.a,k.c,r.role DESC,r.ordinal", newest("k.a,k.c", "e.id"));
-        for r in self
-            .db
-            .prepare_cached(&q)?
-            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
-                Ok(((r.get(0)?, r.get(1)?), Person { name: r.get(2)?, address: r.get(3)? }))
-            })?
-        {
-            let (k, p) = r?;
-            if let Some(x) = out.get_mut(&k)
-                && x.to.len() < 16
+            let with = format!("WITH keys(a,c) AS (VALUES {}) ", parts.join(","));
+            let q = with.clone()
+                + &format!("SELECT e.a,e.conversation,e.author,e.endpoint FROM keys k CROSS JOIN entries e ON(e.a,e.conversation)=(k.a,k.c) WHERE {} GROUP BY e.a,e.conversation,coalesce(e.endpoint,e.author) ORDER BY min(e.date_ms),min(e.id)", real("e"));
+            for r in self
+                .db
+                .prepare_cached(&q)?
+                .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                    Ok((
+                        (r.get(0)?, r.get(1)?),
+                        Person {
+                            name: r.get(2)?,
+                            address: r.get(3)?,
+                        },
+                    ))
+                })?
             {
-                x.to.push(p);
+                let (k, p) = r?;
+                if let Some(x) = out.get_mut(&k)
+                    && x.from.len() < 64
+                {
+                    x.from.push(p);
+                }
             }
-        }
-        let q = with.clone()
-            + "SELECT k.a,k.c,r.name,r.endpoint FROM keys k CROSS JOIN recipients r ON r.a=k.a AND r.entry=(SELECT e.id FROM entries e WHERE e.a=k.a AND e.conversation=k.c AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='sent') ORDER BY date_ms DESC,id DESC LIMIT 1) AND r.role IN ('to','cc') ORDER BY k.a,k.c,r.role DESC,r.ordinal";
-        for r in self
-            .db
-            .prepare_cached(&q)?
-            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
-                Ok(((r.get(0)?, r.get(1)?), Person { name: r.get(2)?, address: r.get(3)? }))
-            })?
-        {
-            let (k, p) = r?;
-            if let Some(x) = out.get_mut(&k)
-                && x.sent_to.len() < 16
+            let q = with.clone()
+                + "SELECT k.a,k.c,r.name,r.endpoint FROM keys k CROSS JOIN recipients r ON r.a=k.a AND r.entry=(SELECT e.id FROM entries e WHERE e.a=k.a AND e.conversation=k.c ORDER BY date_ms,id LIMIT 1) AND r.role='to' AND r.ordinal=0";
+            for r in self
+                .db
+                .prepare_cached(&q)?
+                .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                    Ok((
+                        (r.get(0)?, r.get(1)?),
+                        Person {
+                            name: r.get(2)?,
+                            address: r.get(3)?,
+                        },
+                    ))
+                })?
             {
-                x.sent_to.push(p);
+                let (k, p) = r?;
+                if let Some(x) = out.get_mut(&k) {
+                    x.first_to = Some(p);
+                }
             }
-        }
-        let q = if !writes && !queued {
-            with + "SELECT DISTINCT k.a,k.c,m.box FROM keys k CROSS JOIN entries e ON(e.a,e.conversation)=(k.a,k.c) CROSS JOIN memberships m ON(m.a,m.entry)=(e.a,e.id) ORDER BY m.box"
-        } else {
-            format!(
-                "WITH keys(a,c) AS (VALUES {}), d AS MATERIALIZED(SELECT k.a,k.c,e.id FROM keys k CROSS JOIN entries e ON(e.a,e.conversation)=(k.a,k.c)), {} SELECT DISTINCT d.a,d.c,m.box FROM d CROSS JOIN edge m ON(m.a,m.entry)=(d.a,d.id) ORDER BY m.box",
-                parts.join(","),
-                scoped_edges_cte(writes, queued)
-            )
-        };
-        for r in self
-            .db
-            .prepare_cached(&q)?
-            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
-                Ok(((r.get(0)?, r.get(1)?), r.get(2)?))
-            })?
-        {
-            let (k, b) = r?;
-            if let Some(x) = out.get_mut(&k)
-                && x.boxes.len() < 256
+            let q = with.clone()
+                + &format!("SELECT k.a,k.c,r.name,r.endpoint FROM keys k CROSS JOIN recipients r ON r.a=k.a AND r.entry={} AND r.role IN ('to','cc') ORDER BY k.a,k.c,r.role DESC,r.ordinal", newest("k.a,k.c", "e.id"));
+            for r in self
+                .db
+                .prepare_cached(&q)?
+                .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                    Ok(((r.get(0)?, r.get(1)?), Person { name: r.get(2)?, address: r.get(3)? }))
+                })?
             {
-                x.boxes.push(b);
+                let (k, p) = r?;
+                if let Some(x) = out.get_mut(&k)
+                    && x.to.len() < 16
+                {
+                    x.to.push(p);
+                }
+            }
+            let q = with.clone()
+                + "SELECT k.a,k.c,r.name,r.endpoint FROM keys k CROSS JOIN recipients r ON r.a=k.a AND r.entry=(SELECT e.id FROM entries e WHERE e.a=k.a AND e.conversation=k.c AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='sent') ORDER BY date_ms DESC,id DESC LIMIT 1) AND r.role IN ('to','cc') ORDER BY k.a,k.c,r.role DESC,r.ordinal";
+            for r in self
+                .db
+                .prepare_cached(&q)?
+                .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                    Ok(((r.get(0)?, r.get(1)?), Person { name: r.get(2)?, address: r.get(3)? }))
+                })?
+            {
+                let (k, p) = r?;
+                if let Some(x) = out.get_mut(&k)
+                    && x.sent_to.len() < 16
+                {
+                    x.sent_to.push(p);
+                }
+            }
+            let q = if !writes && !queued {
+                with + "SELECT DISTINCT k.a,k.c,m.box FROM keys k CROSS JOIN entries e ON(e.a,e.conversation)=(k.a,k.c) CROSS JOIN memberships m ON(m.a,m.entry)=(e.a,e.id) ORDER BY m.box"
+            } else {
+                format!(
+                    "WITH keys(a,c) AS (VALUES {}), d AS MATERIALIZED(SELECT k.a,k.c,e.id FROM keys k CROSS JOIN entries e ON(e.a,e.conversation)=(k.a,k.c)), {} SELECT DISTINCT d.a,d.c,m.box FROM d CROSS JOIN edge m ON(m.a,m.entry)=(d.a,d.id) ORDER BY m.box",
+                    parts.join(","),
+                    scoped_edges_cte(writes, queued)
+                )
+            };
+            for r in self
+                .db
+                .prepare_cached(&q)?
+                .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                    Ok(((r.get(0)?, r.get(1)?), r.get(2)?))
+                })?
+            {
+                let (k, b) = r?;
+                if let Some(x) = out.get_mut(&k)
+                    && x.boxes.len() < 256
+                {
+                    x.boxes.push(b);
+                }
             }
         }
         let keys: Vec<(String, String)> = cards.iter().map(|(c, _)| (c.account.clone(), c.id.clone())).collect();

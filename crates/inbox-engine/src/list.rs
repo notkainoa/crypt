@@ -919,7 +919,8 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
         }
         start = found.unwrap_or(rows_total.saturating_sub(1));
     }
-    let page_limit = q.limit.clamp(1, 200);
+    let max_limit = if named == inbox_core::views::BUCKET_RECORDS { 2000 } else { 200 };
+    let page_limit = q.limit.clamp(1, max_limit);
     if by_offset.is_some() && start >= rows_total {
         start = rows_total.saturating_sub(page_limit);
     }
@@ -1445,4 +1446,234 @@ pub(crate) fn preview(
         total: section.count.total,
         members,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inbox_api::{
+        ActionKind, ActionSlot, AplosJob, DecidedBy, MailScope, PresetId, SidebarBucket,
+        SuggestedAction, SummaryEligibility, ThreadSummary, TriageState,
+    };
+    use inbox_source as s;
+    use inbox_store::triage::TriageRecord;
+    use inbox_store::{ImapAccount, Store};
+
+    #[test]
+    fn records_bucket_returns_2000_receipts_in_one_read_well_under_frame_limit() {
+        let dir = std::env::temp_dir().join(format!("inbox-list-2000-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = Store::create(&dir, None, true).expect("store");
+        st.init_credentials().expect("credentials");
+        st.init_google().expect("google");
+        st.init_outbox().expect("outbox");
+        st.init_submissions().expect("submissions");
+        st.init_attachments().expect("attachments");
+        st.init_search().expect("search");
+        st.enable_projection(0).expect("projection");
+
+        let folder = |key: &str, name: &str, role| s::Collection {
+            key: key.into(),
+            name: name.into(),
+            role,
+        };
+        let work = s::Discovery {
+            account: "work".into(),
+            name: "Work".into(),
+            source_kind: "imap".into(),
+            identity: s::Actor {
+                name: "Jordan Ellis".into(),
+                endpoint: Some("jordan@work.example".into()),
+            },
+            mark_hue: 0.5,
+            filing: s::Filing::Folders,
+            capabilities: vec![(s::Feature::Archive, s::Support::Native)],
+            stream: "main".into(),
+            collections: vec![
+                folder("work:inbox", "Inbox", s::Role::Inbox),
+                folder("work:all", "All Mail", s::Role::All),
+            ],
+            label_colors: vec![],
+        };
+        let server = ImapAccount {
+            name: "work".into(),
+            display: "Work".into(),
+            host: "imap.work.example".into(),
+            port: 993,
+            tls: "implicit".into(),
+            user: "jordan@work.example".into(),
+            ca: None,
+            credential: "none".into(),
+            file: true,
+            caps: String::new(),
+            oauth: None,
+            writes: false,
+            imap_public: false,
+            smtp_public: false,
+        };
+        st.add_imap(&server, &work).expect("account");
+
+        let now = 1_760_000_000_000_i64;
+        let long_preview = "Thank you for your order with Northwind Cloud Services. Invoice #INV-2026-99412 has been paid in full ($149.99 USD via Visa ending in 4242). Billing period covers Oct 1 through Oct 31, including compute, storage, and managed database backups. Download your itemized PDF receipt anytime from your billing portal.";
+        // 1,999 receipts on the same UTC day + 1 "Today" heading = 2,000 rows in ONE read.
+        let mut changes = Vec::with_capacity(3998);
+        for i in 0..1999usize {
+            let cid = format!("rec-{i:04}");
+            let at = now - (i as i64) * 1_000;
+            changes.push(s::Change::Conversation(s::Conversation {
+                key: cid.clone(),
+                title: format!("Receipt from Merchant {i:04} — Order #ORD-{i:06} ($149.99)"),
+                last_ms: at,
+                category: "Updates".into(),
+                team: false,
+            }));
+            changes.push(s::Change::Entry(s::Entry {
+                size_estimate: Some(18_432),
+                key: format!("{cid}-m0"),
+                conversation: cid,
+                author: s::Actor {
+                    name: format!("Merchant {i:04} Billing"),
+                    endpoint: Some(format!("billing-{i:04}@merchant.example")),
+                },
+                to: vec![s::Actor {
+                    name: "Jordan Ellis".into(),
+                    endpoint: Some("jordan@work.example".into()),
+                }],
+                cc: vec![s::Actor {
+                    name: "Finance Team".into(),
+                    endpoint: Some("finance@work.example".into()),
+                }],
+                date_ms: at,
+                preview: long_preview.to_owned(),
+                unread: i % 5 == 0,
+                starred: i % 17 == 0,
+                collections: vec!["work:inbox".into(), "work:all".into()],
+                parts: vec![],
+                quoted: None,
+                invite: None,
+            }));
+        }
+        st.ingest(
+            "work",
+            "main",
+            s::ChangePage {
+                changes,
+                end: s::PageEnd::Complete("1".into()),
+            },
+        )
+        .expect("ingest 2000 receipts");
+
+        let mut act_pay = SuggestedAction::new(
+            "pay",
+            ActionKind::PayInvoice,
+            ActionSlot::RowPrimary,
+            "Pay invoice",
+        );
+        act_pay.url = Some("https://billing.merchant.example/invoices/INV-2026-99412".into());
+        act_pay.detail = Some("Open the merchant invoice portal to pay $149.99".into());
+        let mut act_link = SuggestedAction::new(
+            "receipt",
+            ActionKind::OpenLink,
+            ActionSlot::RowSecondary,
+            "View receipt",
+        );
+        act_link.url = Some("https://billing.merchant.example/receipts/ORD-99412".into());
+
+        for i in 0..1999usize {
+            let cid = format!("rec-{i:04}");
+            let rec = TriageRecord {
+                account: "work".into(),
+                conversation: cid.clone(),
+                job: AplosJob::Record,
+                bucket: SidebarBucket::ReceiptsRecords,
+                section: None,
+                state: TriageState::Ready,
+                decided_by: DecidedBy::Decisions,
+                confidence: 0.96,
+                sure: true,
+                short_summary: Some(format!("Paid $149.99 to Merchant {i:04} for monthly cloud invoice")),
+                why: Some("Payment receipt with itemized invoice total and billing period".into()),
+                quote: Some("Invoice #INV-2026-99412 has been paid in full ($149.99 USD).".into()),
+                model: Some("test-model".into()),
+                prompt_version: crate::ai::heuristic::TRIAGE_VERSION,
+                row_actions: vec![act_pay.clone()],
+                reader_actions: vec![act_pay.clone(), act_link.clone()],
+                summary: Some(ThreadSummary {
+                    lead: format!("Receipt for $149.99 from Merchant {i:04} covering October cloud services."),
+                    bullets: vec![
+                        "Amount paid: $149.99 USD via Visa ending in 4242".into(),
+                        "Billing period: Oct 1 – Oct 31, itemized PDF available".into(),
+                    ],
+                    hero: None,
+                    facts: vec![],
+                    open_questions: vec![],
+                    settled: vec![],
+                    eligibility: SummaryEligibility::Recommended,
+                    provenance_msg_id: Some(format!("{cid}-m0")),
+                }),
+                ..TriageRecord::default()
+            };
+            st.put_thread_triage(&rec, None, now).expect("triage");
+        }
+
+        let clock = LocalClock::new(now, 0);
+        // Default layout (`PresetId::Column`): 1 heading + 1,999 receipts = 2,000 rows in ONE read.
+        let mut q = ViewQuery::new(PresetId::Column);
+        q.route.scope = MailScope::Mailbox(inbox_core::model::MailboxId::new(
+            inbox_core::views::BUCKET_RECORDS.to_owned(),
+        ));
+        q.limit = 2000;
+
+        let mut page = view(&st, &q, clock, 1, false).expect("2000-row single read");
+        assert_eq!(page.rows_total, 2000);
+        assert_eq!(page.rows.len(), 2000, "all 2,000 rows (1 heading + 1,999 receipts) must arrive in one read");
+        assert!(page.next.is_none(), "single 2,000-row read must have no continuation cursor");
+
+        // Verify chunked `page_addresses` populated senders, recipients, and triage across every chunk boundary.
+        let thread_rows: Vec<&Summary> = page
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Thread(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thread_rows.len(), 1999);
+        for idx in [0usize, 199, 200, 999, 1998] {
+            let s = thread_rows[idx];
+            assert!(!s.participants.is_empty(), "row {idx} missing participants");
+            assert!(!s.people.is_empty(), "row {idx} missing people");
+            let tri = s.triage.as_ref().expect("row triage");
+            assert!(tri.short_summary.is_some(), "row {idx} missing short_summary");
+            assert!(!tri.row_actions.is_empty(), "row {idx} missing row_actions");
+        }
+
+        // Replace the 1 heading with a 2,000th full receipt row so the JSON measurement covers
+        // 2,000 rich receipt threads with summaries, actions, and long previews.
+        page.rows[0] = page.rows[1].clone();
+        let wire_bytes = serde_json::to_vec(&Answer::View(page)).expect("serialize Answer::View");
+        eprintln!(
+            "records_bucket 2000 receipts JSON size: {} bytes ({:.2} MiB) vs FRAME_LIMIT {} bytes ({:.1} MiB)",
+            wire_bytes.len(),
+            wire_bytes.len() as f64 / (1024.0 * 1024.0),
+            inbox_api::wire::FRAME_LIMIT,
+            inbox_api::wire::FRAME_LIMIT as f64 / (1024.0 * 1024.0),
+        );
+        assert!(
+            wire_bytes.len() < inbox_api::wire::FRAME_LIMIT / 2,
+            "2,000 rich receipts JSON ({} bytes) must stay well under half of FRAME_LIMIT ({} bytes)",
+            wire_bytes.len(),
+            inbox_api::wire::FRAME_LIMIT / 2,
+        );
+
+        // Non-Receipts scopes must still clamp to 200 rows.
+        let mut live_q = ViewQuery::new(PresetId::Column);
+        live_q.route.scope = MailScope::Mailbox(inbox_core::model::MailboxId::new("@live".to_owned()));
+        live_q.limit = 2000;
+        let live_page = view(&st, &live_q, clock, 1, false).expect("live read");
+        assert_eq!(live_page.rows.len(), 200, "non-Receipts scope must stay capped at 200");
+        assert!(live_page.next.is_some());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

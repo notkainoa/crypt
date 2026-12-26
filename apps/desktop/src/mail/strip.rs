@@ -303,17 +303,13 @@ impl Mail {
     /// Visible category tabs for Receipts & Records (`All` plus non-empty categories in canonical
     /// order), derived from the records currently held by `self.list`.
     pub fn visible_receipts_filters(&self) -> Vec<receipts_view::ReceiptFilter> {
-        let summaries = receipts_view::summaries_from_mail(self);
-        let view = receipts_view::ReceiptsView::build(&summaries, &self.receipts, self.clock());
-        view.category_counts.visible_filters()
+        self.receipts_snapshot().view.category_counts.visible_filters()
     }
 
     /// Effective active category filter for Receipts & Records, falling back to `All` whenever
     /// the stored filter currently has zero matching records.
     pub fn effective_receipts_filter(&self) -> receipts_view::ReceiptFilter {
-        let summaries = receipts_view::summaries_from_mail(self);
-        let view = receipts_view::ReceiptsView::build(&summaries, &self.receipts, self.clock());
-        view.effective_filter
+        self.receipts_snapshot().view.effective_filter
     }
 
     /// Resets `self.receipts.filter` back to `All` when the currently selected category has zero
@@ -322,9 +318,8 @@ impl Mail {
         if self.receipts.filter == receipts_view::ReceiptFilter::All {
             return;
         }
-        let summaries = receipts_view::summaries_from_mail(self);
-        let view = receipts_view::ReceiptsView::build(&summaries, &self.receipts, self.clock());
-        self.receipts_show(|r| r.reconcile_filter(view.category_counts));
+        let counts = self.receipts_snapshot().view.category_counts;
+        self.receipts_show(|r| r.reconcile_filter(counts));
     }
 
     /// Tab and Shift-Tab: the tab before or after, round the ends.

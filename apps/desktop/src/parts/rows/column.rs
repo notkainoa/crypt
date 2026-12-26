@@ -507,7 +507,19 @@ fn subject_clearly_overflows(subject: &str, sz: f32, need_room: f32) -> bool {
 }
 
 pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, state: RowState) -> El {
-    thread_row_marked::<S>(k, mail, t, look, state, Marks::default())
+    thread_row_marked_amount::<S>(k, mail, t, look, state, Marks::default(), None)
+}
+
+/// A conversation's row with an optional right-aligned tabular receipt amount (Receipts & Records).
+pub fn thread_row_with_amount<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    t: &Summary,
+    look: RowLook,
+    state: RowState,
+    receipt_amount: Option<&str>,
+) -> El {
+    thread_row_marked_amount::<S>(k, mail, t, look, state, Marks::default(), receipt_amount)
 }
 
 /// Where a search result is marked: the engine's match ranges, per field.
@@ -559,6 +571,18 @@ fn unseen(t: &Summary, found: &Marks, sent: bool) -> Option<Unseen> {
 
 /// A conversation's row with search's matched words marked.
 pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, state: RowState, found: Marks) -> El {
+    thread_row_marked_amount::<S>(k, mail, t, look, state, found, None)
+}
+
+fn thread_row_marked_amount<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    t: &Summary,
+    look: RowLook,
+    state: RowState,
+    found: Marks,
+    receipt_amount: Option<&str>,
+) -> El {
     // Sent counts nothing as unread (W6).
     let unread = t.facts.unread && !mail.in_sent();
     let tone = super::row_tone(k, unread);
@@ -625,8 +649,9 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
     let base_plan = action_pill::plan(mail, t, look, searching).for_state(state);
 
     let (el_out, final_plan) = if look.narrow {
+        let amount_reserve = super::receipt_amount_reserve(receipt_amount, unread, 64.0);
         let narrow_room = (f::width() - super::row_text_x(look.density, true, look.avatars) - f::end()).max(0.0);
-        let plan = base_plan.fit(look, narrow_room);
+        let plan = base_plan.fit(look, (narrow_room - amount_reserve).max(0.0));
         let m_el = marks_with_triage::<S>(k, mail, t, plan.has_sign_in(), true);
         let top = row()
             .key("top")
@@ -637,11 +662,12 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
             .a11y_hidden()
             .child(sender(k, t, found, mail.in_sent(), account.as_deref(), initial.as_deref(), tone).grow(1.0).shrink())
             .child(row().gap(10.0).center_y().children(word.clone().map(|w| text(w).key("account-word").font(ty::META).color(tone.meta_color).a11y_hidden())).children(m_el).child(row().key("meta").w(TIME).justify_end().child(time(mail, t, !searching, tone))));
-        let words_room = narrow_room - plan.reserve(look) - super::split_row::warning_room(t);
+        let words_room = narrow_room - plan.reserve(look) - amount_reserve - super::split_row::warning_room(t);
         let line = match lead {
             Lead::Summary(ai_raw) => {
-                let shown = clean_preview(super::cap_chars(ai_raw, 320)).into_owned();
-                let tail_subj = (!subject.is_empty() && super::subject_adds_context(&subject, &shown)).then(|| after(&shown, &subject));
+                let shown = super::strip_repeated_receipt_amount(&clean_preview(super::cap_chars(ai_raw, 320)), receipt_amount);
+                let tail_src = super::strip_repeated_receipt_amount(&subject, receipt_amount);
+                let tail_subj = (!tail_src.is_empty() && super::subject_adds_context(&tail_src, &shown)).then(|| after(&shown, &tail_src));
                 let mut lead_t = text(shown).key("subject").font(subject_font).color(tone.lead_color).help_when_truncated(ai_raw.to_owned());
                 lead_t = if tail_subj.is_some() { lead_t.truncate().shrink().min_w(0.0) } else { lead_t.truncate().grow(1.0).shrink().min_w(0.0) };
                 row()
@@ -656,20 +682,24 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                     .children(tail_subj.map(|s| text(s).key("snippet").font(subject_font).color(tone.tail_color).truncate().grow(1.0).shrink().min_w(0.0)))
             }
             Lead::Subject { summary: Some(ai_raw) } => {
-                let shown = clean_preview(super::cap_chars(ai_raw, 320)).into_owned();
+                let shown = super::strip_repeated_receipt_amount(&clean_preview(super::cap_chars(ai_raw, 320)), receipt_amount);
+                let subj = super::strip_repeated_receipt_amount(&subject, receipt_amount);
                 let line = row().key("line").grow(1.0).min_w(0.0).clip_rounded(0.0).gap(SNIPPET_GAP).center_y().a11y_hidden();
                 let said = (!shown.is_empty()).then(|| text(shown).key("snippet").font(subject_font).color(tone.tail_color).help_when_truncated(ai_raw.to_owned()).truncate().shrink().min_w(0.0));
-                super::split_row::subject_first(line, &subject, text(subject.clone()).key("subject").font(subject_font).color(tone.lead_color).truncate().shrink().min_w(0.0), said, words_room)
+                super::split_row::subject_first(line, &subj, text(subj.clone()).key("subject").font(subject_font).color(tone.lead_color).truncate().shrink().min_w(0.0), said, words_room)
             }
             Lead::Subject { summary: None } => {
+                let subj = super::strip_repeated_receipt_amount(&subject, receipt_amount);
+                let prev = super::strip_repeated_receipt_amount(&preview, receipt_amount);
                 let line = row().key("line").grow(1.0).min_w(0.0).clip_rounded(0.0).gap(SNIPPET_GAP).center_y().a11y_hidden();
-                let said = (!preview.is_empty()).then(|| text(preview).key("snippet").font(subject_font).color(tone.tail_color).spans(preview_marks).truncate().shrink().min_w(0.0));
-                super::split_row::subject_first(line, &subject, text(subject.clone()).key("subject").font(subject_font).color(tone.lead_color).spans(subject_marks).truncate().shrink().min_w(0.0), said, words_room)
+                let said = (!prev.is_empty()).then(|| text(prev).key("snippet").font(subject_font).color(tone.tail_color).spans(preview_marks).truncate().shrink().min_w(0.0));
+                super::split_row::subject_first(line, &subj, text(subj.clone()).key("subject").font(subject_font).color(tone.lead_color).spans(subject_marks).truncate().shrink().min_w(0.0), said, words_room)
             }
         };
         let line = super::split_row::with_warning(k, t, line);
         let pills = action_pill::cluster::<S>(k, t, look, state, &plan);
-        let bottom = row().key("bottom").w_full().h(22.0).gap(8.0).center_y().child(line).children(pills);
+        let amount_el = super::receipt_amount_cell(receipt_amount, unread, tone, 64.0).map(|a| a.ml(4.0));
+        let bottom = row().key("bottom").w_full().h(22.0).gap(8.0).center_y().child(line).children(pills).children(amount_el);
         let text_col = col().key("text").grow(1.0).min_w(0.0).gap(2.0).child(top).child(bottom);
         let picked = mail.is_picked(&t.key);
         let picking = mail.picking() || picked;
@@ -694,7 +724,8 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
         let word_w = word.as_deref().map_or(0.0, |w| rune::text::measure(w, &[], ty::META, None).0 + 12.0);
         let word_el = word.map(|w| text(w).key("account-word").font(ty::META).color(tone.meta_color).a11y_hidden());
         let m_el = marks_with_triage::<S>(k, mail, t, base_plan.has_sign_in(), false);
-        let room_before_pills = one_line_room_for(look.avatars) - word_w - if m_el.is_some() { 76.0 } else { 0.0 };
+        let amount_reserve = super::receipt_amount_reserve(receipt_amount, unread, 76.0);
+        let room_before_pills = one_line_room_for(look.avatars) - word_w - amount_reserve - if m_el.is_some() { 76.0 } else { 0.0 };
         let plan = base_plan.fit(look, room_before_pills);
         let pills_w = plan.reserve(look);
         let room = room_before_pills - pills_w - super::split_row::warning_room(t);
@@ -715,9 +746,10 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
         };
         let line = match lead {
             Lead::Summary(ai_raw) => {
-                let shown = clean_preview(super::cap_chars(ai_raw, 320)).into_owned();
-                let show_tail = !subject.is_empty() && super::subject_adds_context(&subject, &shown) && tail_fits(&shown, 8.0);
-                let tail = after(&shown, &subject);
+                let shown = super::strip_repeated_receipt_amount(&clean_preview(super::cap_chars(ai_raw, 320)), receipt_amount);
+                let tail_src = super::strip_repeated_receipt_amount(&subject, receipt_amount);
+                let show_tail = !tail_src.is_empty() && super::subject_adds_context(&tail_src, &shown) && tail_fits(&shown, 8.0);
+                let tail = after(&shown, &tail_src);
                 let mut lead_t = text(shown).key("subject").font(subject_font).color(tone.lead_color).help_when_truncated(ai_raw.to_owned()).truncate().shrink().min_w(0.0);
                 if !show_tail {
                     lead_t = lead_t.grow(1.0);
@@ -733,8 +765,9 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                     .children(show_tail.then(|| text(tail.clone()).key("snippet").font(subject_font).color(tone.tail_color).truncate().grow(1.0).shrink().min_w(0.0)))
             }
             Lead::Subject { summary: Some(ai_raw) } => {
-                let shown = clean_preview(super::cap_chars(ai_raw, 320)).into_owned();
-                let show_tail = tail_fits(&subject, SNIPPET_GAP);
+                let shown = super::strip_repeated_receipt_amount(&clean_preview(super::cap_chars(ai_raw, 320)), receipt_amount);
+                let subj = super::strip_repeated_receipt_amount(&subject, receipt_amount);
+                let show_tail = tail_fits(&subj, SNIPPET_GAP);
                 row()
                     .key("line")
                     .grow(1.0)
@@ -742,11 +775,13 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                     .clip_rounded(0.0)
                     .gap(SNIPPET_GAP)
                     .center_y()
-                    .child(text(subject).key("subject").font(subject_font).color(tone.lead_color).truncate().shrink().min_w(0.0))
+                    .child(text(subj).key("subject").font(subject_font).color(tone.lead_color).truncate().shrink().min_w(0.0))
                     .children(show_tail.then(|| text(shown).key("snippet").font(subject_font).color(tone.tail_color).help_when_truncated(ai_raw.to_owned()).truncate().grow(1.0).shrink().min_w(0.0)))
             }
             Lead::Subject { summary: None } => {
-                let show_tail = tail_fits(&subject, SNIPPET_GAP);
+                let subj = super::strip_repeated_receipt_amount(&subject, receipt_amount);
+                let prev = super::strip_repeated_receipt_amount(&preview, receipt_amount);
+                let show_tail = tail_fits(&subj, SNIPPET_GAP);
                 row()
                     .key("line")
                     .grow(1.0)
@@ -754,8 +789,8 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                     .clip_rounded(0.0)
                     .gap(SNIPPET_GAP)
                     .center_y()
-                    .child(text(subject).key("subject").font(subject_font).color(tone.lead_color).spans(subject_marks).truncate().shrink().min_w(0.0))
-                    .children(show_tail.then(|| text(preview).key("snippet").font(subject_font).color(tone.tail_color).spans(preview_marks).truncate().grow(1.0).shrink().min_w(0.0)))
+                    .child(text(subj).key("subject").font(subject_font).color(tone.lead_color).spans(subject_marks).truncate().shrink().min_w(0.0))
+                    .children(show_tail.then(|| text(prev).key("snippet").font(subject_font).color(tone.tail_color).spans(preview_marks).truncate().grow(1.0).shrink().min_w(0.0)))
             }
         };
         let line = super::split_row::with_warning(k, t, line);
@@ -779,17 +814,21 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
         // revealed suggested pills) and fixed time column as siblings AFTER `content.a11y_hidden()`,
         // outside `line`'s `clip_rounded(0.0)` so pill keycap shadows and hit areas stay clean.
         let pills_el = action_pill::cluster::<S>(k, t, look, state, &plan);
-        let time_gap = if pills_el.is_some() { action_pill::CLUSTER_GAP } else { 16.0 };
-        let mut after: Vec<El> = Vec::with_capacity(2);
+        let amount_el = super::receipt_amount_cell(receipt_amount, unread, tone, 76.0);
+        let time_gap = if pills_el.is_some() || amount_el.is_some() { action_pill::CLUSTER_GAP } else { 16.0 };
+        let mut after: Vec<El> = Vec::with_capacity(3);
         if let Some(p) = pills_el {
             after.push(p.ml(action_pill::CLUSTER_GAP));
+        }
+        if let Some(a) = amount_el {
+            after.push(a.ml(12.0));
         }
         after.push(time_column(mail, t, !searching, tone).ml(time_gap).a11y_hidden());
         (frame(k, height, state, content, after), plan)
     };
     el_out
         .role("option")
-        .label(action_pill::spoken_label(thread_label(mail, t, look.marks), &final_plan))
+        .label(action_pill::spoken_label(super::with_spoken_amount(thread_label(mail, t, look.marks), receipt_amount), &final_plan))
         .description(super::description_of(mail, t, searching))
 }
 

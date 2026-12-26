@@ -72,6 +72,151 @@ pub struct RowTone {
     pub avatar_opacity: f32,
 }
 
+/// Tabular numeral font for right-aligned receipt amounts (uses theme ink tokens only).
+pub(super) fn receipt_amount_font(unread: bool) -> rune::TextStyle {
+    rune::TextStyle::new(13.5, if unread { 600.0 } else { 520.0 })
+        .lh(18.0)
+        .features("'tnum' 1")
+}
+
+/// Horizontal room reserved for a right-aligned receipt amount plus its leading gap.
+pub(super) fn receipt_amount_reserve(amount: Option<&str>, unread: bool, min_col: f32) -> f32 {
+    let Some(s) = amount else { return 0.0 };
+    let w = rune::text::measure(s, &[], receipt_amount_font(unread), None).0.ceil();
+    w.max(min_col) + 12.0
+}
+
+/// Right-aligned tabular monetary amount cell for Receipts & Records rows. Returns `None` when
+/// Aplos is not sure of an amount (`amount == None`), never guessing or showing a placeholder.
+pub(super) fn receipt_amount_cell(amount: Option<&str>, unread: bool, tone: RowTone, min_col: f32) -> Option<El> {
+    let s = amount?;
+    let font = receipt_amount_font(unread);
+    let w = rune::text::measure(s, &[], font, None).0.ceil().max(min_col);
+    Some(
+        row()
+            .key("receipt-amount")
+            .w(w)
+            .min_w(w)
+            .justify_end()
+            .center_y()
+            .a11y_hidden()
+            .child(text(s.to_owned()).font(font).color(tone.sender_color)),
+    )
+}
+
+/// Appends a receipt's formatted amount to a row's spoken label only when not already spoken
+/// (deduped by parsed currency + magnitude so reformatted amounts like `"1.234,56 €"` vs
+/// `"€1,234.56"`, `"$40"` vs `"$40.00"`, or `"£18.50"` vs `"-£18.50"` are never spoken twice).
+pub(super) fn with_spoken_amount(mut label: String, amount: Option<&str>) -> String {
+    let Some(amt) = amount.filter(|a| !a.is_empty()) else {
+        return label;
+    };
+    let already_spoken = if let Some(target) = crate::mail::receipts_view::parse_amount(amt) {
+        crate::mail::receipts_view::parse_amounts_in_text(&label).into_iter().any(|(m, _)| {
+            m.currency == target.currency && m.minor_units.abs() == target.minor_units.abs()
+        }) || label.contains(amt)
+    } else {
+        label.contains(amt)
+    };
+    if !already_spoken {
+        label.push_str(", ");
+        label.push_str(amt);
+    }
+    label
+}
+
+/// Removes a redundant repetition of `amount_display` (including reformatted equivalents of the
+/// same currency + magnitude) from a receipt row's displayed sentence once that amount stands in
+/// the right-aligned spend column, cleaning up orphaned punctuation like `": ."` -> `"."`.
+/// Falls back to the original `text` if stripping would leave nothing meaningful.
+pub(super) fn strip_repeated_receipt_amount(text: &str, amount_display: Option<&str>) -> String {
+    let Some(amt) = amount_display.filter(|a| !a.is_empty()) else {
+        return text.to_owned();
+    };
+    let target = crate::mail::receipts_view::parse_amount(amt);
+    let mut s = text.to_owned();
+    let mut changed = false;
+
+    if s.contains(amt) {
+        for pat in [
+            format!(": {amt} paid."),
+            format!(": {amt} paid"),
+            format!(" ({amt} paid)"),
+            format!(" ({amt})"),
+            format!("Paid {amt} to "),
+            format!("paid {amt} to "),
+            format!(" for {amt}"),
+            format!(" of {amt}"),
+        ] {
+            if s.contains(&pat) {
+                s = s.replace(&pat, "");
+                changed = true;
+            }
+        }
+        let colon_space = format!(": {amt} ");
+        if s.contains(&colon_space) {
+            s = s.replace(&colon_space, ": ");
+            changed = true;
+        }
+        if s.contains(amt) {
+            s = s.replace(amt, "");
+            changed = true;
+        }
+    }
+
+    // Also strip any differently formatted mention of the exact same `(currency, magnitude)`
+    // (e.g. `"$40"` when `amt` is `"$40.00"`, or `"1.234,56 €"` when `amt` is `"€1,234.56"`).
+    if let Some(ref want) = target {
+        let spans: Vec<(usize, usize)> = crate::mail::receipts_view::scan_amount_spans(&s)
+            .into_iter()
+            .filter(|&(start, end)| {
+                crate::mail::receipts_view::parse_amount(s[start..end].trim()).is_some_and(|m| {
+                    m.currency == want.currency && m.minor_units.abs() == want.minor_units.abs()
+                })
+            })
+            .collect();
+        if !spans.is_empty() {
+            for (start, end) in spans.into_iter().rev() {
+                s.replace_range(start..end, "");
+            }
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return text.to_owned();
+    }
+
+    let mut cleaned = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    loop {
+        let next = cleaned
+            .replace(": .", ".")
+            .replace(":.", ".")
+            .replace(": ,", ",")
+            .replace(":,", ",")
+            .replace("- .", ".")
+            .replace("— .", ".")
+            .replace("· .", ".")
+            .replace(" .", ".")
+            .replace(" ,", ",")
+            .replace(" ;", ";")
+            .replace(" ()", "")
+            .replace("()", "");
+        if next == cleaned {
+            break;
+        }
+        cleaned = next;
+    }
+    let trimmed = cleaned
+        .trim_end_matches(|c: char| matches!(c, ':' | '-' | '—' | '·' | ','))
+        .trim();
+    if !trimmed.chars().any(char::is_alphanumeric) {
+        text.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Computes the unread or read visual hierarchy for a conversation row.
 pub fn row_tone(k: &Kit, unread: bool) -> RowTone {
     let i = theme::ink(k.dark);
@@ -1081,6 +1226,166 @@ mod tests {
                 read_row.label.as_deref().is_some_and(|l| !l.contains("unread")),
                 "read row must not claim 'unread' in accessibility label: {:?}",
                 read_row.label
+            );
+        }
+    }
+
+    #[test]
+    fn receipts_rows_never_contradict_and_dedupe_repeated_amounts() {
+        use crate::mail::receipts_view::{AmountContext, MoneyAmount, reconcile_visible_amount};
+        let ctx = AmountContext { ai_row_summaries: true, sorts_new_mail: true, ..AmountContext::default() };
+
+        // Contradiction guard: visible row text says £9.50 while candidate total is £12.60 -> None!
+        let conflict = summary_with_treatment(
+            inbox_api::Treatment::Hidden,
+            Some("Harbor Coffee Co. receipt (Order 75707): £9.50 paid."),
+        );
+        let gbp_1260 = MoneyAmount::new("GBP", 1260, false);
+        assert_eq!(reconcile_visible_amount(&conflict, gbp_1260.clone(), &ctx), None);
+
+        // Subject tail contradiction on Lead::Summary row: short_summary has no amount, visible
+        // subject tail names £9.50 while candidate is £12.60 -> None!
+        let mut tail_conflict = summary_with_treatment(
+            inbox_api::Treatment::Hidden,
+            Some("Harbor Coffee order #75707 confirmed"),
+        );
+        tail_conflict.facts.subject = "Your receipt for £9.50".into();
+        assert_eq!(reconcile_visible_amount(&tail_conflict, gbp_1260, &ctx), None);
+
+        // Matching amount: keep amount AND strip redundant price cleanly (no orphaned `: .`).
+        let tandem = summary_with_treatment(
+            inbox_api::Treatment::Hidden,
+            Some("Tandem Rides receipt (Order 93185): £1.50 paid."),
+        );
+        let gbp_150 = MoneyAmount::new("GBP", 150, false);
+        assert_eq!(
+            reconcile_visible_amount(&tandem, gbp_150, &ctx).map(|a| a.format_display()).as_deref(),
+            Some("£1.50")
+        );
+        assert_eq!(
+            strip_repeated_receipt_amount("Tandem Rides receipt (Order 93185): £1.50 paid.", Some("£1.50")),
+            "Tandem Rides receipt (Order 93185)"
+        );
+        assert_eq!(
+            strip_repeated_receipt_amount("Order total: $42.50.", Some("$42.50")),
+            "Order total."
+        );
+        assert_eq!(
+            strip_repeated_receipt_amount("Your receipt for £9.50", Some("£9.50")),
+            "Your receipt"
+        );
+        assert_eq!(
+            strip_repeated_receipt_amount("Lumen Energy statement: £96.21 collected by direct debit.", Some("£96.21")),
+            "Lumen Energy statement: collected by direct debit."
+        );
+        assert_eq!(
+            strip_repeated_receipt_amount("Paid $219.00 to Harbor Coffee & Gear (#HC-40918) — kettle & beans.", Some("$219.00")),
+            "Harbor Coffee & Gear (#HC-40918) — kettle & beans."
+        );
+
+        // Foreign formats, punctuation, and sign mismatches via shared scan_amount_spans parser.
+        let eur_space = summary_with_treatment(inbox_api::Treatment::Hidden, Some("Total: 1 234,56 €"));
+        assert_eq!(
+            reconcile_visible_amount(&eur_space, MoneyAmount::new("EUR", 123_456, false), &ctx)
+                .map(|a| a.format_display())
+                .as_deref(),
+            Some("€1,234.56")
+        );
+        assert_eq!(reconcile_visible_amount(&eur_space, MoneyAmount::new("EUR", 23_456, false), &ctx), None);
+
+        let chf_space = summary_with_treatment(inbox_api::Treatment::Hidden, Some("CHF 1 250.00 paid"));
+        assert_eq!(reconcile_visible_amount(&chf_space, MoneyAmount::new("CHF", 100, false), &ctx), None);
+        let fr_row = summary_with_treatment(inbox_api::Treatment::Hidden, Some("Fr. 12.00 paid"));
+        assert_eq!(reconcile_visible_amount(&fr_row, MoneyAmount::new("CHF", 4_800, false), &ctx), None);
+        let emdash = summary_with_treatment(inbox_api::Treatment::Hidden, Some("£9.50—paid"));
+        assert_eq!(reconcile_visible_amount(&emdash, MoneyAmount::new("GBP", 1_260, false), &ctx), None);
+        let per_mo = summary_with_treatment(inbox_api::Treatment::Hidden, Some("Plan $9.50/mo"));
+        assert_eq!(reconcile_visible_amount(&per_mo, MoneyAmount::new("USD", 1_900, false), &ctx), None);
+
+        // Opposite sign / charge-vs-refund polarity mismatches.
+        let store_credit = summary_with_treatment(inbox_api::Treatment::Hidden, Some("Store credit: -$18.50"));
+        assert_eq!(reconcile_visible_amount(&store_credit, MoneyAmount::new("USD", 1_850, false), &ctx), None);
+        let invoice_due = summary_with_treatment(inbox_api::Treatment::Hidden, Some("Invoice #44: $18.50 due"));
+        assert_eq!(reconcile_visible_amount(&invoice_due, MoneyAmount::new("USD", 1_850, true), &ctx), None);
+        let no_refund = summary_with_treatment(inbox_api::Treatment::Hidden, Some("No refund. Total charged $40.00"));
+        assert_eq!(
+            reconcile_visible_amount(&no_refund, MoneyAmount::new("USD", 4_000, false), &ctx)
+                .map(|a| a.format_display())
+                .as_deref(),
+            Some("$40.00")
+        );
+
+        // VoiceOver dedupe: reformatted mentions of the same currency + magnitude are spoken once.
+        assert_eq!(with_spoken_amount("Order 1.234,56 €".into(), Some("€1,234.56")), "Order 1.234,56 €");
+        assert_eq!(with_spoken_amount("Receipt $40".into(), Some("$40.00")), "Receipt $40");
+        assert_eq!(with_spoken_amount("Receipt ¥12800".into(), Some("¥12,800")), "Receipt ¥12800");
+        assert_eq!(with_spoken_amount("Refund £18.50".into(), Some("-£18.50")), "Refund £18.50");
+        assert_eq!(with_spoken_amount("Kiln Hardware order #4019".into(), Some("$42.50")), "Kiln Hardware order #4019, $42.50");
+    }
+
+    #[test]
+    fn receipts_rows_show_sure_amounts_right_aligned_and_hide_unsure_ones() {
+        use rune::{Cx, Env, Runtime};
+
+        struct Case {
+            width: f32,
+            narrow: bool,
+            split: bool,
+            amount: Option<&'static str>,
+        }
+
+        fn view(c: &Case, _: &mut Cx<Case>) -> El {
+            theme::frame::set_width(c.width);
+            split_row::set_pane_width(c.width);
+            let k = Kit::neutral(true);
+            let mail = crate::mail::Mail::new(
+                inbox_core::Settings::default(),
+                inbox_core::LocalClock::new(1_700_000_060_000, 0),
+                &std::collections::HashMap::new(),
+            );
+            let mut s = summary_with_treatment(inbox_api::Treatment::Full, None);
+            s.facts.sender = "Wolfeschlegelsteinhausenbergerdorff Hardware & Supplies Co.".into();
+            s.participants = s.facts.sender.clone();
+            s.people[0].name = s.facts.sender.clone();
+            s.facts.subject = "Order confirmation and itemized invoice for winter workshop materials".into();
+            s.facts.preview = "Thank you for your order.".into();
+            let look = RowLook {
+                layout: crate::layout::Layout::Column,
+                density: Density::Default,
+                template: RowTemplate::OneLine,
+                marks: false,
+                headings: true,
+                narrow: c.narrow,
+                needs: false,
+                split: c.split,
+                avatars: false,
+            };
+            let row_el = if c.split {
+                split_row::thread_row_with_amount::<crate::app::App>(&k, &mail, &s, look, RowState::Rest, false, c.amount)
+            } else {
+                column::thread_row_with_amount::<crate::app::App>(&k, &mail, &s, look, RowState::Rest, c.amount)
+            };
+            rune::col().w_full().child(row_el.key("rec-row"))
+        }
+
+        for (width, narrow, split) in [(1180.0, false, false), (1180.0, true, false), (520.0, true, false), (340.0, true, true)] {
+            for amt in ["£9.50", "$412.50", "CHF 1,240.00"] {
+                let mut rt = Runtime::new(Case { width, narrow, split, amount: Some(amt) }, view, (width, 80.0), Env::new(true, 1.0));
+                rt.frame(0.0);
+                let els = rt.elements();
+                let cell = els.iter().find(|e| e.key.as_deref() == Some("receipt-amount")).expect("sure amount must render");
+                let expected_w = rune::text::measure(amt, &[], receipt_amount_font(true), None).0.ceil();
+                assert!(cell.rect[2] + 0.5 >= expected_w, "amount {amt} must not truncate at width {width}: rect={:?}", cell.rect);
+                assert!(cell.rect[0] + cell.rect[2] <= width + 0.5, "amount {amt} must stay inside viewport {width}: rect={:?}", cell.rect);
+                let row_el = els.iter().find(|e| e.key.as_deref() == Some("rec-row")).expect("rec-row");
+                assert!(row_el.label.as_deref().is_some_and(|l| l.contains(amt)), "VoiceOver label should announce amount {amt}: {:?}", row_el.label);
+            }
+
+            let mut rt = Runtime::new(Case { width, narrow, split, amount: None }, view, (width, 80.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            assert!(
+                rt.elements().iter().all(|e| e.key.as_deref() != Some("receipt-amount")),
+                "uncertain amount (None) must render zero receipt-amount cell at width {width}"
             );
         }
     }

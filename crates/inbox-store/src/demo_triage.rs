@@ -2294,7 +2294,7 @@ fn build_human_script(conv: &ConvInfo, day: &LocalClock) -> Option<TriageRecord>
 fn build_receipt(conv: &ConvInfo) -> TriageRecord {
     let (merchant, _) = conv.external_sender();
     let preview = conv.newest_preview();
-    let amount = extract_currency_token(preview);
+    let amount = extract_total_currency_token(preview).or_else(|| extract_currency_token(&conv.title));
     let order = extract_order_token(&conv.title).or_else(|| extract_order_token(preview));
 
     let short = match (&amount, &order) {
@@ -2661,6 +2661,46 @@ fn clean_preview_lead_or(preview: &str, subject: &str) -> String {
         .or_else(|| trimmed.strip_prefix("Good morning. "))
         .unwrap_or(trimmed);
     s.to_owned()
+}
+
+/// Prefers the currency token immediately following `"Total"` / `"total is"` (never `"Subtotal"`)
+/// so multi-item demo receipts summarize their actual total instead of line item 1; falls back to
+/// `extract_currency_token` only when `text` names a single currency amount.
+fn extract_total_currency_token(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut from = 0;
+    let mut last_total: Option<String> = None;
+    while let Some(pos) = lower[from..].find("total") {
+        let at = from + pos;
+        from = at + 5;
+        let before_ok = at == 0
+            || (!lower[..at].ends_with("sub")
+                && !lower[..at].ends_with("sub-")
+                && lower[..at].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric()));
+        let after_ok = lower[from..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            if let Some(tok) = extract_currency_token(&text[from..]) {
+                last_total = Some(tok);
+            }
+        }
+    }
+    if last_total.is_some() {
+        return last_total;
+    }
+    let all: Vec<String> = text
+        .split_whitespace()
+        .filter_map(|tok| {
+            let clean = tok.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '(' | ')' | '!'));
+            ((clean.starts_with('$') || clean.starts_with('£') || clean.starts_with('€') || clean.starts_with('¥'))
+                && clean.chars().any(|c| c.is_ascii_digit()))
+            .then(|| clean.to_owned())
+        })
+        .collect();
+    if all.len() == 1 {
+        all.into_iter().next()
+    } else {
+        None
+    }
 }
 
 fn extract_currency_token(text: &str) -> Option<String> {

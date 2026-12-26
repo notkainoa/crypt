@@ -78,6 +78,8 @@ mod undo_moves;
 #[cfg(test)]
 mod rows_spoken;
 #[cfg(test)]
+mod receipts_virtual_tests;
+#[cfg(test)]
 mod no_nudges;
 #[cfg(test)]
 mod not_remove;
@@ -260,6 +262,10 @@ pub struct App {
     stick_until: f64,
     /// A restored place's scroll, applied once its list has rows.
     restore_scroll: Option<f32>,
+    /// Waiting for `visible_rows` / `receipts_visible_rows` after `restore_scroll` applied
+    /// `scroll_to_instant`, so `rest_cursor()` lands in sight rather than on row 0; expires
+    /// after a brief deadline if the reported range did not change.
+    restore_scroll_wait: Option<f64>,
     /// A restored place's cursor whose row isn't here yet (further down, or gone), and until when
     /// it's waited for.
     restore_cursor: Option<(crate::mail::Item, Instant)>,
@@ -610,6 +616,7 @@ impl App {
             top_until: f64::NEG_INFINITY,
             stick_until: f64::NEG_INFINITY,
             restore_scroll: None,
+            restore_scroll_wait: None,
             restore_cursor: None,
             rested: None,
             when_read: None,
@@ -993,7 +1000,19 @@ impl App {
 
     /// The cursor always has a place: a list that comes up with none puts it on the first
     /// row, so the first key acts and the reader has something to preview. Returns that row.
+    /// Scrolls the active list (regular mailbox or virtualized Receipts & Records) so `key` is in view.
+    fn reveal_list_row(&self, key: &str, tx: &mut Tx) {
+        if let Some(row) = self.mail.receipt_row(key) {
+            tx.scroll_into_view(format!("{}/{row}", list::receipts_rows_key(&self.mail)));
+        } else {
+            tx.scroll_into_view(format!("{}/{key}", list::rows_key(&self.mail)));
+        }
+    }
+
     fn rest_cursor(&mut self) -> Option<String> {
+        if self.restore_scroll.is_some() || self.restore_scroll_wait.is_some() || self.restore_cursor.is_some() {
+            return None;
+        }
         let m = &self.mail;
         // Drafts has its own cursor over the drafts.
         if m.cursor().is_some() || !m.list_shown() || *m.overlay() != Overlay::None || m.list().items().is_empty() || m.finder().is_some_and(|f| f.query.trim().is_empty()) || m.arriving() || (m.in_drafts() && m.finder().is_none()) {
@@ -1336,8 +1355,8 @@ impl App {
                         } else if self.mail.searching() {
                             tx.scroll_into_view(format!("{}/{key}", self.mail.found_key()));
                         } else if let Some(row) = self.mail.receipt_row(&key) {
-                            // Receipts' rows stand under their months.
-                            tx.scroll_into_view(row);
+                            // Receipts' rows live inside the virtualized receipts stack.
+                            tx.scroll_into_view(format!("{}/{row}", list::receipts_rows_key(&self.mail)));
                         } else {
                             tx.scroll_into_view(format!("{}/{key}", list::rows_key(&self.mail)));
                         }
@@ -1889,6 +1908,7 @@ impl App {
             self.send(Event::OpenDraft(id), tx);
         }
         self.restore_scroll = (p.scroll > 0.0).then_some(p.scroll);
+        self.restore_scroll_wait = None;
     }
 
     /// What waits for a conversation's messages, once they're here; not if the person has left it.
@@ -6714,6 +6734,19 @@ impl Host for App {
         }
     }
     fn send(&mut self, event: Event, tx: &mut Tx) {
+        // While a restored scroll offset is waiting for the list to report its visible range,
+        // hold list J/K moves with no cursor rather than jumping to row 0 or the end.
+        // Scheduled and local-only Drafts draw their own rows without an engine list, so never
+        // hold J/K there.
+        if matches!(event, Event::Move(_))
+            && self.mail.list_shown()
+            && !self.mail.in_scheduled()
+            && !(self.mail.in_drafts() && self.mail.finder().is_none())
+            && self.mail.cursor().is_none()
+            && (self.restore_scroll.is_some() || self.restore_scroll_wait.is_some())
+        {
+            return;
+        }
         self.mail.did(&event);
         enter::on_a_button(self, tx);
         // The coach counts the press its lesson asks for; the event goes on as it would.
@@ -6979,6 +7012,7 @@ impl Host for App {
         // INBOX_METRICS: how long an action on several picked conversations takes to apply.
         let bulk = (self.metrics.report && self.mail.picking()).then(|| (self.mail.picked().len(), format!("{event:?}"))).filter(|(_, e)| matches!(e.as_str(), "Archive" | "Delete" | "ToggleStar" | "ToggleRead"));
         let was_unified_open = self.mail.unified_chat.open;
+        let suppress_rest_reveal = matches!(event, Event::ReceiptsToggleMonth(_));
         let started = Instant::now();
         let fx = self.mail.step(event, tx.clock());
         self.run(fx, Some(tx));
@@ -7084,7 +7118,9 @@ impl Host for App {
             self.sync_html(false);
         }
         if let Some(key) = self.rest_cursor() {
-            tx.scroll_into_view(format!("{}/{key}", list::rows_key(&self.mail)));
+            if !suppress_rest_reveal {
+                self.reveal_list_row(&key, tx);
+            }
         }
         self.sync_notice();
         // A notice that just came is drawn from the next frame (notice_entering).
@@ -7124,11 +7160,14 @@ impl Host for App {
         &mut self.query
     }
     fn visible_rows(&mut self, range: std::ops::Range<usize>) {
+        self.restore_scroll_wait = None;
         self.mail.set_visible(range);
         self.pump();
     }
-    fn receipt_seen(&mut self, key: &Key, on: bool) {
-        self.mail.receipt_seen(key, on);
+    fn receipts_visible_rows(&mut self, range: std::ops::Range<usize>) {
+        self.restore_scroll_wait = None;
+        self.mail.set_receipts_visible(range);
+        self.pump();
     }
     fn mail_in_sight(&mut self, id: &str, on: bool, now: f64) {
         self.mail.mail_in_sight(id, on, now);
@@ -10010,15 +10049,27 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         tx.wake_at(tx.clock() + 1.0 / 60.0);
     }
     s.read_now(tx);
-    // A restored place's scroll, once its list has rows to scroll.
+    // A restored place's scroll, once its list has rows to scroll (and in Receipts, once all
+    // pages have landed so scrolling far down isn't clamped to page 1).
+    const RESTORE_SCROLL_WAIT: f64 = 0.25;
     if let Some(y) = s.restore_scroll
         && !s.mail.list().items().is_empty()
+        && !s.mail.receipts_loading()
     {
         s.restore_scroll = None;
         tx.scroll_to_instant(list::KEY, 0.0, y);
+        s.restore_scroll_wait = Some(tx.clock() + RESTORE_SCROLL_WAIT);
+        tx.wake_at(tx.clock() + 1.0 / 60.0);
+    }
+    if let Some(until) = s.restore_scroll_wait {
+        if tx.clock() >= until {
+            s.restore_scroll_wait = None;
+        } else {
+            tx.wake_at(until);
+        }
     }
     // And its cursor, once its row is here; not after the person has moved. One that isn't there
-    // any more: a row in sight, where the list was left.
+    // any more: a row in sight, where the list was left (wait until the restored range arrives).
     if let Some((item, until)) = s.restore_cursor.take()
         && s.mail.cursor().is_none_or(|c| s.rested.as_ref() == Some(&c))
     {
@@ -10026,6 +10077,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             s.send(Event::Point(item), tx);
         } else if Instant::now() < until {
             tx.wake_after(until - Instant::now());
+            s.restore_cursor = Some((item, until));
+        } else if s.restore_scroll_wait.is_some() {
             s.restore_cursor = Some((item, until));
         } else if list::scrolled() >= 1.0
             && let Some(row) = s.mail.middle_in_sight()
@@ -10043,7 +10096,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         }
     }
     if let Some(key) = s.rest_cursor() {
-        tx.scroll_into_view(format!("{}/{key}", list::rows_key(&s.mail)));
+        s.reveal_list_row(&key, tx);
     }
     // A new day, zone or hour setting: the list asks again, for its headings and dates.
     if s.ticker.tick(now) {

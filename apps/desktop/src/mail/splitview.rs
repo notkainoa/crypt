@@ -143,8 +143,33 @@ impl Mail {
     }
 
     /// The app puts the cursor on a list's first row, unseen, so the first key has a place to
-    /// act from: nothing is chosen by it.
+    /// act from: nothing is chosen by it. When scrolled down, rests on the first selectable row in
+    /// sight (or waits while what's in sight isn't loaded yet) instead of jumping back to row 0.
     pub fn rest_cursor(&mut self) -> Effects {
+        let retry_blocked = self.list_retry_blocked();
+        if self.visible_in_sight_unloaded(1) {
+            if !retry_blocked {
+                self.want_more = true;
+            }
+            return Vec::new();
+        }
+        let scrolled_down = if self.receipts_drawn().is_some() {
+            !self.receipts_visible.is_empty()
+        } else {
+            self.visible.start > 0
+        };
+        if scrolled_down {
+            if let Some(item) = self.item_in_sight(1) {
+                self.gap = None;
+                self.selection = Selection::Cursor(item);
+                self.cursor_unshown();
+                return Vec::new();
+            }
+            if self.missing().is_some() && !retry_blocked {
+                self.want_more = true;
+            }
+            return Vec::new();
+        }
         self.split.resting = true;
         let fx = self.step(Event::Move(1), 0.0);
         self.split.resting = false;

@@ -182,6 +182,19 @@ pub(super) fn with_warning(k: &Kit, t: &Summary, line: El) -> El {
 
 /// A conversation's row in Split view. `beside`: its conversation is the one the reader shows.
 pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, state: RowState, beside: bool) -> El {
+    thread_row_with_amount::<S>(k, mail, t, look, state, beside, None)
+}
+
+/// A Split-view conversation row with an optional right-aligned tabular receipt amount.
+pub fn thread_row_with_amount<S: Host>(
+    k: &Kit,
+    mail: &Mail,
+    t: &Summary,
+    look: RowLook,
+    state: RowState,
+    beside: bool,
+    receipt_amount: Option<&str>,
+) -> El {
     let sent = mail.in_sent();
     // Sent counts nothing as unread (W6).
     let unread = t.facts.unread && !sent;
@@ -196,8 +209,9 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
         column::clean_preview(&s[..end]).into_owned()
     };
     let height = row_height(look.density);
+    let amount_reserve = super::receipt_amount_reserve(receipt_amount, unread, 64.0);
     let room = (pane_width() - super::row_text_x(look.density, true, look.avatars) - f::end()).max(0.0);
-    let plan = action_pill::plan(mail, t, look, false).for_state(state).fit(look, room);
+    let plan = action_pill::plan(mail, t, look, false).for_state(state).fit(look, (room - amount_reserve).max(0.0));
     let lead_copy = super::lead_of(mail, t, false);
     // Its account's word where several are in view, its marks (omitting sign-in if promoted to pill),
     // then when: all of them quiet, none kept room for on a row without them.
@@ -207,10 +221,10 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
     let top = row().key("top").w_full().h(LINE).gap(10.0).center_y().a11y_hidden().child(sender(k, t, sent, tone)).child(end);
     // A summary is as wide as its words, not the line: an Arabic or Hebrew one then starts under its
     // sender, not at the row's far end.
-    let words_room = room - plan.reserve(look) - warning_room(t);
+    let words_room = room - plan.reserve(look) - amount_reserve - warning_room(t);
     let line = match lead_copy {
         Lead::Summary(ai_raw) => {
-            let shown = column::clean_preview(super::cap_chars(ai_raw, preview_chars())).into_owned();
+            let shown = super::strip_repeated_receipt_amount(&column::clean_preview(super::cap_chars(ai_raw, preview_chars())), receipt_amount);
             row()
                 .key("line")
                 .grow(1.0)
@@ -222,22 +236,26 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
                 .child(text(shown).key("subject").font(ROW_TEXT).color(tone.lead_color).help_when_truncated(ai_raw.to_owned()).truncate().shrink().min_w(0.0))
         }
         Lead::Subject { summary: Some(ai_raw) } => {
-            let shown = column::clean_preview(super::cap_chars(ai_raw, preview_chars())).into_owned();
+            let shown = super::strip_repeated_receipt_amount(&column::clean_preview(super::cap_chars(ai_raw, preview_chars())), receipt_amount);
+            let subj = super::strip_repeated_receipt_amount(&subject, receipt_amount);
             let line = row().key("line").grow(1.0).min_w(0.0).h(LINE).clip_rounded(0.0).gap(8.0).center_y().a11y_hidden();
             let said = (!shown.is_empty()).then(|| text(shown).key("snippet").font(ROW_TEXT).color(tone.tail_color).help_when_truncated(ai_raw.to_owned()).truncate().shrink().min_w(0.0));
-            subject_first(line, &subject, text(subject.clone()).key("subject").font(ROW_TEXT).color(tone.lead_color).truncate().shrink().min_w(0.0), said, words_room)
+            subject_first(line, &subj, text(subj.clone()).key("subject").font(ROW_TEXT).color(tone.lead_color).truncate().shrink().min_w(0.0), said, words_room)
         }
         Lead::Subject { summary: None } => {
+            let subj = super::strip_repeated_receipt_amount(&subject, receipt_amount);
+            let prev = super::strip_repeated_receipt_amount(&preview, receipt_amount);
             let line = row().key("line").grow(1.0).min_w(0.0).h(LINE).clip_rounded(0.0).gap(8.0).center_y().a11y_hidden();
-            let said = (!preview.is_empty()).then(|| text(preview).key("snippet").font(ROW_TEXT).color(tone.tail_color).truncate().shrink().min_w(0.0));
-            subject_first(line, &subject, text(subject.clone()).key("subject").font(ROW_TEXT).color(tone.lead_color).truncate().shrink().min_w(0.0), said, words_room)
+            let said = (!prev.is_empty()).then(|| text(prev).key("snippet").font(ROW_TEXT).color(tone.tail_color).truncate().shrink().min_w(0.0));
+            subject_first(line, &subj, text(subj.clone()).key("subject").font(ROW_TEXT).color(tone.lead_color).truncate().shrink().min_w(0.0), said, words_room)
         }
     };
     let line = with_warning(k, t, line);
     // Mount any primary action pill on line 2 as a sibling AFTER `line.a11y_hidden()`, outside
     // `line`'s `clip_rounded(0.0)` so pill shadow and hit testing stay crisp.
     let pills = action_pill::cluster::<S>(k, t, look, state, &plan);
-    let bottom = row().key("bottom").w_full().h(BOTTOM_LINE).gap(8.0).center_y().child(line).children(pills);
+    let amount_el = super::receipt_amount_cell(receipt_amount, unread, tone, 64.0).map(|a| a.ml(4.0));
+    let bottom = row().key("bottom").w_full().h(BOTTOM_LINE).gap(8.0).center_y().child(line).children(pills).children(amount_el);
     let picked = mail.is_picked(&t.key);
     let picking = mail.picking() || picked;
     let words = col().key("text").grow(1.0).min_w(0.0).gap(LINES_GAP).child(top).child(bottom);
@@ -266,6 +284,6 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
         .arrives_whole()
         .transition(crate::shell::turn::row())
         .role("option")
-        .label(action_pill::spoken_label(thread_label(mail, t, look.marks), &plan))
+        .label(action_pill::spoken_label(super::with_spoken_amount(thread_label(mail, t, look.marks), receipt_amount), &plan))
         .description(super::description_of(mail, t, false))
 }
