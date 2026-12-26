@@ -9,6 +9,7 @@
 //! To refresh the snapshot: fetch https://publicsuffix.org/list/public_suffix_list.dat into
 //! data/ and check it with the list's own tests (tests/test_psl.txt in publicsuffix/list):
 //! inboxctl psl-check FILE.
+pub mod pictures;
 pub mod statics;
 use std::collections::HashMap;
 use std::sync::OnceLock;

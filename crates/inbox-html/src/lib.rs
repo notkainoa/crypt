@@ -1055,6 +1055,7 @@ impl WorkerState {
             let written_on = (adapt.is_some() && !sender_dark && !outlook_dark).then_some([0xff, 0xff, 0xff]);
             let unseen = sanitize::unseen_and_fixed(&mut doc, page, written_on, reader_ink);
             if unseen
+                + limit_drawings(&mut doc)
                 + degrade_broken_images(&mut doc)
                 + hide_zero_height_images(&mut doc)
                 + hide_unsized_pending_images(&mut doc)
@@ -3475,6 +3476,48 @@ fn first_adjacent_name(base: &blitz_dom::BaseDocument, img_id: blitz_dom::NodeId
 /// broken/auth-gated remote URL, corrupt bytes): circular avatars become centered initials circles
 /// (from `alt`/`title` or the adjacent name beside them), non-avatar images fall back to `alt`
 /// text, and empty decorative circular shells collapse cleanly instead of leaving empty grey discs.
+/// A drawing is painted anew for each place it's shown at: past what one message may come to, the rest are treated
+/// as pictures that didn't arrive.
+fn limit_drawings(doc: &mut HtmlDocument) -> usize {
+    use blitz_dom::node::{ImageData, SpecialElementData};
+    const MOST: u64 = 2 * blitz_dom::drawings::MAX_WEIGHT;
+    let mut sum = 0;
+    let mut over = Vec::new();
+    for (id, node) in blitz_dom::BaseDocument::tree(doc).iter() {
+        let Some(el) = node.element_data().filter(|el| {
+            matches!(el.name.local, markup5ever::local_name!("img") | markup5ever::local_name!("svg"))
+        }) else {
+            continue;
+        };
+        if let SpecialElementData::Image(image) = &el.special_data
+            && let ImageData::Svg(drawing) = &**image
+        {
+            if sum + drawing.weight > MOST {
+                over.push((id, el.name.local == markup5ever::local_name!("svg")));
+            } else {
+                sum += drawing.weight;
+            }
+        }
+    }
+    for &(id, _) in &over {
+        if let Some(el) = doc.get_node_mut(id).and_then(|n| n.element_data_mut()) {
+            el.special_data = SpecialElementData::Image(Box::new(ImageData::None));
+        }
+    }
+    let svgs: Vec<_> = over.into_iter().filter_map(|(id, is_svg)| is_svg.then_some(id)).collect();
+    let mut removed = 0;
+    if !svgs.is_empty() {
+        let mut m = doc.mutate();
+        for id in svgs {
+            if m.doc.get_node(id).is_some() {
+                m.remove_and_drop_node(id);
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 fn degrade_broken_images(doc: &mut HtmlDocument) -> usize {
     use markup5ever::{QualName, local_name, ns};
     enum BrokenKind {
@@ -5550,5 +5593,83 @@ mod review_tests {
                 assert!(seen.contains("Your parcel") && !seen.contains("wire it"), "dark {dark}, {hidden}: {seen:?}");
             }
         }
+    }
+
+    #[test]
+    fn small_drawings_show_and_extra_ones_leave_their_description() {
+        let engine = HtmlEngine::new();
+        let red_pixels = |html: &str| {
+            let mut doc = engine.prepare(html.as_bytes(), &[], &PrepareOptions { scale: 1.0, ..PrepareOptions::default() }).expect("prepared");
+            doc.paint_tile(0.0, 200.0).rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 250 && p[1] < 5 && p[2] < 5).count()
+        };
+        let inline_red = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\"><rect width=\"24\" height=\"24\" fill=\"#f00\"/></svg>";
+        assert!(red_pixels(inline_red) > 400);
+        let img_red = "<img width=\"24\" height=\"24\" src=\"data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%3E%3Crect%20width='24'%20height='24'%20fill='%23f00'/%3E%3C/svg%3E\">";
+        assert!(red_pixels(img_red) > 400);
+
+        // Past the inline count limit, each extra drawing leaves its aria-label, else its own title, else nothing.
+        let mut many = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\"/></svg>".repeat(40);
+        many.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" aria-label=\"Monthly chart\"><title>Ignored</title><rect width=\"4\" height=\"4\"/></svg>");
+        many.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><title>Company seal</title><g><title>Inner</title></g><rect width=\"4\" height=\"4\"/></svg>");
+        many.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><g><title>Nested only</title></g><rect width=\"4\" height=\"4\"/></svg>");
+        let doc = engine.prepare(many.as_bytes(), &[], &PrepareOptions::default()).expect("prepared");
+        let text = doc.accessible().iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("Monthly chart"), "{text:?}");
+        assert!(!text.contains("Ignored"), "{text:?}");
+        assert!(text.contains("Company seal"), "{text:?}");
+        assert!(!text.contains("Nested only"), "{text:?}");
+    }
+
+    #[test]
+    fn drawing_text_draws_across_scripts_and_many_font_names() {
+        let engine = HtmlEngine::new();
+        let opts = PrepareOptions { scale: 1.0, ..PrepareOptions::default() };
+        let bg = opts.base_style.page_bg;
+        let ink_pixels = |svg: &str| {
+            let mut doc = engine.prepare(svg.as_bytes(), &[], &opts).expect("prepared");
+            doc.paint_tile(0.0, 220.0)
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0].abs_diff(bg[0]) > 10 || p[1].abs_diff(bg[1]) > 10 || p[2].abs_diff(bg[2]) > 10)
+                .count()
+        };
+
+        let sample = |text: &str| {
+            format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"240\" height=\"60\"><text x=\"10\" y=\"44\" font-size=\"32\" fill=\"#000\">{text}</text></svg>"
+            )
+        };
+        assert!(ink_pixels(&sample("Hello")) > 50, "ordinary text in a drawing should draw");
+        for (label, text, probe) in [
+            ("Chinese", "你好", '你'),
+            ("Arabic", "مرحبا", 'م'),
+            ("emoji", "😀", '😀'),
+        ] {
+            if blitz_dom::drawing_fonts::system_has_char(probe) {
+                assert!(ink_pixels(&sample(text)) > 20, "{label} text in a drawing should draw");
+            }
+        }
+
+        let families = [
+            "Arial", "Georgia", "Verdana", "Tahoma", "Trebuchet MS", "Times New Roman", "Courier New",
+            "Impact", "Comic Sans MS", "Palatino", "Helvetica", "Helvetica Neue", "Menlo", "Monaco",
+            "Avenir", "Futura", "Gill Sans", "Optima", "Baskerville", "Didot", "Segoe UI", "Calibri",
+            "Cambria", "Consolas", "Candara", "Corbel", "Franklin Gothic Medium", "Garamond", "serif",
+            "sans-serif", "monospace", "cursive", "fantasy", "ExampleSansA", "ExampleSansB",
+        ];
+        let mut lines = String::new();
+        for (i, family) in families.iter().enumerate() {
+            let y = 14 + (i % 10) * 18;
+            let x = 6 + (i / 10) * 55;
+            lines.push_str(&format!(
+                "<text x=\"{x}\" y=\"{y}\" font-family=\"{family}\" font-size=\"12\" fill=\"#000\">Ab</text>"
+            ));
+        }
+        let multi = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"260\" height=\"200\">{lines}</svg>"
+        );
+        assert!(ink_pixels(&multi) > 100, "drawing with many font names should draw");
     }
 }

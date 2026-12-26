@@ -6,7 +6,12 @@
 
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+
+use blitz_dom::{drawings::plain_drawing, pictures::{decode_picture, decoded_size}};
+use inbox_domain::pictures::is_raster;
+pub use inbox_domain::pictures::{MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, image_size, image_too_large, is_picture};
 
 /// An inline MIME part referenced by `cid:` from the HTML body.
 #[derive(Clone, Debug)]
@@ -47,169 +52,32 @@ pub enum RemoteContentPolicy {
     Allowed(Arc<dyn RemoteFetcher>),
 }
 
-/// The most pixels one picture may decode to (4096 × 4096, 64 MB as RGBA), and the longest side.
-/// Blitz decodes a whole picture into memory however small it is drawn, and a few kilobytes of
-/// PNG can describe 20,000 × 20,000 pixels (1.6 GB).
-pub const MAX_IMAGE_PIXELS: u64 = 4096 * 4096;
-pub const MAX_IMAGE_SIDE: u32 = 16_384;
 /// The most pixels all of one message's pictures may decode to (128 MB as RGBA).
-pub const MAX_MESSAGE_PIXELS: u64 = 2 * MAX_IMAGE_PIXELS;
+pub const MAX_MESSAGE_PIXELS: u64 = 2 * 4096 * 4096;
+/// The same for its backgrounds, which aren't shrunk.
+const MAX_BACKGROUND_PIXELS: u64 = 3 * 4096 * 4096;
+/// The most pixels of one message that are decoded at all, large pictures counted before they're shrunk:
+/// two dozen photos from a phone, and about two seconds' work.
+const MAX_DECODED_PIXELS: u64 = 18 * 4096 * 4096;
+/// What an element of a drawing counts for beside the pictures' pixels, by the memory it takes.
+const ELEMENT_PIXELS: u64 = 128;
+/// The most drawings of one message that are looked at.
+const MAX_DRAWINGS: u64 = 100;
 
-/// A raster picture's size from its header, without decoding it: PNG, GIF, JPEG, WebP, BMP, ICO
-/// and TIFF (what the decoder reads). `None` for anything else (an SVG, which is drawn at its
-/// laid-out size, or bytes no decoder takes).
-pub fn image_size(b: &[u8]) -> Option<(u32, u32)> {
-    let be16 = |i: usize| b.get(i..i + 2).map(|s| u16::from_be_bytes([s[0], s[1]]) as u32);
-    let le16 = |i: usize| b.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as u32);
-    let be32 = |i: usize| b.get(i..i + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]));
-    let le32 = |i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
-    let le24 = |i: usize| b.get(i..i + 3).map(|s| u32::from_le_bytes([s[0], s[1], s[2], 0]));
-    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Some((be32(16)?, be32(20)?));
+/// Adds to a count, unless it would pass `most`.
+fn fits(count: &Mutex<u64>, more: u64, most: u64) -> bool {
+    let mut count = count.lock().unwrap_or_else(|p| p.into_inner());
+    let fits = *count + more <= most;
+    if fits {
+        *count += more;
     }
-    if b.starts_with(b"GIF8") {
-        return Some((le16(6)?, le16(8)?));
-    }
-    if b.starts_with(b"BM") {
-        let dib = le32(14)?;
-        if dib == 12 {
-            // BITMAPCOREHEADER (OS/2 1.x): 16-bit unsigned width & height.
-            return Some((le16(18)?, le16(20)?));
-        }
-        if dib >= 40 {
-            // BITMAPINFOHEADER and newer: 32-bit signed width & height (negative height = top-down).
-            let w = (le32(18)? as i32).unsigned_abs();
-            let h = (le32(22)? as i32).unsigned_abs();
-            return Some((w, h));
-        }
-        return None;
-    }
-    if b.starts_with(&[0, 0, 1, 0]) {
-        // ICO directory: pick the largest image entry (0 means 256 px).
-        let count = le16(4)? as usize;
-        if count == 0 {
-            return None;
-        }
-        let mut best: Option<(u32, u32)> = None;
-        for idx in 0..count.min(256) {
-            let at = 6usize.checked_add(idx.checked_mul(16)?)?;
-            let entry = b.get(at..at + 16)?;
-            let w = if entry[0] == 0 { 256 } else { u32::from(entry[0]) };
-            let h = if entry[1] == 0 { 256 } else { u32::from(entry[1]) };
-            if best.is_none_or(|(bw, bh)| u64::from(w) * u64::from(h) > u64::from(bw) * u64::from(bh)) {
-                best = Some((w, h));
-            }
-        }
-        return best;
-    }
-    if b.starts_with(&[0xff, 0xd8]) {
-        let mut i = 2;
-        while i + 4 <= b.len() {
-            if b[i] != 0xff {
-                return None;
-            }
-            let m = b[i + 1];
-            if m == 0xff {
-                i += 1;
-                continue;
-            }
-            if matches!(m, 0x01 | 0xd0..=0xd9) {
-                i += 2;
-                continue;
-            }
-            if matches!(m, 0xc0..=0xcf) && !matches!(m, 0xc4 | 0xc8 | 0xcc) {
-                return Some((be16(i + 7)?, be16(i + 5)?));
-            }
-            i += 2 + be16(i + 2)? as usize;
-        }
-        return None;
-    }
-    if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") {
-        return match b.get(12..16)? {
-            b"VP8 " => Some((le16(26)? & 0x3fff, le16(28)? & 0x3fff)),
-            b"VP8L" => {
-                let v = le32(21)?;
-                Some(((v & 0x3fff) + 1, ((v >> 14) & 0x3fff) + 1))
-            }
-            b"VP8X" => Some((le24(24)? + 1, le24(27)? + 1)),
-            _ => None,
-        };
-    }
-    type Read<'a> = &'a dyn Fn(usize) -> Option<u32>;
-    let (rd16, rd32): (Read, Read) = if b.starts_with(b"II*\0") {
-        (&le16, &le32)
-    } else if b.starts_with(b"MM\0*") {
-        (&be16, &be32)
-    } else {
-        return None;
-    };
-    let ifd = rd32(4)? as usize;
-    let (mut w, mut h) = (None, None);
-    for e in 0..rd16(ifd)? as usize {
-        let at = ifd.checked_add(2)?.checked_add(e.checked_mul(12)?)?;
-        let value = match rd16(at + 2)? {
-            3 => rd16(at + 8)?,
-            4 => rd32(at + 8)?,
-            _ => continue,
-        };
-        match rd16(at)? {
-            256 => w = Some(value),
-            257 => h = Some(value),
-            _ => {}
-        }
-    }
-    Some((w?, h?))
+    fits
 }
 
-/// Whether a picture is too large to decode: over `MAX_IMAGE_PIXELS` or `MAX_IMAGE_SIDE`, or a
-/// raster whose header can't be read.
-/// Bytes that are a picture: PNG, GIF, JPEG, WebP, AVIF/HEIF, BMP, ICO, TIFF, or SVG (an XML
-/// document whose first element is `svg`).
-pub fn is_picture(b: &[u8]) -> bool {
-    let raster = b.starts_with(b"\x89PNG\r\n\x1a\n")
-        || b.starts_with(b"GIF87a")
-        || b.starts_with(b"GIF89a")
-        || b.starts_with(&[0xff, 0xd8, 0xff])
-        || (b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP"))
-        || (b.get(4..8) == Some(b"ftyp") && b.get(8..12).is_some_and(|t| matches!(t, b"avif" | b"avis" | b"heic" | b"heix" | b"mif1")))
-        || b.starts_with(b"BM")
-        || b.starts_with(&[0, 0, 1, 0])
-        || b.starts_with(b"II*\0")
-        || b.starts_with(b"MM\0*");
-    if raster {
-        return true;
-    }
-    // SVG: past a byte-order mark, white space, an XML declaration, comments and a doctype, the
-    // first element is <svg.
-    let head = String::from_utf8_lossy(&b[..b.len().min(4096)]).to_ascii_lowercase();
-    let mut t = head.trim_start_matches('\u{feff}').trim_start();
-    loop {
-        if let Some(rest) = t.strip_prefix("<?") {
-            t = rest.find("?>").map_or("", |e| &rest[e + 2..]).trim_start();
-        } else if let Some(rest) = t.strip_prefix("<!--") {
-            t = rest.find("-->").map_or("", |e| &rest[e + 3..]).trim_start();
-        } else if let Some(rest) = t.strip_prefix("<!doctype") {
-            t = rest.find('>').map_or("", |e| &rest[e + 1..]).trim_start();
-        } else {
-            break;
-        }
-    }
-    t.starts_with("<svg")
-}
-
-pub fn image_too_large(b: &[u8]) -> bool {
-    let raster = b.starts_with(b"\x89PNG")
-        || b.starts_with(b"GIF8")
-        || b.starts_with(&[0xff, 0xd8])
-        || (b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP"))
-        || b.starts_with(b"BM")
-        || b.starts_with(&[0, 0, 1, 0])
-        || b.starts_with(b"II*\0")
-        || b.starts_with(b"MM\0*");
-    match image_size(b) {
-        Some((w, h)) => w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE || w as u64 * h as u64 > MAX_IMAGE_PIXELS,
-        None => raster,
-    }
+/// What a message may bring along itself: pictures, and drawings that are packed. Never a font,
+/// whatever it's called and whoever asks for it.
+fn is_picture_or_packed(b: &[u8]) -> bool {
+    b.starts_with(&[0x1f, 0x8b]) || is_picture(b)
 }
 
 pub(crate) fn normalize_cid(raw: &str) -> String {
@@ -362,8 +230,17 @@ pub(crate) struct MailNetProvider {
     remote_fetched: Mutex<usize>,
     /// Pixels the message's pictures decode to so far, against `MAX_MESSAGE_PIXELS`.
     pixels: Mutex<u64>,
+    /// Drawings looked at, against `MAX_DRAWINGS`.
+    drawings: Mutex<u64>,
+    /// The same of its backgrounds, against `MAX_BACKGROUND_PIXELS`.
+    background_pixels: Mutex<u64>,
+    /// Pixels decoded for them, against `MAX_DECODED_PIXELS`.
+    decoded: Mutex<u64>,
     cache: Arc<Mutex<ImageCache>>,
     max_side: u32,
+    /// The message's own pictures have been asked for (`take_cached_hits`): what's asked for later is a
+    /// background, which isn't shrunk.
+    backgrounds: AtomicBool,
     /// Cache hits deferred to `doc.load_resource` right after `HtmlDocument::from_html`.
     cached_hits: Mutex<Vec<CachedHit>>,
     /// URLs decoded by Blitz in this pass (to downscale and populate `cache`).
@@ -392,14 +269,19 @@ impl MailNetProvider {
             data_served: Mutex::new(0),
             remote_fetched: Mutex::new(0),
             pixels: Mutex::new(0),
+            drawings: Mutex::new(0),
+            background_pixels: Mutex::new(0),
+            decoded: Mutex::new(0),
             cache,
             max_side,
+            backgrounds: AtomicBool::new(false),
             cached_hits: Mutex::new(Vec::new()),
             decoded_misses: Mutex::new(HashMap::new()),
         }
     }
 
     pub(crate) fn take_cached_hits(&self) -> Vec<CachedHit> {
+        self.backgrounds.store(true, Relaxed);
         self.cached_hits.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
     }
 
@@ -414,29 +296,32 @@ impl MailNetProvider {
             handler.error(url, "picture too large to decode".into());
             return;
         }
-        let dims = image_size(&bytes);
-        let px = dims.map_or(0, |(w, h)| {
+        // What counts is what the decoder makes of it. What can't be decoded here takes nothing from the others.
+        let dims = if is_raster(&bytes) { decoded_size(&bytes) } else { None };
+        let background = self.backgrounds.load(Relaxed);
+        let px = match dims {
+            Some((w, h)) if background => u64::from(w) * u64::from(h),
             // Downscaled images consume at most max_side^2 pixels in memory.
-            let (sw, sh) = if w > self.max_side || h > self.max_side {
-                if w >= h {
-                    (self.max_side, ((h as u64 * self.max_side as u64) / w.max(1) as u64).max(1) as u32)
-                } else {
-                    (((w as u64 * self.max_side as u64) / h.max(1) as u64).max(1) as u32, self.max_side)
-                }
-            } else {
-                (w, h)
-            };
-            sw as u64 * sh as u64
-        });
-        if let Ok(mut total) = self.pixels.lock() {
-            if *total + px > MAX_MESSAGE_PIXELS {
-                handler.error(url, "the message's pictures are too large to decode".into());
-                return;
+            Some((w, h)) => {
+                let (long, short, most) = (u64::from(w.max(h)), u64::from(w.min(h)), u64::from(self.max_side));
+                if long > most { most * (short * most / long).max(1) } else { long * short }
             }
-            *total += px;
+            // (A drawing isn't shown as a background, where it would be drawn any number of times.)
+            None => match (!background && !is_raster(&bytes) && fits(&self.drawings, 1, MAX_DRAWINGS)).then(|| plain_drawing(&bytes)).flatten() {
+                Some(drawing) => drawing.weight * ELEMENT_PIXELS,
+                _ => {
+                    handler.error(url, "no picture that can be shown here".into());
+                    return;
+                }
+            },
+        };
+        let (count, most) = if background { (&self.background_pixels, MAX_BACKGROUND_PIXELS) } else { (&self.pixels, MAX_MESSAGE_PIXELS) };
+        if !fits(count, px, most) {
+            handler.error(url, "the message's pictures are too large to decode".into());
+            return;
         }
         // Only cache raster images (image_size returns Some for PNG/JPEG/GIF/WebP/TIFF).
-        if dims.is_some() {
+        if dims.is_some() && !background {
             let h = hash_bytes(&bytes);
             if let Ok(mut cache) = self.cache.lock()
                 && let Some((cw, ch, data)) = cache.get(h, self.max_side)
@@ -447,6 +332,34 @@ impl MailNetProvider {
                 // Drop handler without calling bytes() or error(): Blitz keeps pending_images[url]
                 // and we fulfill it immediately via doc.load_resource after from_html returns.
                 drop(handler);
+                return;
+            }
+        }
+        if let Some((w, h)) = dims
+            && !fits(&self.decoded, u64::from(w) * u64::from(h), MAX_DECODED_PIXELS)
+        {
+            handler.error(url, "the message's pictures are too large to decode".into());
+            return;
+        }
+        if dims.is_some() && !background {
+            let h = hash_bytes(&bytes);
+            // A large one is decoded and shrunk here, by itself.
+            if dims.is_some_and(|(w, h)| w > self.max_side || h > self.max_side) {
+                match decode_picture(&bytes) {
+                    Ok((w, ht, whole)) => {
+                        let (w, ht, data) = match downscale_rgba(w, ht, &whole, self.max_side) {
+                            Some((w, ht, small)) => (w, ht, Arc::new(small)),
+                            None => (w, ht, Arc::new(whole)),
+                        };
+                        if let Ok(mut cache) = self.cache.lock() {
+                            cache.insert(h, self.max_side, w, ht, data.clone());
+                        }
+                        if let Ok(mut hits) = self.cached_hits.lock() {
+                            hits.push((url, w, ht, data));
+                        }
+                    }
+                    Err(why) => handler.error(url, why),
+                }
                 return;
             }
             if let Ok(mut misses) = self.decoded_misses.lock() {
@@ -484,6 +397,10 @@ impl NetProvider for MailNetProvider {
                 if let Ok(parsed) = data_url::DataUrl::process(&url_str)
                     && let Ok((body, _)) = parsed.decode_to_vec()
                 {
+                    if !is_picture_or_packed(&body) {
+                        handler.error(url_str, "not a picture".into());
+                        return;
+                    }
                     if let Ok(mut n) = self.data_served.lock() {
                         *n += 1;
                     }
@@ -495,6 +412,10 @@ impl NetProvider for MailNetProvider {
             "cid" => {
                 let key = normalize_cid(&url_str);
                 if let Some(bytes) = self.cids.get(&key) {
+                    if !is_picture_or_packed(bytes) {
+                        handler.error(url_str, "not a picture".into());
+                        return;
+                    }
                     if let Ok(mut n) = self.cid_served.lock() {
                         *n += 1;
                     }

@@ -916,6 +916,8 @@ impl Html {
                     if !embedded.contains(url)
                         && !refused(url, &p.refused)
                         && let Some(bytes) = self.disk_cache.get(url)
+                        && inbox_engine::image_cache::is_picture(&bytes)
+                        && !inbox_html::image_too_large(&bytes)
                     {
                         inline_url(url, &bytes);
                         embedded.insert(url.clone());
@@ -931,6 +933,8 @@ impl Html {
                     && allowed(url, self.fixture)
                     && !refused(url, &blocked)
                     && let Some(bytes) = self.disk_cache.get(url)
+                    && inbox_engine::image_cache::is_picture(&bytes)
+                    && !inbox_html::image_too_large(&bytes)
                 {
                     inline_url(url, &bytes);
                 }

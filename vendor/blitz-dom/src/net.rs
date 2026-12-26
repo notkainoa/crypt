@@ -1,10 +1,7 @@
 use blitz_traits::node_id::NodeId;
 use selectors::context::QuirksMode;
 use std::sync::atomic::Ordering as Ao;
-use std::{
-    io::Cursor,
-    sync::{Arc, atomic::AtomicUsize, mpsc::Sender},
-};
+use std::sync::{Arc, atomic::AtomicUsize, mpsc::Sender};
 use style::{
     font_face::{
         FontFaceSourceFormat, FontFaceSourceFormatKeyword, FontStyleRange, Source, SourceList,
@@ -615,15 +612,8 @@ impl NetHandler for ResourceHandler<ImageHandler> {
 
 impl ImageHandler {
     fn parse(&self, bytes: Bytes) -> Result<Resource, String> {
-        let image_err = match image::ImageReader::new(Cursor::new(&bytes))
-            .with_guessed_format()
-            .expect("IO errors impossible with Cursor")
-            .decode()
-        {
-            Ok(image) => {
-                let width = image.width();
-                let height = image.height();
-                let raw_rgba8_data = image.into_rgba8().into_raw();
+        let image_err = match crate::pictures::decode_picture(&bytes) {
+            Ok((width, height, raw_rgba8_data)) => {
                 return Ok(Resource::Image(
                     self.kind,
                     width,
@@ -631,7 +621,7 @@ impl ImageHandler {
                     Arc::new(raw_rgba8_data),
                 ));
             }
-            Err(e) => e.to_string(),
+            Err(e) => e,
         };
 
         #[cfg(feature = "svg")]

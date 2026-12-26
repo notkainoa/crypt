@@ -175,8 +175,10 @@ pub(crate) fn parse_svg(
 ) -> Result<crate::node::SvgImageData, usvg::Error> {
     let options = usvg::Options {
         fontdb: Arc::clone(&*FONT_DB),
+        font_resolver: crate::drawing_fonts::resolver(),
         image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            // (A drawing brings no pictures of its own.)
+            resolve_data: Box::new(|_, _, _| None),
             resolve_string: Box::new(move |href, _| {
                 let (base_url, image_cache) = images?;
                 svg_image_kind(image_cache.get(base_url.resolve_relative(href)?.as_str())?)

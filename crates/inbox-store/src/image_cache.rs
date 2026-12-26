@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use inbox_domain::pictures::{MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, image_size, image_too_large, is_picture};
+
 /// Default disk budget per profile (128 MiB).
 pub const DEFAULT_MAX_BYTES: u64 = 128 * 1024 * 1024;
 /// Default maximum number of cached image files per profile.
@@ -25,136 +27,9 @@ pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_DIMS_ENTRIES: usize = 4096;
 /// Minimum age before a cache hit refreshes the file's mtime (avoids disk writes on hot reads).
 const TOUCH_INTERVAL: Duration = Duration::from_secs(3600);
-/// Maximum decoded pixels for one raster image (4096 x 4096 = 64 MiB RGBA).
-pub const MAX_IMAGE_PIXELS: u64 = 4096 * 4096;
-/// Maximum side length in pixels for one raster image.
-pub const MAX_IMAGE_SIDE: u32 = 16_384;
 /// Temporary files older than this are swept during eviction.
 const STALE_TMP_AGE: Duration = Duration::from_secs(300);
 
-/// Extract a raster image's `(width, height)` from its header without decoding pixels.
-/// Supports PNG, GIF, JPEG, WebP, and TIFF. Returns `None` for SVG or unrecognized bytes.
-pub fn image_size(b: &[u8]) -> Option<(u32, u32)> {
-    let be16 = |i: usize| b.get(i..i + 2).map(|s| u16::from_be_bytes([s[0], s[1]]) as u32);
-    let le16 = |i: usize| b.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as u32);
-    let be32 = |i: usize| b.get(i..i + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]));
-    let le32 = |i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
-    let le24 = |i: usize| b.get(i..i + 3).map(|s| u32::from_le_bytes([s[0], s[1], s[2], 0]));
-    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Some((be32(16)?, be32(20)?));
-    }
-    if b.starts_with(b"GIF8") {
-        return Some((le16(6)?, le16(8)?));
-    }
-    if b.starts_with(&[0xff, 0xd8]) {
-        let mut i = 2;
-        while i + 4 <= b.len() {
-            if b[i] != 0xff {
-                return None;
-            }
-            let m = b[i + 1];
-            if m == 0xff {
-                i += 1;
-                continue;
-            }
-            if matches!(m, 0x01 | 0xd0..=0xd9) {
-                i += 2;
-                continue;
-            }
-            if matches!(m, 0xc0..=0xcf) && !matches!(m, 0xc4 | 0xc8 | 0xcc) {
-                return Some((be16(i + 7)?, be16(i + 5)?));
-            }
-            i += 2 + be16(i + 2)? as usize;
-        }
-        return None;
-    }
-    if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") {
-        return match b.get(12..16)? {
-            b"VP8 " => Some((le16(26)? & 0x3fff, le16(28)? & 0x3fff)),
-            b"VP8L" => {
-                let v = le32(21)?;
-                Some(((v & 0x3fff) + 1, ((v >> 14) & 0x3fff) + 1))
-            }
-            b"VP8X" => Some((le24(24)? + 1, le24(27)? + 1)),
-            _ => None,
-        };
-    }
-    type Read<'a> = &'a dyn Fn(usize) -> Option<u32>;
-    let (rd16, rd32): (Read, Read) = if b.starts_with(b"II*\0") {
-        (&le16, &le32)
-    } else if b.starts_with(b"MM\0*") {
-        (&be16, &be32)
-    } else {
-        return None;
-    };
-    let ifd = rd32(4)? as usize;
-    let (mut w, mut h) = (None, None);
-    for e in 0..rd16(ifd)? as usize {
-        let at = ifd + 2 + e * 12;
-        let value = match rd16(at + 2)? {
-            3 => rd16(at + 8)?,
-            4 => rd32(at + 8)?,
-            _ => continue,
-        };
-        match rd16(at)? {
-            256 => w = Some(value),
-            257 => h = Some(value),
-            _ => {}
-        }
-    }
-    Some((w?, h?))
-}
-
-/// Whether `b` starts with a supported picture format (raster or SVG), never trusting the
-/// server's `Content-Type` header.
-pub fn is_picture(b: &[u8]) -> bool {
-    let raster = b.starts_with(b"\x89PNG\r\n\x1a\n")
-        || b.starts_with(b"GIF87a")
-        || b.starts_with(b"GIF89a")
-        || b.starts_with(&[0xff, 0xd8, 0xff])
-        || (b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP"))
-        || (b.get(4..8) == Some(b"ftyp")
-            && b.get(8..12)
-                .is_some_and(|t| matches!(t, b"avif" | b"avis" | b"heic" | b"heix" | b"mif1")))
-        || b.starts_with(b"BM")
-        || b.starts_with(&[0, 0, 1, 0])
-        || b.starts_with(b"II*\0")
-        || b.starts_with(b"MM\0*");
-    if raster {
-        return true;
-    }
-    let head = String::from_utf8_lossy(&b[..b.len().min(4096)]).to_ascii_lowercase();
-    let mut t = head.trim_start_matches('\u{feff}').trim_start();
-    loop {
-        if let Some(rest) = t.strip_prefix("<?") {
-            t = rest.find("?>").map_or("", |e| &rest[e + 2..]).trim_start();
-        } else if let Some(rest) = t.strip_prefix("<!--") {
-            t = rest.find("-->").map_or("", |e| &rest[e + 3..]).trim_start();
-        } else if let Some(rest) = t.strip_prefix("<!doctype") {
-            t = rest.find('>').map_or("", |e| &rest[e + 1..]).trim_start();
-        } else {
-            break;
-        }
-    }
-    t.starts_with("<svg")
-}
-
-/// Whether a picture exceeds safe decode limits (`MAX_IMAGE_PIXELS` or `MAX_IMAGE_SIDE`), or is
-/// a raster whose header cannot be parsed.
-pub fn image_too_large(b: &[u8]) -> bool {
-    let raster = b.starts_with(b"\x89PNG")
-        || b.starts_with(b"GIF8")
-        || b.starts_with(&[0xff, 0xd8])
-        || (b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP"))
-        || b.starts_with(b"II*\0")
-        || b.starts_with(b"MM\0*");
-    match image_size(b) {
-        Some((w, h)) => {
-            w == 0 || h == 0 || w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE || w as u64 * h as u64 > MAX_IMAGE_PIXELS
-        }
-        None => raster,
-    }
-}
 const DIMS_FILE: &str = "dims.tsv";
 
 /// Handle to a profile's bounded on-disk remote image cache. Cheaply cloneable and thread-safe.

@@ -11,6 +11,8 @@ inbox-api = { path = "../inbox-api" }
 inbox-core.workspace = true
 inbox-domain = { path = "../inbox-domain" }
 inbox-engine.workspace = true
+# Which pictures are only there to tell the sender that a message was opened.
+inbox-mail = { path = "../inbox-mail" }
 inbox-platform.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 base64 = "=0.22.1"

@@ -1566,7 +1566,7 @@ impl BaseDocument {
                     });
                     if let Some(Some(layer_image)) = layer_image {
                         layer_image.status = Status::Ok;
-                        layer_image.image = image.clone();
+                        layer_image.image = image.for_layer();
                     }
                 }
             }

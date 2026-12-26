@@ -57,6 +57,7 @@ parallel-construct = []
 scrollbars = []
 svg = [
     "dep:usvg",
+    "dep:flate2",
     "dep:svgtypes",
     "dep:png",
 ]
@@ -126,6 +127,12 @@ default-features = false
 version = "2.3"
 features = ["compiled_data"]
 default-features = false
+
+[dependencies.flate2]
+version = "1.1"
+optional = true
+default-features = false
+features = ["rust_backend"]
 
 [dependencies.icu_segmenter]
 version = "2.3"

@@ -169,7 +169,7 @@ fn ask(job: Job) -> Slot {
             while let Ok(job) = rx.recv() {
                 let (key, got) = match job {
                     Job::Contacts(a) => (format!("c:{a}"), inbox_mac::contact_picture(&a).map(|b| (b, false))),
-                    Job::Gravatar(a) => (format!("g:{a}"), net::gravatar(&a).map(|b| (b, false))),
+                    Job::Gravatar(a) => (format!("g:{a}"), net::gravatar(&a).filter(|b| super::pictures::rune_may_read(b)).map(|b| (b, false))),
                 };
                 landed(key, got);
             }

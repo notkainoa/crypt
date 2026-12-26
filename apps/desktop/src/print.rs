@@ -96,7 +96,7 @@ pub fn files(m: &ReaderMessage) -> String {
 }
 
 /// The CSP every printout has: nothing loads (pictures are set into the page).
-pub const CSP_BASE: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:";
+pub const CSP_BASE: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'";
 
 /// Where a link goes, short enough to print after it: its host and the start of its path, the
 /// query dropped ("links.printify.com/u/click…"), so a tracking address doesn't fill a page.
@@ -354,5 +354,17 @@ pub fn picture_type(b: &[u8]) -> &'static str {
         "image/webp"
     } else {
         "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printed_policy_names_no_fonts() {
+        let page = document("Hello", "<p>Body</p>", "", CSP_BASE, "");
+        assert!(page.contains("Content-Security-Policy"));
+        assert!(!page.contains("font-src"));
     }
 }

@@ -80,6 +80,8 @@ pub struct SvgImageData {
     pub tree: Arc<usvg::Tree>,
     /// The dimensions declared on the root `<svg>` element.
     pub intrinsic_dimensions: SvgIntrinsicDimensions,
+    /// What it comes to each time it's drawn (`crate::drawings`).
+    pub weight: u64,
 }
 
 impl SvgImageData {
@@ -90,26 +92,15 @@ impl SvgImageData {
     /// Like [`usvg::Tree::from_data`], gzip-compressed data (SVGZ) is
     /// decompressed first.
     pub fn from_data(data: &[u8], options: &usvg::Options) -> Result<Self, usvg::Error> {
-        // Gzip magic bytes, matching the SVGZ detection in `usvg::Tree::from_data`.
-        let decompressed;
-        let data = if data.starts_with(&[0x1f, 0x8b]) {
-            decompressed = usvg::decompress_svgz(data)?;
-            decompressed.as_slice()
-        } else {
-            data
-        };
-
-        let text = std::str::from_utf8(data).map_err(|_| usvg::Error::NotAnUtf8Str)?;
-        let xml_options = roxmltree::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        };
-        let doc = roxmltree::Document::parse_with_options(text, xml_options)
-            .map_err(usvg::Error::ParsingFailed)?;
+        // (Written out in plain first, within the limits of `crate::drawings`.)
+        let plain = crate::drawings::plain_drawing(data).ok_or(usvg::Error::ElementsLimitReached)?;
+        let doc = roxmltree::Document::parse(&plain.text).map_err(usvg::Error::ParsingFailed)?;
         let tree = usvg::Tree::from_xmltree(&doc, options)?;
+        let finished = tree_weight(&tree).ok_or(usvg::Error::ElementsLimitReached)?;
         Ok(Self {
             tree: Arc::new(tree),
             intrinsic_dimensions: SvgIntrinsicDimensions::from_xmltree(&doc),
+            weight: plain.weight.max(finished),
         })
     }
 
@@ -262,4 +253,59 @@ fn view_box_transform(
     let tx = (width - view_box.width() * sx) * align_x - view_box.x() * sx;
     let ty = (height - view_box.height() * sy) * align_y - view_box.y() * sy;
     usvg::Transform::from_row(sx, 0.0, 0.0, sy, tx, ty)
+}
+
+/// What a finished drawing holds: its nodes, its paths' points / 16, and 1,000 for each picture
+/// (coloured bitmap letters become pictures in `usvg`), across groups, clips, masks, patterns,
+/// and flattened text. None past `MAX_WEIGHT`.
+fn tree_weight(tree: &usvg::Tree) -> Option<u64> {
+    const IMAGE_WEIGHT: u64 = 1_000;
+    let limit = crate::drawings::MAX_WEIGHT;
+    let mut weight = 0_u64;
+    let mut stack = vec![tree.root()];
+    while let Some(group) = stack.pop() {
+        let mut clip = group.clip_path();
+        while let Some(c) = clip {
+            stack.push(c.root());
+            clip = c.clip_path();
+        }
+        let mut mask = group.mask();
+        while let Some(m) = mask {
+            stack.push(m.root());
+            mask = m.mask();
+        }
+        for filter in group.filters() {
+            for primitive in filter.primitives() {
+                if let usvg::filter::Kind::Image(img) = primitive.kind() {
+                    stack.push(img.root());
+                }
+            }
+        }
+        for node in group.children() {
+            weight = weight.saturating_add(1);
+            match node {
+                usvg::Node::Group(g) => stack.push(g),
+                usvg::Node::Path(p) => {
+                    weight = weight.saturating_add(p.data().points().len() as u64 / 16);
+                    if let Some(usvg::Paint::Pattern(pat)) = p.fill().map(usvg::Fill::paint) {
+                        stack.push(pat.root());
+                    }
+                    if let Some(usvg::Paint::Pattern(pat)) = p.stroke().map(usvg::Stroke::paint) {
+                        stack.push(pat.root());
+                    }
+                }
+                usvg::Node::Image(img) => {
+                    weight = weight.saturating_add(IMAGE_WEIGHT);
+                    if let usvg::ImageKind::SVG(sub) = img.kind() {
+                        stack.push(sub.root());
+                    }
+                }
+                usvg::Node::Text(t) => stack.push(t.flattened()),
+            }
+            if weight > limit {
+                return None;
+            }
+        }
+    }
+    Some(weight)
 }

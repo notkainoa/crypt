@@ -109,7 +109,7 @@ fn runs<'a>(mail: &Mail, msgs: &[&'a ReaderMessage]) -> Vec<Vec<&'a ReaderMessag
 pub fn photos(m: &ReaderMessage) -> Vec<&FileInfo> {
     let named = |a: &FileInfo| matches!(a.name.rsplit('.').next().map(str::to_ascii_lowercase).as_deref(), Some("jpg" | "jpeg" | "png" | "heic" | "webp" | "gif"));
     let image = |a: &FileInfo| a.mime.starts_with("image/") || (named(a) && a.mime != "application/octet-stream");
-    let mut out: Vec<&FileInfo> = m.header.attachments.iter().filter(|a| image(a) && (!a.inline || a.size >= INLINE_PHOTO)).collect();
+    let mut out: Vec<&FileInfo> = m.header.attachments.iter().filter(|a| image(a) && !files::drawing(&a.mime) && (!a.inline || a.size >= INLINE_PHOTO)).collect();
     out.sort_by_cached_key(|a| files::part_order(&a.id));
     out
 }
@@ -519,7 +519,7 @@ fn turn<S: Host>(k: &Kit, mail: &Mail, c: &Ctx, run: &[&ReaderMessage]) -> El {
         if !pics.is_empty() {
             w = w.child(grid::<S>(k, mail, &id, &pics, c.text_w).mt(4.0));
         }
-        let others: Vec<&FileInfo> = m.header.attachments.iter().filter(|a| !a.inline && !pics.iter().any(|p| p.id == a.id) && !(mail.invitation(m).is_some() && is_calendar(&a.mime, &a.name))).collect();
+        let others: Vec<&FileInfo> = m.header.attachments.iter().filter(|a| listed(a, true) && !pics.iter().any(|p| p.id == a.id) && !(mail.invitation(m).is_some() && is_calendar(&a.mime, &a.name))).collect();
         if !others.is_empty() {
             let names = others.iter().map(|a| file_name(&a.name, a.original_name.as_deref())).collect::<Vec<_>>().join(", ");
             w = w.child(row().gap(6.0).center_y().child(icon(&icons::PAPERCLIP, 12.0).color(i.faint).a11y_hidden()).child(text(names).font(ty::META).color(i.muted).truncate()));
