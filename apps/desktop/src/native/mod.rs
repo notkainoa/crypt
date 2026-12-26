@@ -127,6 +127,8 @@ pub struct Native {
     status: status::Status,
     /// The window coming back as it was left, and what was last kept of it.
     restore: session::Restore,
+    /// When this run came back to the conversation that was open, until it has stood for a while.
+    came_back: Option<Instant>,
     kept: crate::mail::Place,
     kept_at: Option<Instant>,
     /// The composer's revision the crash copy of the open draft was taken at.
@@ -1187,6 +1189,9 @@ fn on_quit(s: &mut App, _: &mut Tx) {
     if !s.native.headless {
         inbox_mac::hide_windows();
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    s.html.quits();
+    session::ended_well(s);
     let started = Instant::now();
     // What's being written is saved first, and the engine's answer waited for: a quit right
     // after a keystroke keeps it.
