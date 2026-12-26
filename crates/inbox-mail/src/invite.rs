@@ -170,6 +170,44 @@ pub struct Invitation {
     pub vtimezones: Vec<String>,
 }
 
+/// The last moment a series can reach by its rule ("…;UNTIL=20260131T235959Z"), a day on for a date;
+/// None for one that goes on, or stops after a number of times.
+pub fn series_ends(rule: &str) -> Option<i64> {
+    let until = rule.split(';').find_map(|p| p.trim().strip_prefix("UNTIL="))?;
+    let digits: String = until.chars().filter(char::is_ascii_digit).collect();
+    let n = |r: std::ops::Range<usize>| digits.get(r).and_then(|d| d.parse::<i64>().ok());
+    let (y, m, d) = (n(0..4)?, u32::try_from(n(4..6)?).ok()?, u32::try_from(n(6..8)?).ok()?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let day = days_from_civil(y, m, d) * 86_400_000;
+    Some(day + n(8..14).map_or(86_400_000, |t| ((t / 10_000) * 3600 + (t / 100 % 100) * 60 + t % 100) * 1000))
+}
+
+impl Invitation {
+    /// Whether it's called off: a cancellation, or a STATUS of CANCELLED.
+    pub fn called_off(&self) -> bool {
+        self.kind == Kind::Cancellation || self.status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("cancelled"))
+    }
+    /// Whether it asks the person, whose addresses are `mine`: a request that names them, not of
+    /// their own making.
+    pub fn asks(&self, mine: &dyn Fn(&str) -> bool) -> bool {
+        self.method == Some(Method::Request)
+            && matches!(self.kind, Kind::New | Kind::Update)
+            && self.attendees.iter().any(|a| !a.address.is_empty() && mine(&a.address))
+            && !self.organizer.as_ref().is_some_and(|o| !o.address.is_empty() && mine(&o.address))
+    }
+    /// When it's over: its end, else its start; for a series, when its rule stops. None: not told, or
+    /// it goes on. A time without a zone is over a day later, wherever the person is.
+    pub fn ends_ms(&self) -> Option<i64> {
+        if let Some(r) = &self.recurrence {
+            return series_ends(&r.rule);
+        }
+        let w = self.end.as_ref().or(self.start.as_ref()).filter(|w| w.utc_ms != 0)?;
+        Some(w.utc_ms + if w.date_only || w.floating { 86_400_000 } else { 0 })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InviteError {
     /// Over 1 MiB.
@@ -1677,4 +1715,19 @@ pub fn reply(inv: &Invitation, me: &str, partstat: Partstat, now_ms: i64, prodid
         fold(l, &mut out);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod series_tests {
+    use super::series_ends;
+
+    #[test]
+    fn a_series_ends_when_its_rule_does() {
+        // 2026-01-31T23:59:59Z, and the whole of a date.
+        assert_eq!(series_ends("FREQ=WEEKLY;UNTIL=20260131T235959Z;BYDAY=MO"), Some(1_769_903_999_000));
+        assert_eq!(series_ends("FREQ=WEEKLY;UNTIL=20260131"), Some(1_769_904_000_000));
+        for on in ["FREQ=WEEKLY;BYDAY=MO", "FREQ=DAILY;COUNT=5", "FREQ=DAILY;UNTIL=soon", "FREQ=DAILY;UNTIL=20269999"] {
+            assert_eq!(series_ends(on), None, "{on}");
+        }
+    }
 }

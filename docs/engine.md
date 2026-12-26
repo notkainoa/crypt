@@ -1121,6 +1121,12 @@ The person answers Accepted, Maybe or Declined, and that goes back to the organi
 - **Rows** (2e2f0ab): `Summary.facts.arrived_at`, the address the newest message arrived at.
 - **Default From** (24bc65e): `Command::SetDefaultFrom { account, address }` (None: the provider's
   own); Gmail's setting is not changed.
+- **What an invitation still asks** (schema 31, `invite_fact`): the calendar file of a mail of the last
+  60 days is read once, in the background, as the mail or its text comes. Accept stands on a row only
+  while there is something to accept: not on an event that is over, called off (in a mail of its own
+  too) or for somebody else, nor before its file is read. As an answer is sent it is checked once
+  more (`invitationOver`, `invitationOff`). On a copy of another computer's mailbox nothing is read,
+  and the row is as it was. The table is derived: older builds ignore it, and it fills again.
 - **An IMAP account's other addresses** (schema 30, `account_address`): no server lists an account's
   aliases or custom-domain addresses, so the person says which are theirs.
   `Command::SuggestedAddresses { account }` answers those the account's own mail points to (sent from,

@@ -1095,6 +1095,9 @@ fn reader_page(
     if let Some(t) = &mut triage {
         crate::impostor::pay_in_mail(store, &key.account, &key.id, &mut t.reader_actions);
         crate::impostor::pay_on_row(store, &key.account, &key.id, &mut t.row.row_actions);
+        let now = LocalClock::now().now_ms;
+        crate::impostor::rsvp_on_row(store, &key.account, &key.id, &mut t.reader_actions, now, true);
+        crate::impostor::rsvp_on_row(store, &key.account, &key.id, &mut t.row.row_actions, now, false);
     }
     Ok(ReaderPage {
         failed,

@@ -455,7 +455,8 @@ pub fn snapshot_thread(
         // Nobody owes an answer to an answer.
         last_user_text.clear();
     }
-    let has_invite = calendar && !user_wrote_last && invite_said.is_none();
+    // Nor one that's over, called off or for somebody else, as far as its file has been read.
+    let has_invite = calendar && !user_wrote_last && invite_said.is_none() && store.invitation_open(account, &newest.id, inbox_core::LocalClock::now().now_ms)? != Some(false);
     let invite_title = newest.invite.as_ref().map(|inv| inv.title.clone());
 
     // Build chronological thread excerpt (last 4 messages, newest last) for LLM/summary context.

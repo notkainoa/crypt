@@ -949,6 +949,8 @@ pub fn answer_unsent(f: Fault) -> String {
         Fault::Offline => "The server can't be reached.",
         Fault::RateLimited(_) => "The server is busy.",
         Fault::Invalid => return "This invitation can't be answered from here.".to_owned(),
+        Fault::Provider(p) if p.reason == "invitationOver" => return "Your answer wasn't sent. This event is over.".to_owned(),
+        Fault::Provider(p) if p.reason == "invitationOff" => return "Your answer wasn't sent. This event was called off or changed. Look for a newer email about it.".to_owned(),
         Fault::Provider(p) if p.reason == "notInvited" => return "Your answer wasn't sent. The invitation is for an address this account doesn't have.".to_owned(),
         Fault::Provider(p) if p.kind == FailureKind::RateLimited => "The server is busy.",
         Fault::Provider(p) if p.kind == FailureKind::Unavailable => "The server is unavailable for now.",
