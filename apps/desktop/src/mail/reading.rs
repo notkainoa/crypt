@@ -527,4 +527,102 @@ mod tests {
         assert!(got.iter().any(|(_, s, w)| s == "one@one.example" && w.is_none()), "a name of its own needs nothing more");
         assert_eq!(got.iter().filter(|(p, ..)| *p == Part::Prized).map(|(_, s, _)| s.as_str()).collect::<Vec<_>>(), ["am@times.example"]);
     }
+
+    /// Footer owns Unsubscribe only on an Open/Failed issue (handing it back when Kept/Muted or
+    /// already Done so there is always exactly one Unsubscribe and no duplicate key); prized lists
+    /// and multi-message threads keep the big Reply button.
+    #[test]
+    fn newsletter_foot_owns_unsubscribe_cleanly_and_keeps_reply_on_prized_lists() {
+        let mut m = place();
+        m.rules.kept = Some(inbox_api::rules::Autopilot::default());
+        let key = Key::new("a", "c-daily");
+        let msg_id = "m-daily".to_owned();
+        let unsub = Unsubscribe { https: vec!["https://list.example/u".into()], mailto: vec![], one_click: true, done_ms: None, done_how: None };
+        let make_msg = |id: &str| inbox_api::ReaderMessage {
+            text_cut: None,
+            code_to_copy: None,
+            from_raw: "daily <daily@list.example>".into(),
+            headers: inbox_api::MessageHeaders::default(),
+            text: inbox_api::TextState::Here,
+            from_me: false,
+            header: inbox_api::Header {
+                automated: None,
+                images_allowed: false,
+                unsubscribe: Some(unsub.clone()),
+                problem: None,
+                arrived_at: None,
+                starred: false,
+                size_estimate: None,
+                unread: true,
+                parts: Vec::new(),
+                mailboxes: Vec::new(),
+                id: id.into(),
+                date: 500,
+                from: inbox_api::mail::Person { name: "daily".into(), address: Some("daily@list.example".into()) },
+                to: Vec::new(),
+                cc: Vec::new(),
+                preview: "Issue".into(),
+                quoted: None,
+                invite: None,
+                attachments: Vec::new(),
+                mime: None,
+                fetchable: false,
+                text: Some("Issue".into()),
+                clipped: false,
+            },
+            content: inbox_api::ContentState::Loaded,
+            markup: Vec::new(),
+            authenticated_domain: None,
+            impostor: None,
+        };
+        let make_page = |msgs: Vec<inbox_api::ReaderMessage>| inbox_api::ReaderPage {
+            earlier: None,
+            failure: None,
+            failed: 0,
+            ready: msgs.len(),
+            start: None,
+            focus: None,
+            key: key.clone(),
+            title: "Daily issue".into(),
+            revision: 1,
+            total: msgs.len(),
+            messages: msgs,
+            next: None,
+            triage: None,
+        };
+        let _ = m.step(Event::Activate(crate::mail::Item::Thread(key.clone())), 2.5);
+        let _ = m.answer(Req::Reader { key: key.clone(), after: None }, Ok(Answer::Reader(make_page(vec![make_msg(&msg_id)]))), 2.6);
+
+        assert!(crate::parts::reading::foot_owns_unsubscribe(&m, &key, &msg_id));
+        assert!(crate::parts::reading::hides_newsletter_reply(&m, &key));
+
+        // Kept -> footer yields Unsubscribe back to header.
+        let _ = m.step(Event::Reading(Act::Keep(0)), 3.0);
+        assert!(!crate::parts::reading::foot_owns_unsubscribe(&m, &key, &msg_id));
+        // Unkept -> footer owns Unsubscribe again.
+        let _ = m.step(Event::Reading(Act::Keep(0)), 3.5);
+        assert!(crate::parts::reading::foot_owns_unsubscribe(&m, &key, &msg_id));
+        // Muted -> footer yields Unsubscribe back to header.
+        let _ = m.step(Event::Reading(Act::Mute(0)), 4.0);
+        assert!(!crate::parts::reading::foot_owns_unsubscribe(&m, &key, &msg_id));
+        // Unmuted + already Done (e.g. pre-unsub issue on a still_sending list) -> footer yields so no duplicate key.
+        let _ = m.step(Event::Reading(Act::Mute(0)), 4.5);
+        m.unsub.insert(msg_id.clone(), UnsubState::Done);
+        assert!(!crate::parts::reading::foot_owns_unsubscribe(&m, &key, &msg_id));
+
+        // Prized list (replied-to / starred) keeps the big Reply button.
+        let prized = NewsletterReading { prized: true, ..letter("daily", 90, Advice::Keep, None) };
+        let _ = m.answer(Req::NewsletterReading, Ok(Answer::NewsletterReading(vec![prized])), 5.0);
+        assert!(!crate::parts::reading::hides_newsletter_reply(&m, &key));
+
+        // Multi-message discussion thread also keeps the big Reply button even if not prized.
+        let plain = letter("daily", 90, Advice::Unsubscribe, None);
+        let _ = m.answer(Req::NewsletterReading, Ok(Answer::NewsletterReading(vec![plain])), 6.0);
+        let _ = m.answer(
+            Req::Reader { key: key.clone(), after: None },
+            Ok(Answer::Reader(make_page(vec![make_msg("m-old"), make_msg(&msg_id)]))),
+            6.1,
+        );
+        assert!(!crate::parts::reading::hides_newsletter_reply(&m, &key));
+    }
 }

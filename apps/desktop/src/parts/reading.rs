@@ -39,7 +39,7 @@ fn word_for<S: Host>(k: &Kit, key: String, words: &'static str, label: String, s
             .key(key)
             .role("button")
             .label(label)
-            .h(26.0)
+            .h(28.0)
             .px(8.0)
             .center()
             .radius(6.0)
@@ -48,9 +48,41 @@ fn word_for<S: Host>(k: &Kit, key: String, words: &'static str, label: String, s
             .hover_group()
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(Cursor::Pointer)
-            .child(text(words).font(weight(ty::META, if strong { 620.0 } else { 460.0 })).color(if strong { i.text } else { i.faint }).group_color(i.text).a11y_hidden())
+            .child(text(words).font(weight(ty::META, if strong { 620.0 } else { 460.0 })).color(if strong { i.text } else { i.muted }).group_color(i.text).a11y_hidden())
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx)),
     )
+}
+
+/// True when `reading::foot` owns the single Unsubscribe button for `msg_id` on `key`:
+/// `reading_open` matches `msg_id`, the sender is still `Open` or `Failed` (not Kept/Muted),
+/// `r.unsubscribe` and `mail.unsubscribe_of(msg_id)` are present, and no unsubscribe is already
+/// in flight or finished (`Sending | Mailing | Done`).
+pub fn foot_owns_unsubscribe(mail: &Mail, key: &inbox_api::Key, msg_id: &str) -> bool {
+    let Some((_, r, message)) = mail.reading_open(key) else {
+        return false;
+    };
+    if message != msg_id || !matches!(mail.reading_stands(r), Stands::Open | Stands::Failed(_)) {
+        return false;
+    }
+    r.unsubscribe.is_some()
+        && mail.unsubscribe_of(msg_id).is_some()
+        && !matches!(
+            mail.unsub_state(msg_id),
+            Some(crate::mail::UnsubState::Sending | crate::mail::UnsubState::Mailing(_) | crate::mail::UnsubState::Done)
+        )
+}
+
+/// True when the open conversation is a one-way newsletter issue whose bottom Reply button should
+/// stay tucked into `•••` / `R`. Lists the user answers (`prized`) and threads with prior replies
+/// keep their big Reply button.
+pub fn hides_newsletter_reply(mail: &Mail, key: &inbox_api::Key) -> bool {
+    let Some((_, r, _)) = mail.reading_open(key) else {
+        return false;
+    };
+    if r.prized {
+        return false;
+    }
+    mail.reader().page.as_ref().is_none_or(|p| p.key != *key || p.messages.len() <= 1)
 }
 
 /// An open issue's foot: how much of the newsletter the person reads, and the same three choices.
@@ -67,13 +99,17 @@ pub fn foot<S: Host>(k: &Kit, mail: &Mail, key: &inbox_api::Key) -> Option<El> {
     if matches!(stands, Stands::Open | Stands::Failed(_)) {
         out = out.child(word_for::<S>(k, "reading-foot-keep".into(), "Keep", format!("Keep {}", r.name), false, Event::Reading(Act::Keep(n))));
         out = out.child(word_for::<S>(k, "reading-foot-mute".into(), "Mute", format!("Mute {}", r.name), r.advice == Advice::Mute, Event::Reading(Act::Mute(n))));
-        // (Not beside the mail's own button for it.)
+        // One calm Unsubscribe for an open newsletter issue (not repeated in the header or AI rail);
+        // anchored as `unsubscribe-{message}` so ConfirmUnsubscribe opens right at this button.
         let offered = crate::parts::chips::visible_items(mail).is_some_and(|(_, items)| items.iter().any(|i| i.action.kind == inbox_api::ActionKind::Unsubscribe));
-        if r.unsubscribe.is_some() && !offered {
-            out = out.child(word_for::<S>(k, "reading-foot-unsubscribe".into(), "Unsubscribe", format!("Unsubscribe from {}", r.name), r.advice == Advice::Unsubscribe, Event::Unsubscribe(message)));
+        if foot_owns_unsubscribe(mail, key, &message) && !offered {
+            let anchor = format!("unsubscribe-{message}");
+            out = out.child(word_for::<S>(k, anchor, "Unsubscribe", format!("Unsubscribe from {}", r.name), r.advice == Advice::Unsubscribe, Event::Unsubscribe(message)));
         }
     } else if stands == Stands::Muted {
         out = out.child(word_for::<S>(k, "reading-foot-unmute".into(), "Unmute", format!("Unmute {}", r.name), false, Event::Reading(Act::Mute(n))));
+    } else if stands == Stands::Kept {
+        out = out.child(word_for::<S>(k, "reading-foot-unkeep".into(), "Undo", format!("Don't keep {}", r.name), false, Event::Reading(Act::Keep(n))));
     }
     Some(out)
 }
@@ -136,6 +172,11 @@ fn line(k: &Kit, mail: &Mail, n: usize, r: &NewsletterReading) -> El {
         .gap(0.0)
         .radius(theme::depth::row())
         .center_y()
+        .cursor(Cursor::Pointer)
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            s.send(Event::Reading(Act::At(n)), tx);
+            s.send(Event::Reading(Act::Show), tx);
+        })
         .child(avatar)
         .child(
             col()

@@ -333,7 +333,7 @@ fn tones(theme: Theme, dark: bool) -> Tones {
             (0.309, 0.0, 0.0),
             (0.275, 0.0, 0.0),
             (0.0, 0.0),
-            [0.965, 0.930, 0.780, 0.720],
+            [0.965, 0.930, 0.840, 0.775],
             (1.0, 0.0, 0.0),
             (0.78, 0.12, 258.0),
             0.02,
@@ -490,7 +490,7 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
             rule: fill(if quiet { 0.055 } else { v(0.08, 0.17) }),
             edge: fill(if quiet { 0.085 } else { v(0.13, 0.24) }),
             hover: fill(if quiet { 0.035 } else if flush { 0.05 } else { v(0.045, 0.06) }),
-            selected: fill(if quiet { 0.058 } else if flush { 0.11 } else { v(0.075, 0.105) }),
+            selected: fill(if quiet { 0.058 } else if flush { 0.11 } else if m.flush_canvas { 0.14 } else { v(0.075, 0.105) }),
             list_cursor: fill(if quiet { 0.085 } else { v(0.11, 0.145) }),
             // A sheet's row under the keys: faint words hold 4.5:1 on it over the sheet's tone.
             cursor: fill(if quiet { 0.07 } else { v(0.085, 0.13) }),
@@ -1525,6 +1525,7 @@ mod tests {
         let active_side_dark = blend(t3_dark.selected, t3_dark.sidebar);
         assert!(ratio(t3_dark.text, active_side_dark) >= 7.0);
         assert!(ratio(t3_dark.muted, active_side_dark) >= 4.5);
+        assert!(ratio(t3_dark.faint, active_side_dark) >= 4.5);
 
         // T3 Code Light: elevated neutral macOS-style sidebar + flush pure light paper canvas.
         set(Look { dark: false, theme: ThemeRef::built_in(Theme::T3Code), accent: Theme::T3Code.accent(), contrast: false, dates: (0, 0) });

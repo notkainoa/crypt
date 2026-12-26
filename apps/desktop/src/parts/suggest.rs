@@ -24,6 +24,8 @@ fn act(k: &Kit, key: String, words: &'static str, event: Event) -> El {
             .px(8.0)
             .center()
             .radius(6.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(Cursor::Pointer)
             .child(text(words).font(ty::META).color(i.muted).a11y_hidden())

@@ -114,8 +114,8 @@ pub const SETTINGS: &[Setting] = &[
         "oauth client|client id|google cloud credentials|my company needs its own app|azure app registration|admin approval required|client secret|entra|own google client|organization doesnt allow|custom oauth|it department blocked the app|google cloud console|enterprise login|app not verified|tenant id|bring my own client id|blocked by organization"),
     ("updates", "Look for a new version", "update updates upgrade version new latest release build number check software changelog software beta",
         "check for updates|which version do i have|update the app|new version|latest version|am i up to date|upgrade|version number|whats new|install update|about this app|software update|release notes|changelog|is there a newer version|app version|get the latest|build number|auto update|old version"),
-    ("report", "Report a problem or an idea", "report bug problem issue feedback help support contact idea suggestion broken crash error complain feature request team developer makers contact feedback",
-        "report a bug|contact support|send feedback|something is broken|help|i have an idea|app crashed|request a feature|it doesnt work|talk to a human|customer service|complain|suggestion|error message|write to the developers|this is not working|found a bug|tell the makers|how to get help|suggest something|it keeps crashing|who do i contact|give feedback"),
+    ("report", "Report a problem or an idea", "report bug problem issue feedback github public help idea suggestion broken crash error complain feature request",
+        "report a bug|send feedback|something is broken|help|i have an idea|app crashed|request a feature|it doesnt work|complain|suggestion|error message|this is not working|found a bug|how to get help|suggest something|it keeps crashing|give feedback|github issue"),
 ];
 
 /// What Aplos has no setting for, though people look for it: what follows "Aplos has no setting

@@ -467,7 +467,10 @@ fn turn<S: Host>(k: &Kit, mail: &Mail, c: &Ctx, run: &[&ReaderMessage]) -> El {
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
             .cursor(rune::Cursor::Pointer)
-            .child(face(k, mail, c.account, &address, &inbox_core::format::initials(&full), hue))
+            .child({
+                let init = inbox_core::format::initials(&full);
+                face(k, mail, c.account, &address, if init.is_empty() { "?" } else { &init }, hue)
+            })
             .child(text(name.clone()).font(sp.name).color(i.text).a11y_hidden())
             .child(text(when(mail, first.header.date)).font(sp.time).color(i.faint).a11y_hidden())
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -588,7 +591,10 @@ fn digest<S: Host>(k: &Kit, mail: &Mail, c: &Ctx, runs: &[Vec<&ReaderMessage>]) 
                 .focusable(true)
                 .focus_ring(2.0, 1.0, i.accent)
                 .cursor(rune::Cursor::Pointer)
-                .child(face(k, mail, c.account, &address, &inbox_core::format::initials(&full), hue))
+                .child({
+                let init = inbox_core::format::initials(&full);
+                face(k, mail, c.account, &address, if init.is_empty() { "?" } else { &init }, hue)
+            })
                 .child(
                     col()
                         .grow(1.0)

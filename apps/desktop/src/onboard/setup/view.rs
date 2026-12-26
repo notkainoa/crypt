@@ -577,7 +577,16 @@ fn sort(s: &App, k: &Kit, i: &Ink, x: &Setup) -> Vec<El> {
             };
             if writes(s, x) { format!("{what} {ASKED_TOO}") } else { what }
         }),
-        None => (concat!("Sorted on ", mac!(), ", without AI").to_owned(), "Simple rules do it, and none of your mail is sent anywhere. You can add AI any time in Settings.".to_owned()),
+        None => match s.mail.ai_in_use() {
+            Some(p) => (
+                concat!("Sorted on ", mac!(), ", by simple rules").to_owned(),
+                format!("{} stays connected for when you ask, and none of your mail is sent for sorting. You can turn on AI sorting any time in Settings.", name(p).0),
+            ),
+            None => (
+                concat!("Sorted on ", mac!(), ", without AI").to_owned(),
+                "Simple rules do it, and none of your mail is sent anywhere. You can add AI any time in Settings.".to_owned(),
+            ),
+        },
     };
     out.extend(head(i, "setup-on", &title, lead));
     out.push(foot("setup-foot-sort", vec![button(k, "setup-next-sort", words::CONTINUE, true, true, 240.0, |s, tx| s.setup_go(Act::Play, tx))]));

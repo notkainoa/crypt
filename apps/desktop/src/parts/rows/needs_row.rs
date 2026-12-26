@@ -176,6 +176,10 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
     let full = planned.in_sight(state).fit(look, room);
     let asks = why.as_ref().filter(|w| w.words.as_deref().and_then(unquoted).is_some());
     let plan = if asks.is_some_and(|w| wide_of(w.due.as_ref(), w.words.as_deref()) > room - full.reserve(look)) { calm } else { full };
+    let preview = preview.filter(|_| {
+        let said_w = rune::text::measure(&said, &[], WHAT, None).0;
+        wide - said_w - 8.0 >= 60.0
+    });
     let what = match preview {
         Some(rest) => row()
             .key("line")
@@ -183,7 +187,7 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
             .min_w(0.0)
             .gap(8.0)
             .center_y()
-            .child(text(said).key("subject").font(WHAT).color(tone.lead_color).truncate().shrink().min_w(0.0))
+            .child(text(said.clone()).key("subject").font(WHAT).color(tone.lead_color).help_when_truncated(said).truncate().shrink().min_w(0.0))
             .child(text(rest).key("snippet").font(ROW_TEXT).color(tone.tail_color).truncate().grow(1.0).shrink().min_w(0.0)),
         None => text(said.clone()).key("line").font(WHAT).color(tone.lead_color).help_when_truncated(said).truncate().grow(1.0).shrink().min_w(0.0),
     };

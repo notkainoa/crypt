@@ -620,7 +620,8 @@ fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage, as_text: bool) 
             let track = row().key("progress").w(PROGRESS_W).h(2.0).mt(3.0).radius(1.0).fill(i.rule).clip_rounded(1.0).a11y_hidden();
             words = words.child(match of.filter(|n| sized && *n > 0 && got <= *n) {
                 Some(of) => track.child(el().w((PROGRESS_W * (got as f32 / of as f32)).max(2.0)).h(2.0).radius(1.0).fill(i.accent)),
-                // A quarter-length segment crossing the track, over and over.
+                // A quarter-length segment crossing the track, over and over (static fill under Reduce Motion).
+                None if crate::shell::turn::reduced() => track.child(el().w(PROGRESS_W).h(2.0).radius(1.0).fill(i.accent.alpha(0.45))),
                 None => track.child(el().w(PROGRESS_W / 4.0).h(2.0).radius(1.0).fill(i.accent).looping(rune::LoopSpec::slide(1.4, [-1.0, 0.0], [4.0, 0.0]))),
             });
         }
@@ -994,10 +995,11 @@ fn invite<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, look: Rea
                                 let id = id.clone();
                                 move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
                                     let m = ev.mods;
+                                    let plain = !(m.cmd || m.alt || m.ctrl || m.shift);
                                     let answer = match &ev.key {
-                                        rune::Key::Text(t) if !(m.cmd || m.alt || m.ctrl) && t.eq_ignore_ascii_case("y") => Partstat::Accepted,
-                                        rune::Key::Text(t) if !(m.cmd || m.alt || m.ctrl) && t.eq_ignore_ascii_case("m") => Partstat::Tentative,
-                                        rune::Key::Text(t) if !(m.cmd || m.alt || m.ctrl) && t.eq_ignore_ascii_case("d") => Partstat::Declined,
+                                        rune::Key::Text(t) if plain && t.eq_ignore_ascii_case("y") => Partstat::Accepted,
+                                        rune::Key::Text(t) if plain && t.eq_ignore_ascii_case("m") => Partstat::Tentative,
+                                        rune::Key::Text(t) if plain && t.eq_ignore_ascii_case("d") => Partstat::Declined,
                                         _ => return false,
                                     };
                                     if !tx.key_repeat() {
@@ -1161,9 +1163,13 @@ fn folded<S: Host>(k: &Kit, mail: &Mail, account: &str, m: &ReaderMessage, look:
             }
         }
     };
+    let folded_init = inbox_core::format::initials(&face_name(mail, account, me, &who));
+    let folded_init = if folded_init.is_empty() { "?" } else { &folded_init };
     r = r.child(
         el().key("folded-face")
-            .child(turns::face(k, mail, account, &address, &inbox_core::format::initials(&face_name(mail, account, me, &who)), turns::hue_of(&face_key)))
+            .size(turns::FACE, turns::FACE)
+            .min_w(turns::FACE)
+            .child(turns::face(k, mail, account, &address, folded_init, turns::hue_of(&face_key)))
             .help(who_tip.clone())
             .cursor(rune::Cursor::Pointer)
             .on_press_tx(open_details.clone())
@@ -2648,13 +2654,17 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
         });
     // Their face before the name, as Turns has it (Cards).
     let face_key = h.from.address.clone().map(|a| a.to_lowercase()).unwrap_or_else(|| who_said.to_lowercase());
-    let face = turns::face(k, mail, &key.account, h.from.address.as_deref().unwrap_or(""), &inbox_core::format::initials(&face_name(mail, &key.account, me, &who_said)), turns::hue_of(&face_key));
+    let open_init = inbox_core::format::initials(&face_name(mail, &key.account, me, &who_said));
+    let open_init = if open_init.is_empty() { "?" } else { &open_init };
+    let face = turns::face(k, mail, &key.account, h.from.address.as_deref().unwrap_or(""), open_init, turns::hue_of(&face_key));
     // 12 from the face to the name, as on the folded line.
     // The face shows the sender's address tooltip and toggles details on press, without lighting
     // the name's hover pill.
     let face_id = id.clone();
     let face = el()
         .key("face-toggle")
+        .size(turns::FACE, turns::FACE)
+        .min_w(turns::FACE)
         .child(face)
         .mr(4.0)
         .help(name_tip)
@@ -2734,7 +2744,10 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
         let page = matches!(way, crate::mail::UnsubWay::Page(_));
         // The list kept sending after the person left it: a line of its own under this one.
         still = crate::mail::unsub::still_sending(h.date, mail.unsub_done_at(&h.id)).map(|done| crate::parts::unsub::still_sending::<S>(k, mail, &h.id, h.from.address.as_deref(), done));
-        if still.is_none() {
+        // On an open newsletter issue where `reading::foot` owns the single Unsubscribe control,
+        // don't repeat it in the header; when kept/muted/done/still-sending, header keeps it.
+        let in_reading_foot = crate::parts::reading::foot_owns_unsubscribe(mail, key, &h.id);
+        if still.is_none() && (said.is_some() || !in_reading_foot) {
             notes += 1;
             second = second.child(if let Some(said) = said {
                 text(said.clone()).key(format!("unsubscribe-{}", h.id)).font(ty::META).color(i.faint).role("status").label(said)
@@ -3612,7 +3625,10 @@ fn unshowable<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage, look: ReaderLook
             row()
                 .gap(8.0)
                 .child(quiet_button::<S>(k, &format!("show-original-{id}"), "Show original", Event::ShowOriginal(id.clone())))
-                .child(quiet_button::<S>(k, &format!("report-issue-{id}"), crate::words::REPORT_ISSUE, Event::ReportIssue)),
+                .child(
+                    quiet_button::<S>(k, &format!("report-issue-{id}"), crate::words::REPORT_ISSUE, Event::ReportIssue)
+                        .help("Opens a public GitHub issue in your browser; nothing is sent until you submit."),
+                ),
         );
     }
     c
@@ -3810,8 +3826,9 @@ fn action_bar<S: Host>(
     }
 
     // Reply, first and in the same place under every mail that can be answered, whatever is suggested
-    // after it. Under mail that looks like someone it isn't it's there, and quieter.
-    if can_reply && !has_draft && crate::parts::chips::replies_here(mail, key) {
+    // after it. Under mail that looks like someone it isn't it's there, and quieter. Omitted on
+    // one-way newsletter issues (`R` and `•••` still reply whenever wanted); prized/replied lists keep it.
+    if can_reply && !has_draft && !crate::parts::reading::hides_newsletter_reply(mail, key) && crate::parts::chips::replies_here(mail, key) {
         let posing = mail.reader().page.as_ref().is_some_and(|p| p.key == *key && p.messages.iter().any(|m| m.impostor.is_some()));
         let ink = if posing { i.muted } else { i.text };
         // Its key answers the mail the keys are on: with them on an older one, that's another answer
@@ -4830,6 +4847,9 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         .on_key({
             let key_for_keys = key.clone();
             move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+                if crate::parts::notice::reach(s.mail(), ev, tx) || crate::parts::own_addresses::reach(s.accounts(), ev, tx) {
+                    return true;
+                }
                 let plain = !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift);
                 let in_text_field = crate::app::typing(tx);
                 // Plain V swaps Summary <-> Full whenever focus isn't inside a text field,
@@ -4949,8 +4969,12 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     // While the link line shows, the page ends above it (98), unless the pointer is in that
     // strip itself (then the line moves aside instead: shortening the page under the pointer
     // would clip the link it's on and the line would come and go).
-    let hint = print_bar::<S>(k, mail).or_else(|| file_ask_bar::<S>(k, mail)).or_else(|| link_hint::<S>(k, html));
-    let foot = if hint.is_some() && !pointer_low() { LINK_FOOT } else { 0.0 };
+    let interactive_bar = print_bar::<S>(k, mail).or_else(|| file_ask_bar::<S>(k, mail));
+    let blocking_link = interactive_bar.is_some() || html.confirm.is_some() || html.refused.is_some();
+    let hint = interactive_bar.or_else(|| link_hint::<S>(k, html));
+    // Only interactive bars (print progress, attachment prompt, link confirmation/refusal) reserve
+    // bottom room; a passive hover URL pill floats cleanly without jumping the sticky Reply dock.
+    let foot = if blocking_link && !pointer_low() { LINK_FOOT } else { 0.0 };
     col()
         .key("reader-room")
         .w_full()
@@ -5020,7 +5044,8 @@ fn find_bar<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
             let text = s.thread_find().text.clone();
             s.send(Event::ThreadFindQuery(text), tx);
         })
-        .on_input_key(keys);
+        .on_input_key(keys)
+        .dir_by_paragraph();
     let button = |key: &str, glyph: &'static Icon, label: &str, caps: &[&str], event: Event, on: bool| {
         let b = row()
             .key(key.to_owned())
@@ -5033,10 +5058,13 @@ fn find_bar<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
             .focusable(on)
             .focus_ring(2.0, 1.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
+            .cursor(if on { rune::Cursor::Pointer } else { rune::Cursor::Default })
             .child(icon(glyph, 13.0).color(if on { i.muted } else { i.faint }).a11y_hidden());
-        let b = if on { b.on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx)) } else { b };
-        k.interactive(b)
+        if on {
+            k.interactive(b.on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx)))
+        } else {
+            b.disabled(true)
+        }
     };
     let bar = row()
             .key("thread-find")

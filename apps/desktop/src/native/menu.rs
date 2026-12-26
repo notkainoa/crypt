@@ -622,8 +622,8 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
     out.push(Item::separator(Menu("Window")));
     out.push(Item::new(Menu("Window"), "bring-all-to-front", "Bring All to Front", bring_all_to_front));
 
-    // Help: the keyboard shortcuts sheet, then a message to the team (the beta's way to say
-    // what's wrong or missing). AppKit adds its search field to a menu named Help.
+    // Help: the keyboard shortcuts sheet, then links to open a public GitHub issue on
+    // notkainoa/crypt. AppKit adds its search field to a menu named Help.
     out.push(keyed(SHORTCUTS));
     out.push(Item::separator(Menu("Help")));
     out.push(Item::new(Menu("Help"), "send-feedback", w::title(w::SEND_FEEDBACK, true), send_feedback));
@@ -929,12 +929,12 @@ fn command_menu(s: &mut App, tx: &mut Tx) {
     }
 }
 
-/// Help › Send Feedback….
+/// Help › Send Feedback on Public GitHub….
 fn send_feedback(s: &mut App, tx: &mut Tx) {
     super::feedback(s, tx);
 }
 
-/// Help › Report an Issue on GitHub….
+/// Help › Report an Issue on Public GitHub….
 fn report_issue(s: &mut App, tx: &mut Tx) {
     super::report_issue(s, tx);
 }

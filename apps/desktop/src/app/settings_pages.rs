@@ -492,7 +492,7 @@ fn rows_are_spoken_whole() {
     ran.send(Event::SetTextSize(inbox_core::TextSize::Larger));
     for (page, key, said) in [
         (Section::Look, "settings-reset-look", "Put the look back: Reset"),
-        (Section::About, "report-issue-open", "Report a problem or an idea: Report"),
+        (Section::About, "report-issue-open", "Report a problem or an idea: Open GitHub"),
         (Section::Pictures, "gravatar-switch", "Asks Gravatar, which then learns whose mail you read."),
         (Section::Inbox, "auto-archive-signin-switch", "Marks them done once they no longer work."),
         (Section::Look, "view-layout-setting-menu", "A narrow window always opens it over the list."),

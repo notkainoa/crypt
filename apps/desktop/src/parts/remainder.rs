@@ -1,8 +1,8 @@
-//! What Needs you left out, under its last row and under nothing at all when it's empty: how much
-//! new mail went elsewhere, and where, each one press away. A short list is only worth trusting
-//! when it says what it isn't showing.
+//! Unusual senders under Needs you (at the bottom of the list, and when Needs you is empty):
+//! mail that looks like someone it isn't is never in Needs you, but it may be a friend on a new
+//! address who does need the person, and nowhere else in the UI points to it. Everything else
+//! lives in the tabs and sidebar, so no "Also new:" counts are shown here.
 
-use inbox_api::{HomeSection, SidebarBucket};
 use rune::{El, row, text};
 use rune_kit::Kit;
 
@@ -10,7 +10,7 @@ use crate::host::Host;
 use crate::mail::{Event, Mail};
 use crate::theme::{self, ty};
 
-/// One place with new mail in it: "11 updates".
+/// One quiet link for unusual senders when any exist: "1 unusual sender".
 struct Place {
     key: &'static str,
     words: String,
@@ -18,35 +18,11 @@ struct Place {
 }
 
 fn places(mail: &Mail) -> Vec<Place> {
-    let counted = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    let mut out = Vec::new();
-    for (section, one, many) in [(HomeSection::Updates, "update", "updates"), (HomeSection::NewPeople, "from someone new", "from new people")] {
-        // (Those with a warning are said on their own, below.)
-        let n = mail.home_section_unread(section.slug()).saturating_sub(mail.unusual_in(section.slug()).len());
-        if n > 0 {
-            out.push(Place { key: section.slug(), words: counted(n, one, many), event: Event::SetTab(section.slug()) });
-        }
-    }
-    // Mail that looks like someone it isn't is never in Needs you, but it may be a friend on a new
-    // address who does need them: said here, in words that don't cry wolf.
-    if let Some((n, _, _)) = mail.unusual_senders() {
-        out.insert(0, Place { key: "unusual", words: counted(n, "unusual sender", "unusual senders"), event: Event::ShowUnusual });
-    }
-    // The places in the sidebar hold every account's mail; one account's own list doesn't count them.
-    if *mail.band_scope() == inbox_core::MailScope::Inboxes {
-        for (bucket, one, many) in [
-            (SidebarBucket::ReceiptsRecords, "receipt", "receipts"),
-            (SidebarBucket::Newsletters, "newsletter", "newsletters"),
-            (SidebarBucket::EverythingElse, "other", "others"),
-        ] {
-            let scope = crate::mail::dir::bucket_scope(bucket);
-            let n = mail.directory().shown_unread(&scope);
-            if n > 0 {
-                out.push(Place { key: bucket.slug(), words: counted(n, one, many), event: Event::SetScope(scope) });
-            }
-        }
-    }
-    out
+    let Some((n, _, _)) = mail.unusual_senders() else {
+        return Vec::new();
+    };
+    let words = format!("{n} {}", if n == 1 { "unusual sender" } else { "unusual senders" });
+    vec![Place { key: "unusual", words, event: Event::ShowUnusual }]
 }
 
 #[cfg(test)]
@@ -54,14 +30,14 @@ pub(crate) fn said(mail: &Mail) -> Vec<String> {
     places(mail).into_iter().map(|p| p.words).collect()
 }
 
-/// The places as one quiet line of links, or None when nothing new went anywhere else.
+/// Quiet link to unusual senders when present, or `None` when there are none.
 pub fn links<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
     let places = places(mail);
     if places.is_empty() {
         return None;
     }
     let i = theme::ink(k.dark);
-    let mut line = row().key("remainder").w_full().ml(-6.0).gap(4.0).center_y().flex_wrap().child(text("Also new:").font(ty::META).color(i.faint).ml(6.0).mr(2.0));
+    let mut line = row().key("remainder").w_full().ml(-6.0).gap(4.0).center_y().flex_wrap();
     for p in places {
         let event = p.event;
         line = line.child(
@@ -87,7 +63,7 @@ pub fn links<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
     Some(line)
 }
 
-/// The line under Needs you's last row, once the whole list is here.
+/// The quiet unusual-sender link under Needs you's last row, once the whole list is here.
 pub fn line<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
     if !crate::parts::list::needs_you(mail) || mail.list().end() < mail.list().total() {
         return None;

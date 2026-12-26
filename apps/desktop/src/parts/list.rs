@@ -103,13 +103,13 @@ fn newsletters_read<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
             .key("newsletters-read")
             .role("button")
             .label(words.clone())
-            .h(22.0)
-            .px(7.0)
-            .mr(-7.0)
+            .h(28.0)
+            .px(8.0)
+            .mr(-8.0)
             .mb(-3.0)
             .gap(5.0)
             .center_y()
-            .radius(5.0)
+            .radius(6.0)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
             .hover_group()
@@ -628,6 +628,9 @@ pub fn picks_menu(mail: &Mail) -> rune::PopupMenu {
     if can(|r| r.archive) {
         menu = menu.item(keyed(PopupItem::new("archive", format!("{}: {n}", w::title(w::ARCHIVE, false))), "e"));
     }
+    if picked.iter().any(|k| !mail.in_trash(k) && !mail.in_spam(k) && mail.can_remind(k)) {
+        menu = menu.item(keyed(PopupItem::new("remind", w::title(w::REMIND, true)), "h"));
+    }
     if can(|r| r.trash) {
         menu = menu.item(keyed(PopupItem::new("delete", format!("{} {n}", w::title(w::DELETE, false))), "backspace"));
     }
@@ -639,7 +642,7 @@ pub fn picks_menu(mail: &Mail) -> rune::PopupMenu {
         menu = menu.item(keyed(PopupItem::new("star", w::title(if all_starred { "Remove star" } else { w::STAR }, false)), "s"));
     }
     if can(|r| r.read) {
-        menu = menu.item(keyed(PopupItem::new("read", w::title(if all_read { w::MARK_UNREAD } else { w::MARK_READ }, false)), "shift+u"));
+        menu = menu.item(keyed(PopupItem::new("read", w::title(if all_read { w::MARK_UNREAD } else { w::MARK_READ }, false)), "u"));
     }
     let dir = mail.directory();
     let labels = picked.iter().any(|k| mail.rights(k).label && dir.account(&k.account).is_some_and(|a| !a.write_rights.labels.is_empty()));

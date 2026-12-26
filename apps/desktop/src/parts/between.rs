@@ -100,6 +100,8 @@ fn note<S: Host>(k: &Kit, clock: &LocalClock, p: &Promise) -> El {
         .size(28.0, 28.0)
         .center()
         .radius(7.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(icon(&glyphs::CLOSE, 12.0).color(i.muted).a11y_hidden())

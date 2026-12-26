@@ -8783,6 +8783,21 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 if s.mail.going() {
                     s.send(Event::Go('\0'), tx);
                 }
+                if crate::mail::receipts_view::is_records_scope(s.mail.band_scope()) {
+                    let summaries = crate::mail::receipts_view::summaries_from_mail(&s.mail);
+                    let view = crate::mail::receipts_view::ReceiptsView::build(&summaries, &s.mail.receipts, s.mail.clock());
+                    if let Some(&filter) = view.category_counts.visible_filters().get(tab_idx) {
+                        crate::shell::turn::note_nav_source(crate::shell::turn::NavSource::TopTabs);
+                        if matches!(s.mail.selection(), crate::mail::Selection::Reading { .. }) {
+                            s.send(Event::Back, tx);
+                        }
+                        s.mail.receipts_show(|r| r.set_filter(filter));
+                        crate::shell::turn::tend(&s.mail, tx);
+                        tx.scroll_to_instant(list::KEY, 0.0, 0.0);
+                        tx.focus_when_shown(list::KEY, false);
+                    }
+                    return true;
+                }
                 let target_tab = if tab_idx == 4 {
                     (s.mail.signins_here() > 0).then_some(crate::mail::signin::HOME_SIGNINS)
                 } else if s.mail.settings().ai_home_sorting {

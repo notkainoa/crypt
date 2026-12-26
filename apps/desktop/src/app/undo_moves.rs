@@ -315,3 +315,37 @@ fn several_picked_are_dragged_together() {
     ran.send(Event::Undo);
     assert!(needs(&ran, &first) && needs(&ran, &second));
 }
+
+/// Three picked emails moved together via one MoveTriage come back on a single Undo, and moving an
+/// unpicked email leaves existing picks intact.
+#[test]
+fn three_picked_dragged_together_undo_in_one_step_and_unpicked_drag_keeps_picks() {
+    let mut ran = Ran::new("undo-three-picked");
+    let keys: Vec<Key> = (0..ran.rt.state.mail.list().total())
+        .filter_map(|i| match ran.rt.state.mail.list().row(i) {
+            Some(inbox_api::Row::Thread(t)) => Some(t.key.clone()),
+            _ => None,
+        })
+        .take(4)
+        .collect();
+    assert!(keys.len() >= 4, "need at least 4 threads in Needs you");
+    let (a, b, c, d) = (keys[0].clone(), keys[1].clone(), keys[2].clone(), keys[3].clone());
+    let to = |key: &Key| Event::MoveTriage { key: key.clone(), bucket: Some(SidebarBucket::Newsletters), section: None, label: "Newsletters".into() };
+
+    // Pick A and B, drag unpicked D -> only D moves, and A/B remain picked.
+    ran.send(Event::TogglePickOf(a.clone()));
+    ran.send(Event::TogglePickOf(b.clone()));
+    ran.send(to(&d));
+    assert!(needs(&ran, &a) && needs(&ran, &b) && !needs(&ran, &d));
+    assert!(ran.rt.state.mail.is_picked(&a) && ran.rt.state.mail.is_picked(&b), "unpicked drag must keep existing picks");
+    ran.send(Event::Undo);
+    assert!(needs(&ran, &d));
+
+    // Pick A, B, C, drag A -> all three move in one filing and one Undo brings all three back.
+    ran.send(Event::TogglePickOf(c.clone()));
+    assert_eq!(ran.rt.state.mail.picked().len(), 3);
+    ran.send(to(&a));
+    assert!(!needs(&ran, &a) && !needs(&ran, &b) && !needs(&ran, &c), "all three should move together");
+    ran.send(Event::Undo);
+    assert!(needs(&ran, &a) && needs(&ran, &b) && needs(&ran, &c), "one Undo must restore all three");
+}

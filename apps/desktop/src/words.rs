@@ -1083,7 +1083,7 @@ pub fn file_not_here(name: &str) -> String {
 }
 /// A file whose copy couldn't be made to open it.
 pub fn file_not_opened(name: &str) -> String {
-    fill("Couldn't open {name}. Check that this computer has free space, then try again.", &[("name", name)])
+    fill(concat!("Couldn't open {name}. Check that ", mac!(), " has free space, then try again."), &[("name", name)])
 }
 /// Under an opened mail's subject, where no reason says more.
 pub const IN_NEEDS_YOU: &str = "In Needs you";
@@ -1093,7 +1093,7 @@ pub fn move_first(key: &str) -> String {
 }
 /// The row's key on a row that has no button.
 pub const NO_BUTTON_HERE: &str = "This email has no button to press.";
-pub const TARGET_GONE: &str = "That conversation isn't here any more.";
+pub const TARGET_GONE: &str = "That conversation isn't here anymore.";
 /// Everything in a mailbox was to be changed, and mail came that can't be told from it.
 pub const LIST_MOVED: &str = "Nothing was changed: more mail came in meanwhile. Look at the list, then try again.";
 /// Everything was picked, and mail came that can't be told from it.
@@ -1947,7 +1947,7 @@ pub fn files_stayed(names: &str, n: usize) -> String {
 /// Files that couldn't follow a message into its new draft (From changed, or edited after it may
 /// have been sent).
 pub fn files_left(names: &str, n: usize) -> String {
-    fill(form(n, "{names} isn't attached any more. Attach it again before you send.", "{names} aren't attached any more. Attach them again before you send."), &[("names", names)])
+    fill(form(n, "{names} isn't attached anymore. Attach it again before you send.", "{names} aren't attached anymore. Attach them again before you send."), &[("names", names)])
 }
 /// What this Mac's service refused about the Macs, from its word (docs/api.md, "Adding a Mac").
 pub fn refused(word: &str) -> String {
@@ -2000,7 +2000,7 @@ pub fn no_place(key: char) -> Option<&'static str> {
         'o' => "There's no Other here.",
         'd' => "There are no drafts here.",
         't' => "There's no Sent here.",
-        'e' => "There's no Archive here.",
+        'e' => "There's no Done here.",
         '!' => "There's no Spam here.",
         '#' => "There's no Trash here.",
         _ => return None,
@@ -2252,11 +2252,11 @@ pub const CHECKING_FOR_UPDATES: &str = "Checking for updates…";
 pub const UP_TO_DATE: &str = "Aplos Mail is up to date.";
 pub const UPDATE_READY: &str = "A new version of Aplos Mail is ready.";
 pub const RESTART_TO_UPDATE: &str = "Restart to update";
-/// Help's item and ⌘K's: a new message to the team.
-pub const SEND_FEEDBACK: &str = "Send feedback";
-/// ⌘K's and Settings': a new GitHub issue, prefilled, in the browser. Help's says where.
-pub const REPORT_ISSUE: &str = "Report an issue";
-pub const REPORT_ISSUE_ON_GITHUB: &str = "Report an issue on GitHub";
+/// Help's item and ⌘K's: a prefilled public GitHub issue on notkainoa/crypt.
+pub const SEND_FEEDBACK: &str = "Send feedback on public GitHub";
+/// ⌘K's, Settings', and the unshowable-message button: a prefilled public GitHub issue.
+pub const REPORT_ISSUE: &str = "Report an issue on public GitHub";
+pub const REPORT_ISSUE_ON_GITHUB: &str = "Report an issue on public GitHub";
 
 /// After a question Send asks of a message that was to go later.
 pub const STILL_LATER: &str = "It still goes at the time you chose.";

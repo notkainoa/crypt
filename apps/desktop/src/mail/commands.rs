@@ -1051,7 +1051,7 @@ pub fn build_for(s: &Mail, typed: Typed) -> Vec<Command> {
     out.extend(s.between_command());
     out.push(cmd(Group::Settings, w::KEYBOARD_SHORTCUTS, Event::ToggleShortcuts, kb("shortcuts")));
     out.push(cmd(Group::Settings, format!("{}…", w::SEND_FEEDBACK), Event::SendFeedback, &[]));
-    out.push(cmd(Group::Settings, format!("{}…", w::REPORT_ISSUE), Event::ReportIssue, &[]));
+    out.push(cmd(Group::Settings, format!("{}…", w::REPORT_ISSUE_ON_GITHUB), Event::ReportIssue, &[]));
     out
 }
 
@@ -1596,8 +1596,8 @@ pub(crate) fn alias(event: &Event) -> &'static str {
         Event::AddAccount => "sign in log in login connect gmail google outlook microsoft icloud imap",
         Event::TogglePin(_) => "tab",
         Event::ToggleShortcuts => "keys hotkeys help cheat sheet",
-        Event::SendFeedback => "bug report problem beta help support team contact email",
-        Event::ReportIssue => "github bug problem beta help crash broken",
+        Event::SendFeedback => "github public bug report problem feedback help idea suggestion",
+        Event::ReportIssue => "github public bug problem help crash broken issue",
         Event::Clean(super::clean::Act::Open) => "cleanup tidy senders newsletters unsubscribe",
         Event::Screen(super::screen::Act::Turn(_)) => "screener new senders first-time unknown",
         Event::Screen(super::screen::Act::Open) => "screener new senders",

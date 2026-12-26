@@ -55,11 +55,13 @@ pub fn install(version: String) {
             // A full disk can stop both files; say what was kept, plainly.
             let report = path.as_deref().map_or_else(|| "A report couldn't be saved: the disk may be full.".to_owned(), |p| format!("A report was saved to {}.", p.display()));
             let draft = if kept { "" } else { " The message you were writing couldn't be saved." };
-            let detail = format!("Your mail is safe.{draft} {report} You can report it on GitHub: the issue opens in your browser for you to check and submit.");
+            let detail = format!(
+                "Your mail is safe.{draft} {report} You can open a public GitHub issue in your browser: it fills in only the version, system, and crash place for you to review before submitting. Nothing is sent on its own."
+            );
             #[cfg(target_os = "macos")]
-            let chosen = inbox_mac::ask("Aplos Mail ran into a problem and has to close.", &detail, &["Close", "Report an Issue…"]);
+            let chosen = inbox_mac::ask("Aplos Mail ran into a problem and has to close.", &detail, &["Close", "Open Public Issue…"]);
             #[cfg(not(target_os = "macos"))]
-            let chosen = inbox_platform::ask("Aplos Mail ran into a problem and has to close.", &detail, &["Close", "Report an Issue…"]);
+            let chosen = inbox_platform::ask("Aplos Mail ran into a problem and has to close.", &detail, &["Close", "Open Public Issue…"]);
             if chosen == Some(1) {
                 report_on_github(&version);
             }
@@ -73,14 +75,21 @@ fn drawing(thread: &str) -> bool {
     thread.starts_with("inbox-html-")
 }
 
-/// The alert's Report an Issue…: a new GitHub issue in the browser with what can be known as the
-/// app closes (the version, system, chip and the crash reports, this one among them; no profile,
-/// theme or accounts), by the system's own opener (no window is left to open it with).
+/// Prefilled public GitHub issue URL for a crash on `notkainoa/crypt` (version, system, and
+/// sanitized crash places only).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn crash_issue_url(version: &str, folder: Option<&std::path::Path>) -> String {
+    inbox_api::feedback::issue_url(&inbox_server::feedback::crash_facts(version.to_owned(), folder))
+}
+
+/// The alert's Open Public Issue…: a new public GitHub issue on `notkainoa/crypt` in the browser
+/// with only the version, system, chip and sanitized crash places (no profile, theme, accounts,
+/// addresses, names or mail logs), opened by the system's own opener.
 fn report_on_github(version: &str) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let folder = folder();
-        let url = inbox_api::feedback::issue_url(&inbox_server::feedback::crash_facts(version.to_owned(), folder.as_deref()));
+        let url = crash_issue_url(version, folder.as_deref());
         #[cfg(target_os = "macos")]
         let _opened = std::process::Command::new("/usr/bin/open").arg(&url).status();
         #[cfg(not(target_os = "macos"))]
@@ -271,4 +280,35 @@ fn write(version: &str, thread: &str, place: &str, what: &str) -> (Option<PathBu
         let _written = writeln!(f, "\nThen, on thread {thread} at {place}:\n{what}\n\n{backtrace}");
     }
     (Some(path), first)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crash_issue_url_points_to_notkainoa_crypt_and_strips_private_data() {
+        let dir = std::env::temp_dir().join(format!("aplos-crash-issue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("inbox-2026-12-25-150000-7.log"),
+            "Aplos Mail 0.1.0, macOS 26.1\n\n\
+             Panicked on thread main at /Users/jordan.ellis/src/aplos/apps/desktop/src/parts/thread.rs:312:\n\
+             failed rendering email from Nadia Park <nadia@oakbank.example> subject=\"Mortgage Closing\"\n",
+        )
+        .unwrap();
+
+        let url = crash_issue_url("0.1.0 (343) · eb9ef36", Some(&dir));
+        assert!(url.starts_with("https://github.com/notkainoa/crypt/issues/new?"), "{url}");
+        assert!(!url.contains("anomalyco"));
+        assert!(!url.contains("nightmail"));
+        // Decoded check via raw percent-encoded absence & key markers
+        assert!(url.contains("apps%2Fdesktop%2Fsrc%2Fparts%2Fthread.rs%3A312"), "{url}");
+        for forbidden in ["jordan.ellis", "Nadia", "nadia", "oakbank", "Mortgage"] {
+            assert!(!url.contains(forbidden), "leaked {forbidden:?} in {url}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

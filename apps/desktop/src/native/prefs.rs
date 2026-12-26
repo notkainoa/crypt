@@ -111,7 +111,7 @@ pub enum MacChange {
     OpenNotificationSettings,
     /// Email links open in Inbox: the system asks the person to confirm.
     UseForMailLinks,
-    /// Settings' Report an issue: a new GitHub issue in the browser (`report_issue`).
+    /// Settings' Report an issue: a new public GitHub issue on notkainoa/crypt in the browser (`report_issue`).
     ReportIssue,
 }
 

@@ -1,47 +1,59 @@
-//! Feedback to the Crypt team: the message Help › Send Feedback… and ⌘K open, and the text the
-//! agents' `feedback_draft` returns; and the same facts as a GitHub issue's prefilled form (Help ›
-//! Report an Issue on GitHub…, `issue_url`). What it says of the app and this computer, and the
-//! redaction every log line goes through first: no addresses, names, subjects or tokens leave in
-//! it. Pure text, the same native and in the browser; reading the log files is the caller's
-//! (`inbox_server::feedback`).
+//! Public GitHub issue and feedback links for Aplos Mail: Help › Report an Issue on Public
+//! GitHub…, Help › Send Feedback on Public GitHub…, ⌘K, Settings, the crash dialog, and the
+//! agents' `issue_url` / `feedback_draft`.
+//!
+//! Because GitHub issues are public, only the app version, operating system / chip, and
+//! sanitized crash locations with fixed words are prefilled — never email addresses, names,
+//! subjects, folders, server names, user-home paths, or arbitrary log lines that could quote
+//! mail. Nothing is sent automatically: the browser only opens a prefilled form for the person
+//! to review, edit, or delete before submitting.
 
 use crate::{Account, SyncState, TroubleKind};
 
-/// Where feedback goes.
-pub const TO: &str = "crypt@nightmail.dev";
-/// A new issue on Crypt's repository: open to everyone with a GitHub account.
-pub const ISSUES: &str = "https://github.com/anomalyco/crypt/issues/new";
-/// The new issue's title as it opens: the person writes the rest.
-pub const ISSUE_TITLE: &str = "[beta] ";
-/// The label asked for (GitHub keeps it only for people who may label issues).
-pub const ISSUE_LABEL: &str = "beta";
-/// The longest the issue's link may be: browsers and GitHub take more, but some systems' link
-/// handlers cut at about 8,000 characters. The log's oldest lines go first to fit.
+/// Private placeholder if a direct feedback address is ever configured later. Unused: feedback
+/// opens the public GitHub Issues page instead of drafting an email.
+pub const TO: &str = "";
+/// New issue form on the user's own repository (`notkainoa/crypt`). Public to anyone on GitHub.
+pub const ISSUES: &str = "https://github.com/notkainoa/crypt/issues/new";
+/// Default title prefix for a bug report (empty so the person writes their own title).
+pub const ISSUE_TITLE: &str = "";
+/// Default title prefix for feedback.
+pub const FEEDBACK_TITLE: &str = "Feedback: ";
+/// Optional label (unused on personal fork).
+pub const ISSUE_LABEL: &str = "";
+/// Maximum URL length: browsers and OS URL handlers truncate around 8,000 characters. Older
+/// crash lines are dropped first; if still too long, diagnostics are omitted with a notice.
 pub const URL_LIMIT: usize = 7_500;
-/// How many warning and error lines the message carries at most, the newest.
+/// Maximum number of sanitized crash entries kept, newest first.
 pub const LOG_LINES: usize = 20;
-/// The longest a log line may be once redacted.
+/// Maximum characters for a single sanitized line.
 const LINE_CHARS: usize = 200;
 
-/// What the message says of the app and this computer.
+const PUBLIC_NOTICE: &str =
+    "> **Public GitHub issue:** Anything you submit here is visible to everyone. Review the details below and delete anything you don't want public before submitting.";
+
+const TOO_LONG_NOTICE: &str =
+    "Details were too long for the link and were left out.";
+
+/// What a report carries about the app and this computer.
 #[derive(Clone, Debug, Default)]
 pub struct Facts {
     /// The app's whole version: "0.1.0 (1933) · 5973776".
     pub version: String,
     /// "macOS 26.1", "Windows 11 Pro 10.0.26100", "Ubuntu 24.04".
     pub system: String,
-    /// "Apple M2 Max", "x86_64".
+    /// "Apple M2 Max (aarch64)", "x86_64".
     pub chip: String,
-    /// "Slate, dark".
+    /// Kept on the struct for compatibility; omitted from public GitHub issues.
     pub theme: String,
-    /// Each account's kind and how its sync stands (`accounts`); never an address. None where
-    /// they can't be known (a crash's report, written as the app closes).
+    /// Kept on the struct for compatibility; omitted from public GitHub issues.
     pub accounts: Option<Vec<(String, String)>>,
-    /// The log's lines as written, oldest first: `log_summary` picks and redacts them.
+    /// Raw crash lines (oldest first). Only structured crash locations with fixed words survive
+    /// `crash_summary`; arbitrary log lines are dropped so mail content can never leak.
     pub log: Vec<String>,
 }
 
-/// The message: to the team, its subject and its body, the person's words still to come.
+/// Legacy prefill shape retained for API compatibility; `to` is always empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prefill {
     pub to: String,
@@ -49,80 +61,152 @@ pub struct Prefill {
     pub body: String,
 }
 
-/// "Crypt feedback · 0.1.0 (1933)": the version and build, without the commit.
+/// "Aplos Mail feedback · 0.1.0 (1933)": the version and build, without the commit.
 pub fn subject(version: &str) -> String {
     let short = version.split(" · ").next().unwrap_or(version).trim();
     if short.is_empty() { "Aplos Mail feedback".to_owned() } else { format!("Aplos Mail feedback · {short}") }
 }
 
-/// The whole message. The body is the facts, one to a line, the log's summary, then a blank line
-/// and the line the person writes on (the caret goes at its end).
+/// Prefilled public feedback text (no recipient address; Send Feedback opens GitHub instead of
+/// composing an email).
 pub fn prefill(facts: &Facts) -> Prefill {
-    let log = log_summary(facts.log.iter().map(String::as_str));
-    let mut body = block(facts, &log, 0);
-    body.push('\n');
-    Prefill { to: TO.to_owned(), subject: subject(&facts.version), body }
+    let crashes = crash_summary(facts.log.iter().map(String::as_str));
+    Prefill { to: String::new(), subject: subject(&facts.version), body: feedback_body(facts, &crashes, 0) }
 }
 
-/// The new issue's link: its title ("[beta] ", for the person to finish), the label, and a body
-/// with the three questions, a line asking the person to check the facts for anything private,
-/// and the facts (`block`) folded away in <details>. At most `URL_LIMIT` long: the
-/// log's oldest lines are left out first, and the body says how many.
+/// Prefilled public GitHub issue link for reporting a bug or crash on `notkainoa/crypt`.
 pub fn issue_url(facts: &Facts) -> String {
-    let mut log = log_summary(facts.log.iter().map(String::as_str));
+    build_github_url(ISSUE_TITLE, facts, issue_body, issue_body_without_details)
+}
+
+/// Prefilled public GitHub issue link for Send Feedback on `notkainoa/crypt`.
+pub fn feedback_url(facts: &Facts) -> String {
+    build_github_url(FEEDBACK_TITLE, facts, feedback_body, feedback_body_without_details)
+}
+
+fn build_github_url(
+    title: &str,
+    facts: &Facts,
+    with_details: fn(&Facts, &[String], usize) -> String,
+    without_details: fn() -> String,
+) -> String {
+    build_github_url_with_limit(title, facts, with_details, without_details, URL_LIMIT)
+}
+
+fn build_github_url_with_limit(
+    title: &str,
+    facts: &Facts,
+    with_details: fn(&Facts, &[String], usize) -> String,
+    without_details: fn() -> String,
+    limit: usize,
+) -> String {
+    let mut crashes = crash_summary(facts.log.iter().map(String::as_str));
     let mut left_out = 0;
     loop {
-        let url = format!("{ISSUES}?title={}&labels={}&body={}", encode(ISSUE_TITLE), encode(ISSUE_LABEL), encode(&issue_body(facts, &log, left_out)));
-        if url.len() <= URL_LIMIT || log.is_empty() {
+        let body = with_details(facts, &crashes, left_out);
+        let url = format_github_url(title, &body);
+        if url.len() <= limit {
             return url;
         }
-        log.remove(0);
+        if crashes.is_empty() {
+            let short_url = format_github_url(title, &without_details());
+            return if short_url.len() <= limit { short_url } else { ISSUES.to_owned() };
+        }
+        crashes.remove(0);
         left_out += 1;
     }
 }
 
-/// The issue's text, as `issue_url` puts it in the link.
-pub fn issue_body(facts: &Facts, log: &[String], left_out: usize) -> String {
-    // The facts go in a code block: three backticks of their own would end it.
-    let facts = block(facts, log, left_out).replace("```", "'''");
+fn format_github_url(title: &str, body: &str) -> String {
+    let mut query = Vec::new();
+    if !title.is_empty() {
+        query.push(format!("title={}", encode(title)));
+    }
+    if !ISSUE_LABEL.is_empty() {
+        query.push(format!("labels={}", encode(ISSUE_LABEL)));
+    }
+    if !body.is_empty() {
+        query.push(format!("body={}", encode(body)));
+    }
+    if query.is_empty() { ISSUES.to_owned() } else { format!("{ISSUES}?{}", query.join("&")) }
+}
+
+/// The public bug-report issue body placed into `issue_url`.
+pub fn issue_body(facts: &Facts, crashes: &[String], left_out: usize) -> String {
+    let details = block(facts, crashes, left_out).replace("```", "'''");
     format!(
-        "### What happened\n\n\n### What you expected\n\n\n### Steps to reproduce\n1. \n2. \n\n\
-         Before you submit, open **Aplos Mail diagnostics** below and check it for anything private. Aplos Mail hides addresses, names, subjects and tokens, but read it once.\n\n\
-         <details>\n<summary>Aplos Mail diagnostics</summary>\n\n```text\n{facts}```\n\n</details>\n"
+        "{PUBLIC_NOTICE}\n\n\
+         ### What happened\n\n\n\
+         ### What you expected\n\n\n\
+         ### Steps to reproduce\n1. \n2. \n\n\
+         <details>\n<summary>Aplos Mail details (version, system, crash place only)</summary>\n\n```text\n{details}```\n\n</details>\n"
     )
 }
 
-/// The facts, one to a line, then the log's lines (already picked and redacted), each ending in
-/// a line break. `left_out`: older lines dropped to fit a link, said after them.
-fn block(facts: &Facts, log: &[String], left_out: usize) -> String {
+fn issue_body_without_details() -> String {
+    format!(
+        "{PUBLIC_NOTICE}\n\n\
+         ### What happened\n\n\n\
+         ### What you expected\n\n\n\
+         ### Steps to reproduce\n1. \n2. \n\n\
+         _{TOO_LONG_NOTICE}_\n"
+    )
+}
+
+/// The public feedback issue body placed into `feedback_url`.
+pub fn feedback_body(facts: &Facts, crashes: &[String], left_out: usize) -> String {
+    let details = block(facts, crashes, left_out).replace("```", "'''");
+    format!(
+        "{PUBLIC_NOTICE}\n\n\
+         ### Your feedback\n\n\n\
+         <details>\n<summary>Aplos Mail details (version, system, crash place only)</summary>\n\n```text\n{details}```\n\n</details>\n"
+    )
+}
+
+fn feedback_body_without_details() -> String {
+    format!(
+        "{PUBLIC_NOTICE}\n\n\
+         ### Your feedback\n\n\n\
+         _{TOO_LONG_NOTICE}_\n"
+    )
+}
+
+/// Only the app version, OS/chip, and sanitized crash places with fixed words.
+/// Never includes accounts, server names, folders, addresses, names, subjects, or mail logs.
+fn block(facts: &Facts, crashes: &[String], left_out: usize) -> String {
     let mut body = String::new();
-    body.push_str(&format!("Aplos Mail {}\n", facts.version));
-    let machine = [facts.system.as_str(), facts.chip.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+    let version = sanitize_header_field(&facts.version);
+    if !version.is_empty() {
+        body.push_str(&format!("Aplos Mail {version}\n"));
+    } else {
+        body.push_str("Aplos Mail\n");
+    }
+    let system = sanitize_header_field(&facts.system);
+    let chip = sanitize_header_field(&facts.chip);
+    let machine = [system.as_str(), chip.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
     if !machine.is_empty() {
         body.push_str(&format!("{machine}\n"));
     }
-    if !facts.theme.is_empty() {
-        body.push_str(&format!("Theme: {}\n", facts.theme));
-    }
-    if let Some(accounts) = &facts.accounts {
-        let (accounts, sync) = account_lines(accounts);
-        body.push_str(&format!("Accounts: {accounts}\n"));
-        if let Some(sync) = sync {
-            body.push_str(&format!("Sync: {sync}\n"));
-        }
-    }
-    if log.is_empty() && left_out == 0 {
-        body.push_str("Recent warnings and errors: none\n");
+    if crashes.is_empty() && left_out == 0 {
+        body.push_str("Recent crashes: none\n");
     } else {
-        body.push_str("Recent warnings and errors (addresses, names, subjects and tokens hidden):\n");
-        for line in log {
+        body.push_str("Recent crashes (place and fixed words only):\n");
+        for line in crashes {
             body.push_str(&format!("  {line}\n"));
         }
         if left_out > 0 {
-            body.push_str(&format!("  ({left_out} older {} left out to fit the link)\n", if left_out == 1 { "line" } else { "lines" }));
+            body.push_str(&format!(
+                "  ({left_out} older {} left out to fit the link)\n",
+                if left_out == 1 { "crash line" } else { "crash lines" }
+            ));
         }
     }
     body
+}
+
+fn sanitize_header_field(raw: &str) -> String {
+    let clean = redact(raw).replace(['\r', '\n'], " ");
+    clean.trim().to_owned()
 }
 
 /// A URL query's value: everything but letters, digits and -._~ as %XX of its UTF-8 bytes.
@@ -180,58 +264,176 @@ fn sync_word(a: &Account) -> &'static str {
     }
 }
 
-/// "3 (Gmail 2, IMAP 1)" and "Gmail 2 up to date · IMAP 1 offline": counts by kind, then by sync
-/// within each kind, kinds in the order they first appear.
-fn account_lines(accounts: &[(String, String)]) -> (String, Option<String>) {
-    if accounts.is_empty() {
-        return ("none".to_owned(), None);
-    }
-    let mut kinds: Vec<(&str, Vec<(&str, usize)>)> = Vec::new();
-    for (kind, sync) in accounts {
-        let at = match kinds.iter().position(|(k, _)| k == kind) {
-            Some(at) => at,
-            None => {
-                kinds.push((kind, Vec::new()));
-                kinds.len() - 1
-            }
-        };
-        let states = &mut kinds[at].1;
-        match states.iter_mut().find(|(s, _)| s == sync) {
-            Some((_, n)) => *n += 1,
-            None => states.push((sync, 1)),
-        }
-    }
-    let count = |states: &[(&str, usize)]| states.iter().map(|(_, n)| n).sum::<usize>();
-    let by_kind = kinds.iter().map(|(k, states)| format!("{k} {}", count(states))).collect::<Vec<_>>().join(", ");
-    let sync = kinds
-        .iter()
-        .map(|(k, states)| format!("{k} {}", states.iter().map(|(s, n)| format!("{n} {s}")).collect::<Vec<_>>().join(", ")))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    (format!("{} ({by_kind})", accounts.len()), Some(sync))
-}
-
-/// The newest warning and error lines, redacted, at most `LOG_LINES`, oldest first. A line
-/// repeated back to back is kept once, with how many times it came.
-pub fn log_summary<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+/// Filters and sanitizes crash lines only: keeps fixed words ("panicked" / "caught a panic"),
+/// a safe thread identifier, and a relative source place (`file.rs:line`). Drops any non-crash
+/// log line so lines that could quote an email, folder, server, or person's name never enter a
+/// public issue.
+pub fn crash_summary<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<(String, usize)> = Vec::new();
     for line in lines {
-        let line = line.trim();
-        if line.is_empty() || !warning(line) {
+        let Some(clean) = sanitize_crash_line(line) else {
             continue;
-        }
-        // The service's own lines say "inbox:", the engine's notes "inbox-engine:".
-        let line = match line.strip_prefix("inbox-engine: ") {
-            Some(rest) => format!("engine: {}", redact(rest)),
-            None => redact(line.strip_prefix("inbox: ").unwrap_or(line)),
         };
         match out.last_mut() {
-            Some((last, n)) if *last == line => *n += 1,
-            _ => out.push((line, 1)),
+            Some((last, n)) if *last == clean => *n += 1,
+            _ => out.push((clean, 1)),
         }
     }
     let skip = out.len().saturating_sub(LOG_LINES);
     out.into_iter().skip(skip).map(|(line, n)| if n > 1 { format!("{line} (×{n})") } else { line }).collect()
+}
+
+/// Backwards-compatible alias that now keeps only sanitized crash places and fixed words.
+pub fn log_summary<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+    crash_summary(lines)
+}
+
+/// Turns one crash-report header line into fixed words + safe thread name + relative source
+/// location (`apps/desktop/src/app.rs:42`). Returns `None` for non-crash log lines, and always
+/// drops any dynamic panic message payload after the source location.
+pub fn sanitize_crash_line(raw: &str) -> Option<String> {
+    let line = raw.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let on = line.find("on thread ")?;
+    let before = &line[..on];
+    let lower_before = before.to_ascii_lowercase();
+    if !lower_before.contains("panic") && !lower_before.contains("caught") && !lower_before.contains("crash report") {
+        return None;
+    }
+    let fixed = if lower_before.contains("caught") { "caught a panic" } else { "panicked" };
+
+    // Optional timestamp from `crash report YYYY-MM-DD HH:MM: ...` (digits, '-', ':', ' ' only).
+    let stamp = before
+        .strip_prefix("crash report ")
+        .and_then(|rest| rest.split(':').take(2).collect::<Vec<_>>().join(":").into())
+        .map(|s: String| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.len() <= 20 && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | ' ')));
+
+    let rest = &line[on + "on thread ".len()..];
+    let (raw_thread, raw_place) = match rest.find(" at ") {
+        Some(at) => (&rest[..at], Some(&rest[at + 4..])),
+        None => (rest, None),
+    };
+    let thread = sanitize_thread_name(raw_thread);
+    let place = raw_place.and_then(sanitize_source_place);
+
+    let mut out = String::new();
+    if let Some(st) = stamp {
+        out.push_str(&format!("crash report {st}: "));
+    }
+    out.push_str(&format!("{fixed} on thread {thread}"));
+    if let Some(p) = place {
+        out.push_str(&format!(" at {p}"));
+    }
+    if out.chars().count() > LINE_CHARS {
+        out = out.chars().take(LINE_CHARS - 1).collect::<String>() + "…";
+    }
+    Some(out)
+}
+
+fn sanitize_thread_name(raw: &str) -> String {
+    let first = raw.trim().trim_end_matches([':', ',', ';']);
+    if first.is_empty()
+        || first.contains('@')
+        || first.contains('/')
+        || first.contains('\\')
+        || !first.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return "unnamed".to_owned();
+    }
+    first.chars().take(32).collect()
+}
+
+/// Keeps only a repo-relative source path and line number (`apps/desktop/src/app.rs:42` or
+/// `file.rs:42`), stripping home directories, drive letters, usernames, and any trailing panic
+/// payload.
+fn sanitize_source_place(raw: &str) -> Option<String> {
+    // Cut at ", " or ": " or whitespace — panic payloads follow ": " or ", the app went on:".
+    let cut = raw
+        .find(", ")
+        .into_iter()
+        .chain(raw.find(": "))
+        .chain(raw.find(char::is_whitespace))
+        .min()
+        .unwrap_or(raw.len());
+    let candidate = raw[..cut].trim().trim_end_matches(':');
+    if candidate.is_empty() || candidate.contains('@') {
+        return None;
+    }
+
+    let norm = candidate.replace('\\', "/");
+
+    // Extract optional trailing :line or :line:col so path stripping never loses the line number.
+    let (path_part, line_suffix) = split_file_line(&norm);
+
+    let clean_path = strip_to_repo_relative(path_part)?;
+    let full = match line_suffix {
+        Some(sfx) => format!("{clean_path}{sfx}"),
+        None => clean_path,
+    };
+    let clean = redact(&full);
+    if clean.is_empty() || clean.contains('@') || clean.contains("[address]") {
+        return None;
+    }
+    Some(clean)
+}
+
+fn split_file_line(s: &str) -> (&str, Option<&str>) {
+    // Handle `file.rs:123` or `file.rs:123:45`.
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    let mut suffix_start = None;
+    for _ in 0..2 {
+        if let Some(colon) = s[..end].rfind(':') {
+            let tail = &s[colon + 1..end];
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+                suffix_start = Some(colon);
+                end = colon;
+                continue;
+            }
+        }
+        break;
+    }
+    match suffix_start {
+        Some(idx) => (&s[..idx], Some(&s[idx..])),
+        None => (s, None),
+    }
+}
+
+fn strip_to_repo_relative(path: &str) -> Option<String> {
+    // Already repo-relative: keep intact (idempotent when sanitized twice).
+    for prefix in ["apps/", "crates/", "src/"] {
+        if path.starts_with(prefix) && is_safe_source_path(path) {
+            return Some(path.to_owned());
+        }
+    }
+    // Prefer a known repository/toolchain relative root so full local paths (including
+    // `/Users/<name>/...` or a Windows user home directory) never leak.
+    for anchor in ["/apps/", "/crates/", "/src/", "/.cargo/registry/src/", "/rustc/"] {
+        if let Some(idx) = path.find(anchor) {
+            let rel = &path[idx + 1..];
+            if is_safe_source_path(rel) {
+                return Some(rel.to_owned());
+            }
+        }
+    }
+    // Any other path (including absolute paths like `/Users/alice/secret/foo.rs` or
+    // a Windows home path): keep ONLY the basename (`foo.rs`), never parent folders.
+    let file = path.rsplit('/').next().unwrap_or(path);
+    if !file.is_empty() && is_safe_source_path(file) && file.contains('.') {
+        Some(file.to_owned())
+    } else {
+        None
+    }
+}
+
+fn is_safe_source_path(p: &str) -> bool {
+    !p.is_empty()
+        && !p.contains("..")
+        && !p.contains('@')
+        && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
 }
 
 /// Whether a log line tells of something going wrong: a warning or an error, a panic, a refusal.
@@ -245,10 +447,8 @@ pub fn warning(line: &str) -> bool {
     WORDS.iter().any(|w| lower.contains(w))
 }
 
-/// One log line with what could say who the person is or what their mail says taken out:
-/// addresses, the names beside them, quoted text (subjects, file names, snippets), the values of
-/// fields such as subject, from, to, name, password and token, URL queries, bearer tokens, long
-/// opaque strings (keys, tokens, ids) and the account name in home folder paths.
+/// Redacts addresses, names beside them, quoted text, keyed fields, URL queries, bearer tokens,
+/// long opaque tokens, and user-home directory names from a string.
 pub fn redact(line: &str) -> String {
     let mut s = home_paths(line);
     s = url_queries(&s);
@@ -264,10 +464,10 @@ pub fn redact(line: &str) -> String {
     s
 }
 
-/// "/Users/ana/…", "/home/ana/…", "C:\Users\ana\…": the account's name hidden.
+/// "/Users/ana/…", "/home/ana/…", "C:\Users\ana\…", "C:/Users/ana/…": the account's name hidden.
 fn home_paths(s: &str) -> String {
     let mut out = s.to_owned();
-    for (root, sep) in [("/Users/", '/'), ("/home/", '/'), ("\\Users\\", '\\')] {
+    for (root, sep) in [("/Users/", '/'), ("/home/", '/'), ("\\Users\\", '\\'), ("/users/", '/')] {
         let mut at = 0;
         while let Some(found) = out[at..].find(root) {
             let start = at + found + root.len();
@@ -324,8 +524,7 @@ const KEYS: [&str; 26] = [
     "user", "username", "login", "password", "passwd", "token", "access_token", "refresh_token", "secret", "code", "cookie", "authorization",
 ];
 
-/// A field's value hidden: from after "key:" or "key=" to the next , ; & ) } or the line's end. A
-/// short number stays ("code: 404", "to: 3").
+/// A field's value hidden: from after "key:" or "key=" to the next , ; & ) } or the line's end.
 fn keyed(s: &str) -> String {
     let lower = s.to_ascii_lowercase();
     let bytes = s.as_bytes();
@@ -335,7 +534,6 @@ fn keyed(s: &str) -> String {
         while let Some(found) = lower[from..].find(key) {
             let start = from + found;
             from = start + key.len();
-            // A whole word: not inside "photo" or "autosubject".
             let before_ok = start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_' || bytes[start - 1] == b'-');
             let mut v = start + key.len();
             if v < bytes.len() && bytes[v] == b'"' {
@@ -475,4 +673,144 @@ fn replace_spans(s: &str, mut spans: Vec<(usize, usize)>, with: &str) -> String 
     }
     out.push_str(&s[at..]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(encoded: &str) -> String {
+        let mut bytes = Vec::with_capacity(encoded.len());
+        let b = encoded.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let Ok(v) = u8::from_str_radix(&encoded[i + 1..i + 3], 16) {
+                    bytes.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            bytes.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn issue_and_feedback_urls_point_only_to_notkainoa_crypt_and_warn_public() {
+        assert_eq!(ISSUES, "https://github.com/notkainoa/crypt/issues/new");
+        assert!(TO.is_empty());
+        assert!(!ISSUES.contains("anomalyco"));
+        assert!(!TO.contains("nightmail"));
+
+        let facts = Facts {
+            version: "0.1.0 (343) · eb9ef36".into(),
+            system: "macOS 26.1".into(),
+            chip: "Apple M2 Max (aarch64)".into(),
+            theme: "Slate, dark".into(),
+            accounts: Some(vec![("Gmail".into(), "up to date".into())]),
+            log: vec![],
+        };
+
+        for url in [issue_url(&facts), feedback_url(&facts)] {
+            assert!(url.starts_with("https://github.com/notkainoa/crypt/issues/new?"), "{url}");
+            assert!(!url.contains("anomalyco"));
+            assert!(!url.contains("nightmail"));
+            let decoded = decode(&url);
+            assert!(decoded.contains("Public GitHub issue"), "missing public warning: {decoded}");
+            assert!(decoded.contains("Aplos Mail 0.1.0 (343) · eb9ef36"));
+            assert!(decoded.contains("macOS 26.1 · Apple M2 Max (aarch64)"));
+            // Accounts and theme are not included in public issue details.
+            assert!(!decoded.contains("Gmail"));
+            assert!(!decoded.contains("Slate"));
+        }
+
+        let p = prefill(&facts);
+        assert!(p.to.is_empty());
+        assert!(!p.body.contains("nightmail"));
+        assert!(p.body.contains("Public GitHub issue"));
+    }
+
+    #[test]
+    fn crash_sanitization_strips_names_addresses_paths_folders_servers_and_mail_logs() {
+        let facts = Facts {
+            version: "0.1.0 (343) · eb9ef36".into(),
+            system: "macOS 26.1".into(),
+            chip: "Apple M2 Max".into(),
+            theme: "Slate, dark".into(),
+            accounts: Some(vec![("IMAP".into(), "offline".into())]),
+            log: vec![
+                // Arbitrary mail/sync log lines must be dropped completely.
+                "inbox-engine: error fetching folder 'Taxes 2026' from imap.harborbank.example for Dana Vance <dana@harborbank.example> subject=\"Wire Transfer\"".into(),
+                "inbox: warn failed to parse message from bob@fieldnote.example in folder Confidential".into(),
+                // Mac home path + panic payload quoting an email.
+                "crash report 2026-12-25 14:30: panicked on thread main at /Users/jordan.ellis/src/aplos/apps/desktop/src/app.rs:42: failed on Alice Vance <alice@acme.example> subject=\"Q4 Payroll\"".into(),
+                // Windows home path + non-repo folder with username.
+                r#"crash report 2026-12-25 14:31: caught a panic on thread worker-1 at C:\Users\ana.smith\private-folder\custom_pane.rs:99, the app went on: folder='HR'"#.into(),
+                // Thread name carrying an email address must be replaced with unnamed.
+                "Panicked on thread alice@acme.example at /home/secretuser/work/crates/inbox-store/src/lib.rs:17: token=abcd1234efgh5678ijkl9012".into(),
+            ],
+        };
+
+        let url = issue_url(&facts);
+        let decoded = decode(&url);
+
+        // Kept: relative source location and fixed words only.
+        assert!(decoded.contains("crash report 2026-12-25 14:30: panicked on thread main at apps/desktop/src/app.rs:42"), "{decoded}");
+        assert!(decoded.contains("crash report 2026-12-25 14:31: caught a panic on thread worker-1 at custom_pane.rs:99"), "{decoded}");
+        assert!(decoded.contains("panicked on thread unnamed at crates/inbox-store/src/lib.rs:17"), "{decoded}");
+
+        // Never leaked: names, addresses, subjects, folders, servers, user paths, or mail logs.
+        for forbidden in [
+            "jordan.ellis",
+            "ana.smith",
+            "secretuser",
+            "private-folder",
+            "Alice",
+            "Vance",
+            "alice@acme.example",
+            "dana@harborbank.example",
+            "bob@fieldnote.example",
+            "Q4 Payroll",
+            "Wire Transfer",
+            "Taxes 2026",
+            "Confidential",
+            "imap.harborbank.example",
+            "abcd1234efgh5678ijkl9012",
+        ] {
+            assert!(!decoded.contains(forbidden), "leaked {forbidden:?} in {decoded}");
+            assert!(!url.contains(forbidden), "leaked {forbidden:?} in url");
+        }
+    }
+
+    #[test]
+    fn oversized_details_are_trimmed_or_omitted_with_notice() {
+        // Case 1: many distinct crash lines -> oldest dropped with notice, stays within limit.
+        let many_crashes = (0..20)
+            .map(|i| format!("crash report 2026-12-25 14:{:02}: panicked on thread worker-{i} at apps/desktop/src/parts/very_long_module_name_{i}.rs:{i}", i % 60))
+            .collect();
+        let facts = Facts {
+            version: "0.1.0".into(),
+            system: "macOS 26.1".into(),
+            log: many_crashes,
+            ..Facts::default()
+        };
+        let url = issue_url(&facts);
+        assert!(url.len() <= URL_LIMIT, "len {} > {URL_LIMIT}", url.len());
+        let trimmed = build_github_url_with_limit(ISSUE_TITLE, &facts, issue_body, issue_body_without_details, 1_400);
+        assert!(trimmed.len() <= 1_400, "len {} > 1400", trimmed.len());
+        let decoded_trimmed = decode(&trimmed);
+        assert!(decoded_trimmed.contains("left out to fit the link"), "expected dropped-lines notice in {decoded_trimmed}");
+
+        // Case 2: even with zero crashes, when the details block still exceeds the link limit,
+        // details are omitted with a plain notice.
+        let bare = Facts { version: "0.1.0 (343) · eb9ef36".into(), system: "macOS 26.1".into(), ..Facts::default() };
+        let full_len = issue_url(&bare).len();
+        let omitted_limit = full_len - 10;
+        let short = build_github_url_with_limit(ISSUE_TITLE, &bare, issue_body, issue_body_without_details, omitted_limit);
+        assert!(short.len() <= omitted_limit, "len {} > {omitted_limit}", short.len());
+        let decoded = decode(&short);
+        assert!(decoded.contains(TOO_LONG_NOTICE), "expected too-long notice in {decoded}");
+    }
 }
