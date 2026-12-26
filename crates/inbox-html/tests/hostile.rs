@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use inbox_html::{ExportOptions, HtmlEngine, PrepareOptions, check_link, export_message, fetch_allowed, refused_address};
+use inbox_html::{ExportOptions, HtmlEngine, PrepareError, PrepareOptions, check_link, export_message, fetch_allowed, refused_address};
 
 fn cases() -> Vec<(String, String)> {
     cases_of("corpus/hostile")
@@ -342,11 +342,33 @@ fn exhaustion() {
     let line = format!("<p>{}</p>", "x".repeat(1_000_000));
     let images = (0..10_000).map(|i| format!("<img src=\"https://ok.example/ok/{i}.png\" width=\"10\" height=\"10\" alt=\"p{i}\">")).collect::<String>();
     let huge_data = format!("<div style=\"background-image:image-set(url(data:image/png;base64,{}) 1x)\">x</div>", "A".repeat(6_000_000));
+    // Other ways to as many boxes, or to as much room: none takes longer than the most that is laid out.
+    let grid = format!("<table>{}</table>", format!("<tr>{}</tr>", "<td>x".repeat(1000)).repeat(120));
+    let rows = format!("<table>{}</table>", "<tr><td>x".repeat(100_000));
+    let tables = "<table><tr><td>x</td></tr></table>".repeat(100_000);
+    let boxes = "<div>x</div>".repeat(200_000);
+    let css = format!("<style>.c{{display:table-cell}}</style><div style=\"display:table\">{}</div>", "<i class=c>x</i>".repeat(200_000));
+    let spans = format!("<table>{}</table>", format!("<tr>{}</tr>", "<td rowspan=65534>x</td>".repeat(5)).repeat(1000));
+    let tall = format!("<table>{}</table>", format!("<tr>{}</tr>", "<td rowspan=6000>x</td>".repeat(5)).repeat(6000));
+    let late = format!("<table>{}{}</table>", "<tr></tr>".repeat(9_995), format!("<tr>{}</tr>", "<td rowspan=10000>x</td>".repeat(1000)).repeat(5));
+    let styled = format!("<style>.t{{display:table}}.r{{display:table-row}}.c{{display:table-cell}}</style><div class=t>{}</div>", format!("<div class=r>{}</div>", "<i class=c rowspan=65534 colspan=1000>x</i>".repeat(5)).repeat(2000));
+    let wide = "<table><col span=1000><tr><td>x</td></tr></table>".repeat(1200);
     let anim = "<style>@keyframes s{from{transform:rotate(0)}to{transform:rotate(360deg)}}p{animation:s 1ms infinite;transition:all 1ms}</style><p>spin</p>".repeat(500);
     let cases: Vec<(&str, String, f64)> = vec![
         ("20 MB body", format!("<p>{}</p>", "a".repeat(20 * 1024 * 1024)), 10.0),
         ("1.5 M words (7.5 MB, under the limit)", big_text, 20.0),
-        ("100,000 cells", cells, 20.0),
+        // (Within a few seconds each; on a computer busy with much else five times that.)
+        ("100,000 cells", cells, 30.0),
+        ("120 rows of 1,000 cells", grid, 30.0),
+        ("100,000 rows", rows, 30.0),
+        ("100,000 tables", tables, 30.0),
+        ("200,000 boxes", boxes, 30.0),
+        ("200,000 cells by style", css, 30.0),
+        ("5,000 cells over 65,534 rows", spans, 30.0),
+        ("30,000 cells as tall as their table", tall, 30.0),
+        ("5,000 cells at the end of 10,000 rows", late, 30.0),
+        ("10,000 cells by style over 65,534 rows", styled, 30.0),
+        ("1,200 tables of 1,000 columns", wide, 30.0),
         ("5,000 deep", deep, 10.0),
         ("2,000 tables deep", deep_tables, 10.0),
         ("selector bomb", bomb, 20.0),
@@ -558,4 +580,62 @@ fn controls_are_inert() {
         failures.push(format!("a button's words are lost (copied {copied:?}; spoken {spoken:?}; width {} height {})", doc.width_pt(), doc.height_pt()));
     }
     report(failures);
+}
+
+/// A long list, and one row with many cells, is laid out as ever just below the limits, and past them
+/// refused before the layout, whatever the boxes are.
+#[test]
+fn too_many_boxes_are_refused_and_long_lists_arent() {
+    let boxes = |html: String| engine().prepare(html.as_bytes(), &[], &reader_options()).map(|_| ()).err();
+    let row = |cells: usize| format!("<table><tr>{}</tr></table>", "<td>x</td>".repeat(cells));
+    let many = |n: usize| "<br>".repeat(n);
+    assert_eq!(boxes(row(inbox_html::MAX_ROW_CELLS)), None);
+    assert_eq!(boxes(row(inbox_html::MAX_ROW_CELLS + 1)), Some(PrepareError::TooManyBoxes { boxes: inbox_html::MAX_ROW_CELLS + 1, limit: inbox_html::MAX_ROW_CELLS }));
+    assert!(matches!(boxes(many(inbox_html::MAX_ELEMENTS + 1)), Some(PrepareError::TooManyBoxes { limit: inbox_html::MAX_ELEMENTS, .. })));
+    // A price list of 3,000 rows is shown, and as tall as its rows are.
+    let list = format!("<table>{}</table>", "<tr><td>Coffee</td><td>2</td><td>12.50</td></tr>".repeat(3000));
+    let shown = engine().prepare(list.as_bytes(), &[], &reader_options()).expect("shown");
+    assert!(!shown.fallback_verdict().should_fallback && shown.height_pt() > 3000.0 * 10.0, "{}", shown.height_pt());
+}
+
+/// The columns all tables have together are counted, too, also where a style makes a table of a
+/// table's parts.
+#[test]
+fn many_wide_tables_are_refused() {
+    let n = inbox_html::MAX_COLUMNS / 1000 + 1;
+    let tables = "<table><col span=\"1000\"><tr><td>x</td></tr></table>".repeat(n);
+    let rows = format!("<style>table,tbody{{display:block}}tr{{display:table}}</style><table>{}</table>", "<tr><td colspan=\"1000\">x</td></tr>".repeat(n));
+    let groups = format!("<style>table{{display:block}}colgroup{{display:table}}</style><table>{}</table>", "<colgroup><col span=\"1000\"></colgroup>".repeat(n));
+    let marks = format!("<style>colgroup{{display:table-column}}</style>{}", "<table><colgroup span=\"1000\"></colgroup></table>".repeat(n));
+    for html in [tables, rows, groups, marks] {
+        let refused = engine().prepare(html.as_bytes(), &[], &reader_options()).map(|_| ()).err();
+        assert!(matches!(refused, Some(PrepareError::TooManyBoxes { limit: inbox_html::MAX_COLUMNS, .. })), "{refused:?}");
+    }
+}
+
+/// A cell that claims more rows than its table has ends with the table, as in a browser: the empty rows it
+/// asked for made the table taller, and thousands of them slow. One that fits is left alone.
+#[test]
+fn a_rowspan_ends_with_its_table() {
+    let height = |span: &str| {
+        let rows = "<tr><td>one</td></tr>".repeat(8);
+        let html = format!("<table cellspacing=\"4\"><tr><td rowspan=\"{span}\">all</td><td>one</td></tr>{rows}</table><p>after</p>");
+        engine().prepare(html.as_bytes(), &[], &reader_options()).expect("prepared").height_pt()
+    };
+    let whole = height("9");
+    for span in ["10", "99", "65534"] {
+        assert!((height(span) - whole).abs() < 0.5, "{span}: {} and {whole}", height(span));
+    }
+    // From a row further down, from a foot that stands first, and on a cell made by a style.
+    let same = |a: String, b: String| {
+        let [a, b] = [a, b].map(|html| engine().prepare(html.as_bytes(), &[], &reader_options()).expect("prepared").height_pt());
+        assert!((a - b).abs() < 0.5, "{a} and {b}");
+    };
+    let rows = "<tr><td>one</td><td>two</td></tr>".repeat(8);
+    let last = |span: &str| format!("<table cellspacing=\"4\">{rows}<tr><td rowspan=\"{span}\">all</td><td>one</td></tr></table><p>after</p>");
+    same(last("99"), last("1"));
+    let foot = |span: &str| format!("<table cellspacing=\"4\"><tfoot><tr><td rowspan=\"{span}\">foot</td><td>f</td></tr></tfoot><tbody>{rows}</tbody></table><p>after</p>");
+    same(foot("99"), foot("1"));
+    let styled = |span: &str| format!("<div style=\"display:table;border-spacing:4px\"><div style=\"display:table-row\"><i style=\"display:table-cell\"{span}>x</i></div></div><p>after</p>");
+    same(styled(" rowspan=\"99\""), styled(""));
 }

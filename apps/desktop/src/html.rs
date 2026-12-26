@@ -1048,9 +1048,10 @@ impl Html {
             }
             let t0 = Instant::now();
             entry.bytes = done.bytes;
-            // The engine gave up on it with a panic (its own catch, or the worker's): it shows as
-            // its text, as before; with no text it can't be shown (the reader marks it).
-            if matches!(done.result, Err(PrepareError::EnginePanic)) {
+            // The engine gave up on it with a panic (its own catch, or the worker's), or before it was laid
+            // out for being too large: it shows as its text, as before; with no text it can't be shown
+            // (the reader marks it).
+            if matches!(done.result, Err(PrepareError::EnginePanic | PrepareError::TooManyBoxes { .. })) {
                 self.panicked.insert(done.id.clone());
             }
             entry.asked_ahead = false;
