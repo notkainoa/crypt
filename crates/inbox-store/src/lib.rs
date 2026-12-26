@@ -83,6 +83,14 @@ pub enum Error {
     Sql(#[from] rusqlite::Error),
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// A test's way to prove each net (`inbox_domain::caught`): `INBOX_TEST_PANIC=<places>` breaks the reading of a
+/// mail that says "panic-test" there, as the reader's own nets are proven in the app.
+pub fn break_on_purpose(place: &str, words: &str) {
+    if cfg!(feature = "lab") && words.contains("panic-test") && inbox_source::lab_var!("INBOX_TEST_PANIC").is_ok_and(|places| places.split(',').any(|p| p == place)) {
+        panic!("broken on purpose: {place}");
+    }
+}
 /// What the engine says of a store failure (here, beside the error: inbox-api has no store).
 impl From<Error> for inbox_api::Fault {
     fn from(e: Error) -> Self {

@@ -91,10 +91,11 @@ impl App {
         }
     }
 
-    /// The page or Settings closed with a signature or a snippet open: neither is any more (`control` waits
+    /// The page, Settings or the window closed, or the app quitting, with a signature or a snippet open: neither is any more (`control` waits
     /// for that). An empty snippet goes, and the list is saved without it.
-    pub(super) fn lists_closed(&mut self) {
+    pub(crate) fn lists_closed(&mut self) {
         self.composer.signature_open = None;
+        self.composer.revision += 1;
         let mut all = self.mail.settings().snippets.clone();
         if Self::drop_empty(&mut all, &mut self.composer.snippets.open).is_some() {
             self.keep_snippets(all);

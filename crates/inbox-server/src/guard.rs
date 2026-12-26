@@ -389,6 +389,8 @@ impl Guard {
                 }
             }
             Some(auth::Credential::Bearer(token)) => match self.auth.verify(&token, SessionKind::Token) {
+                // One that signed in as a program of this computer is one: from elsewhere it isn't known.
+                Some(device) if !matches!(host, Host::Loopback(_)) && self.auth.is_here(&device) => Err(Wrong::Credential),
                 Some(device) => Ok(Principal::Device(device)),
                 None => Err(Wrong::Credential),
             },

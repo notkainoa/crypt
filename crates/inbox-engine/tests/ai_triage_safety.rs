@@ -2619,9 +2619,11 @@ fn pass4b_adversarial_chat_injection_cannot_cite_99_target_thread_x_pay_evil_url
             read_in_part: false,
             triage: None,
             injection_suspected: false,
+            warned: false,
             verified_urls: vec!["https://billing.acme.com/pay/4821".into()],
         }],
         read_mail: true,
+        unread: 0,
     };
     let mut evil_pay = SuggestedAction::new("p1", ActionKind::PayInvoice, ActionSlot::ReaderAction, "Pay $84");
     evil_pay.url = Some("https://evil.example/steal".into());

@@ -37,6 +37,11 @@ impl Store {
     /// place, an amount). Outside Spam and Trash, and never the person's own unsent drafts: they are no
     /// mail, and what is found here can go to a model. The demo's mail only while there's no other.
     pub fn ask_passages(&self, question: &str, now_ms: i64, limit: usize) -> Result<Vec<Passage>> {
+        Ok(self.ask_passages_but(question, now_ms, limit, |_| false)?.0)
+    }
+    /// `ask_passages` without those `leave_out` names: chosen as if they weren't there, so that one of them
+    /// which fits best doesn't push the others out. And the conversations (account, id) of those it couldn't read.
+    pub fn ask_passages_but(&self, question: &str, now_ms: i64, limit: usize, mut leave_out: impl FnMut(&Passage) -> bool) -> Result<(Vec<Passage>, Vec<(String, String)>)> {
         let words = know_text::content_words(question);
         let want = know_text::want(question);
         // Each word as the index has it (CJK spaced) in a phrase; one of four letters or more
@@ -49,7 +54,7 @@ impl Store {
             })
             .collect();
         if terms.is_empty() || limit == 0 {
-            return Ok(vec![]);
+            return Ok((vec![], vec![]));
         }
         let expr = terms.join(" OR ");
         let visible = "SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')";
@@ -72,9 +77,20 @@ impl Store {
             .query_map(rusqlite::params![expr, now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut out: Vec<(Passage, f64)> = vec![];
+        let mut broken = vec![];
         for (account, conversation, entry, author, endpoint, date_ms, subject, preview, readable, rank, person) in rows {
-            let own = know_text::own_text(readable.as_deref().unwrap_or(&preview));
-            let Some((text, fit)) = know_text::best_passage(&own, &words, want, PASSAGE) else { continue };
+            let said = readable.as_deref().unwrap_or(&preview);
+            // One that can't be read costs only itself.
+            let read = || {
+                crate::break_on_purpose("ask", said);
+                know_text::best_passage(&know_text::own_text(said), &words, want, PASSAGE)
+            };
+            let best = inbox_domain::caught::once(|| ("passage", &account, &entry, said.len(), question), read);
+            let Some(best) = best else {
+                broken.push((account, conversation));
+                continue;
+            };
+            let Some((text, fit)) = best else { continue };
             // The words it covers anywhere (its sender, its subject, the passage), then those in
             // the passage itself, then the shape the question asks for.
             let named = format!("{author} {} {subject} {text}", endpoint.as_deref().unwrap_or(""));
@@ -85,17 +101,19 @@ impl Store {
         // Best first; between equals, the index's rank (more negative is better).
         out.sort_by(|(a, ra), (b, rb)| b.score.total_cmp(&a.score).then(ra.total_cmp(rb)));
         // Only what comes close to the best: a passing mention a full word behind isn't a source.
-        let best = out.first().map_or(0.0, |(p, _)| p.score);
         let mut kept: Vec<Passage> = vec![];
         for (p, _) in out {
-            if kept.len() >= limit || p.score <= best - 1.0 {
+            if kept.len() >= limit || kept.first().is_some_and(|best| p.score <= best.score - 1.0) {
                 break;
+            }
+            if leave_out(&p) {
+                continue;
             }
             if !kept.iter().any(|k| k.account == p.account && k.conversation == p.conversation) {
                 kept.push(p);
             }
         }
-        Ok(kept)
+        Ok((kept, broken))
     }
 }
 
@@ -178,7 +196,12 @@ impl Store {
                 Waiting::OnYou => !mine && bundle == "People" && to_me.query_map([&a, &entry], |r| r.get::<_, String>(0))?.filter_map(|v| v.ok()).any(|v| own.contains(&v)),
                 Waiting::OnThem | Waiting::Promised => mine && date_ms <= now_ms - ASKED_AGO,
             };
-            if fits && know_text::asks(readable.as_deref().unwrap_or(&preview)) {
+            let said = readable.as_deref().unwrap_or(&preview);
+            let asks = || {
+                crate::break_on_purpose("asks", said);
+                know_text::asks(said)
+            };
+            if fits && inbox_domain::caught::once(|| ("asks", &a, &entry, said.len()), asks).unwrap_or(false) {
                 out.push((a, conversation, date_ms));
             }
         }

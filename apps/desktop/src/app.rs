@@ -104,6 +104,8 @@ mod asked_after_adding;
 #[cfg(test)]
 mod addresses_note;
 #[cfg(test)]
+mod phone_page;
+#[cfg(test)]
 mod asked;
 // Snippets: the message's offer and Settings › Snippets (parts/snippets.rs).
 mod snippets;
@@ -150,6 +152,8 @@ pub struct App {
     /// Settings › Servers: the Macs, and Remote access.
     pub servers: crate::servers::Servers,
     pub remote: crate::remote::Remote,
+    /// Settings › Your iPhone.
+    pub phone: crate::phone::Phone,
     /// The server the app is on, and the view of the Macs it last gave (and when).
     server_now: Option<String>,
     macs: Option<(inbox_api::mesh::MeshView, i64)>,
@@ -521,6 +525,7 @@ impl App {
         };
         let servers = crate::servers::Servers::default();
         let remote = crate::remote::Remote::new(engine.as_ref().is_some_and(Mailer::remote));
+        let phone = crate::phone::Phone::new(remote.available);
         let outgoing_sub = engine.as_ref().map(Mailer::subscribe_outgoing);
         let repairs = engine.as_ref().map(Mailer::subscribe_repair);
         let sign_in_sub = engine.as_ref().map(Mailer::subscribe_sign_in);
@@ -561,6 +566,7 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             carried: std::sync::mpsc::channel(),
             remote,
+            phone,
             #[cfg(target_arch = "wasm32")]
             service_was: None,
             #[cfg(target_arch = "wasm32")]
@@ -792,6 +798,23 @@ impl App {
         }
         // What the service hasn't answered for is written down here, for the next start.
         self.composer.outbox.keep_words(true) && !self.native.draft_unsaved
+    }
+
+    /// The button of what a phone's way to this Mac lacks: Tailscale's page to get it, or its app,
+    /// where turning it on and signing in are the person's own to do.
+    fn fix_tailscale(&mut self, what: crate::phone::Tailscale, tx: &mut Tx) {
+        use crate::phone::Tailscale;
+        match what {
+            Tailscale::Missing => {
+                let _refused = tx.open_url("https://tailscale.com/download");
+            }
+            #[cfg(target_os = "macos")]
+            Tailscale::Off | Tailscale::SignedOut if self.phone.tailscale_app => {
+                // Off the interface's thread: finding an app can take a moment.
+                std::thread::spawn(|| std::process::Command::new("/usr/bin/open").args(["-a", "Tailscale"]).status());
+            }
+            _ => {}
+        }
     }
 
     /// Wakes the window's poll from another thread.
@@ -2509,6 +2532,7 @@ impl App {
 
     /// The engine's list of the person's clients, asked again.
     fn list_clients(&mut self) {
+        self.accounts.clients.elsewhere = !self.engine.as_ref().is_none_or(Mailer::clients_here);
         let _sent = self.submit(Command::ListGoogleClients, Pending::Client(crate::backend::ClientAsk::List));
     }
 
@@ -2569,7 +2593,7 @@ impl App {
                 // It was here and has been removed since: nothing is left to set up, and the
                 // first run may come back (`onboard_tick`).
                 self.accounts.added = None;
-            } else if added.since.elapsed() > crate::accounts::LISTED_WITHIN {
+            } else if added.since.elapsed() > self.accounts.allows(crate::accounts::LISTED_WITHIN) {
                 self.accounts.added = None;
                 self.add_over();
             }
@@ -2580,11 +2604,16 @@ impl App {
             let look = !google && crate::compose::takes_addresses(a);
             // The list was read after the account was saved and before its outgoing server was: the
             // next one, on its way, says whether it sends.
-            if a.info.kind == "imap" && !a.rights.can_send && !self.accounts.form.out_server.text.trim().is_empty() && added.since.elapsed() < crate::accounts::SENDS_WITHIN {
+            if a.info.kind == "imap" && !a.rights.can_send && !self.accounts.form.out_server.text.trim().is_empty() && added.since.elapsed() < self.accounts.allows(crate::accounts::SENDS_WITHIN) {
                 return;
             }
-            // Asked at once only where it can be seen: a sheet closed meanwhile has the note later.
-            let in_sight = self.onboard.on_its_pages() || matches!(self.mail.overlay(), Overlay::AddAccount { .. });
+            // Asked at once only where it can be seen: a sheet closed meanwhile has the note later, and so
+            // has the first run's page with Settings over it.
+            let in_sight = match self.mail.overlay() {
+                Overlay::AddAccount { .. } => true,
+                Overlay::Settings => false,
+                _ => self.onboard.on_its_pages(),
+            };
             if let Some(added) = self.accounts.added.as_mut() {
                 added.shown = true;
             }
@@ -2645,7 +2674,7 @@ impl App {
 
     /// Asks the server of an account just added which addresses its mail is from and to.
     fn look_for_addresses(&mut self, account: &str) -> bool {
-        let within_ms = crate::accounts::ASK_WITHIN.as_millis() as u32;
+        let within_ms = self.accounts.allows(crate::accounts::ASK_WITHIN).as_millis() as u32;
         let asked = self.submit(Command::LookForAddresses { account: account.to_owned(), within_ms }, Pending::LookedForAddresses(account.to_owned())).is_some();
         if asked {
             self.accounts.asking = Some(crate::accounts::Asking { account: account.to_owned(), since: Instant::now(), shown: false, icloud: self.mail.directory().account(account).is_some_and(crate::compose::is_icloud) });
@@ -2734,6 +2763,8 @@ impl App {
     /// The step is over: answered or skipped (`answered`: it isn't asked again), or not in time.
     fn asked_addresses(&mut self, answered: bool) {
         let Some(asking) = self.accounts.asking.take() else { return };
+        // A phone's question that waited comes up at once, not with the next thing that wakes the window.
+        self.phone.make_way(false);
         if answered {
             self.addresses_answered(&asking.account);
         }
@@ -2748,7 +2779,7 @@ impl App {
         if let Some(asking) = &self.accounts.asking {
             // Not in time, or taken off again on another computer.
             let gone = self.mail.directory().ready && self.mail.directory().account(&asking.account).is_none();
-            if gone || (!asking.shown && asking.since.elapsed() > crate::accounts::ASK_GIVEN_UP) {
+            if gone || (!asking.shown && asking.since.elapsed() > self.accounts.allows(crate::accounts::ASK_GIVEN_UP)) {
                 self.asked_addresses(false);
             }
             return;
@@ -3093,6 +3124,10 @@ impl App {
             self.accounts.revision += 1;
             tx.animated();
         }
+        // Whether there's an iPhone already is known by the time it could be offered.
+        if self.coach.is_some() {
+            self.phone.look();
+        }
         // A finished lesson's moment is up: the next one (or the closing line).
         if let Some(c) = self.coach.as_mut() {
             if c.tick(now) {
@@ -3121,19 +3156,38 @@ impl App {
         }
         // After the closing line, once: email links can open in Crypt, where another app opens
         // them now (Settings › General keeps the same choice).
-        if self.coach.as_ref().is_some_and(|c| c.over(now) && !c.offering) {
-            if self.links_elsewhere() {
-                if let Some(c) = self.coach.as_mut() {
-                    c.offering = true;
-                }
-            } else {
-                self.coach = None;
-                self.coached = true;
-                self.save_panes();
-            }
-            self.accounts.revision += 1;
-            tx.animated();
+        if self.coach.as_ref().is_some_and(|c| c.over(now) && c.offering.is_none()) {
+            let first = if self.links_elsewhere() { Some(crate::coach::Offer::Links) } else { self.phone_offer() };
+            self.coach_offer(first, tx);
         }
+    }
+
+    /// The iPhone, where one can be connected and none is yet.
+    fn phone_offer(&self) -> Option<crate::coach::Offer> {
+        (cfg!(not(target_arch = "wasm32")) && self.phone.available && self.phone.known() && self.phone.now.phones.iter().all(|p| p.here)).then_some(crate::coach::Offer::Phone)
+    }
+
+    /// The bar's next offer; none left, and it goes for good.
+    fn coach_offer(&mut self, offer: Option<crate::coach::Offer>, tx: &mut Tx) {
+        let Some(c) = self.coach.as_mut().filter(|_| offer.is_some()) else { return self.coach_skip(tx) };
+        c.offering = offer;
+        self.accounts.revision += 1;
+        tx.animated();
+    }
+
+    /// The offer is answered: the next one, if there is one.
+    pub(crate) fn coach_next(&mut self, tx: &mut Tx) {
+        let next = match self.coach.as_ref().and_then(|c| c.offering) {
+            Some(crate::coach::Offer::Links) => self.phone_offer(),
+            _ => None,
+        };
+        self.coach_offer(next, tx);
+    }
+
+    /// The offer of the iPhone taken: its page.
+    pub(crate) fn coach_use_phone(&mut self, tx: &mut Tx) {
+        self.coach_skip(tx);
+        self.send(Event::OpenSettingsAt("settings-phone"), tx);
     }
 
     /// Where the person is, for the coach: writing (a reply or a new message), reading a
@@ -3157,7 +3211,7 @@ impl App {
     /// The coach's last card: email links open in Crypt (the system asks the person to confirm).
     pub(crate) fn coach_use_crypt(&mut self, tx: &mut Tx) {
         crate::native::mac_change(self, crate::native::MacChange::UseForMailLinks, tx);
-        self.coach_skip(tx);
+        self.coach_next(tx);
     }
 
     /// Skip on the coach's bar: gone, and not shown again.
@@ -3179,10 +3233,11 @@ impl App {
         }
         // Nothing else may happen in an idle window until an account just added is waited for no longer.
         if let Some(a) = self.accounts.asking.as_ref().filter(|a| !a.shown) {
-            tx.wake_after(crate::accounts::ASK_GIVEN_UP.saturating_sub(a.since.elapsed()) + Duration::from_millis(20));
+            tx.wake_after(self.accounts.allows(crate::accounts::ASK_GIVEN_UP).saturating_sub(a.since.elapsed()) + Duration::from_millis(20));
         } else if let Some(a) = self.accounts.added.as_ref().filter(|a| !a.shown) {
             let waited = a.since.elapsed();
-            let until = if waited < crate::accounts::SENDS_WITHIN { crate::accounts::SENDS_WITHIN } else { crate::accounts::LISTED_WITHIN };
+            let sends = self.accounts.allows(crate::accounts::SENDS_WITHIN);
+            let until = if waited < sends { sends } else { self.accounts.allows(crate::accounts::LISTED_WITHIN) };
             tx.wake_after(until.saturating_sub(waited) + Duration::from_millis(20));
         }
         let due = self.accounts.form.lookup.as_ref().filter(|l| l.request.is_none() && !l.held).map(|l| (l.address.clone(), l.due));
@@ -3490,6 +3545,7 @@ impl App {
             self.enter_ai_settings();
         }
         self.remote.leave();
+        self.phone.leave();
         let wake = self.wake_up();
         self.servers.leave(&self.profile.path, &wake);
         if key == "signatures" {
@@ -3581,6 +3637,7 @@ impl App {
         }
         if now != Overlay::Settings {
             self.remote.leave();
+        self.phone.leave();
             self.agents.leave();
             if *before == Overlay::Settings {
                 self.agents.settings_closed();
@@ -7200,6 +7257,23 @@ impl Host for App {
         tx.wake_after(Duration::from_secs(1));
         self.accounts.revision += 1;
     }
+    fn phone_act(&mut self, act: crate::phone::Act, tx: &mut Tx) {
+        if act == crate::phone::Act::Close {
+            return self.send(Event::CloseOverlay, tx);
+        }
+        if let crate::phone::Act::Fix(what) = &act {
+            self.fix_tailscale(*what, tx);
+        }
+        let see = act == crate::phone::Act::See;
+        self.phone.act(act);
+        // Said over the mail, too: from there it leads to the page.
+        if see && !(*self.mail.overlay() == Overlay::Settings && self.settings_section == crate::parts::settings::Section::Phone) {
+            self.send(Event::OpenSettingsAt("settings-phone"), tx);
+        }
+        // What it asks goes with the next tick.
+        tx.wake_after(Duration::ZERO);
+        self.accounts.revision += 1;
+    }
     fn servers_act(&mut self, act: crate::servers::Act, tx: &mut Tx) {
         use crate::servers::Act;
         match &act {
@@ -7243,6 +7317,10 @@ impl Host for App {
             self.accounts.not_done = None;
             self.accounts.removed_note = None;
             self.focus_next = Some(format!("account-row-{account}"));
+            self.accounts.revision += 1;
+            return true;
+        }
+        if self.settings_section == crate::parts::settings::Section::Phone && self.phone.back() {
             self.accounts.revision += 1;
             return true;
         }
@@ -7849,6 +7927,7 @@ impl Host for App {
         self.accounts.confirm = None;
         self.accounts.renaming = None;
         self.remote.leave();
+        self.phone.leave();
         let wake = self.wake_up();
         self.servers.leave(&self.profile.path, &wake);
         if section.is_ai() {
@@ -9789,6 +9868,7 @@ fn tend_signins(s: &mut App, tx: &mut Tx) {
     if let Some(due) = s.mail.signin_tick(wall) {
         tx.wake_at(tx.clock() + (due - wall).max(250) as f64 / 1000.0);
     }
+    s.mail.cover_login_cards(crate::shell::hides_codes(s), Instant::now());
     crate::parts::signin::tend_arrival(&mut s.mail, Instant::now(), tx);
     // Once: until Needs you has landed the list is still that tab's, and `send` comes here too.
     let leaving = s.mail.route().tab == Some(inbox_core::views::HOME_NEEDS_YOU);
@@ -9854,6 +9934,28 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             s.accounts.revision += 1;
         }
         tx.wake_after(Duration::from_secs(1));
+    }
+    // Settings › Your iPhone: the same; the first page says how the phones are, too. And a phone that
+    // asks to be let in is heard of wherever the person is: its own thread wakes the window for that.
+    if !cfg!(target_arch = "wasm32") && s.phone.available {
+        use crate::phone::Place;
+        let place = match *s.mail.overlay() {
+            Overlay::Settings if s.settings_section == crate::parts::settings::Section::Phone => Place::Page,
+            Overlay::Settings => Place::Settings,
+            _ => Place::Elsewhere,
+        };
+        let wake = s.wake_up();
+        let moved = s.phone.tick(place, &s.profile.path, &wake);
+        // Which addresses of an account just added are the person's: nothing comes up over that.
+        if s.phone.make_way(s.accounts.asking.is_some()) || moved {
+            s.accounts.revision += 1;
+            // Nobody pressed anything here for it: the page changes over all the same, not in a jump.
+            tx.animated();
+        }
+        if place != Place::Elsewhere {
+            tx.wake_after(Duration::from_secs(1));
+        }
+        crate::native::phone_asks(s);
     }
     // Settings › Agents: the agents that have connected, while the sheet shows them; the
     // service's actions, and their answers, whenever the mail is the service's.

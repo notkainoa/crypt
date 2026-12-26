@@ -11,6 +11,7 @@ mod answer;
 pub mod bytes;
 pub mod choices;
 mod command;
+pub mod connect;
 pub mod drafts;
 mod fault;
 pub mod feedback;

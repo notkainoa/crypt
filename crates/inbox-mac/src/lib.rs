@@ -138,6 +138,15 @@ pub fn visible_screen() -> Option<(f64, f64)> {
     None
 }
 
+/// How much of the foot of the screen the pointer is on the Dock takes, in points: 0 with the Dock
+/// hidden or at a side. None off macOS, or with no screen.
+pub fn dock_height() -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    return mac::dock_height();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 /// Where AppKit kept a window frame saved under `name` (`NSWindow` frame autosave): None when
 /// none was saved, Some(false) when the display it was on is gone, which also forgets it, so the
 /// window opens as on a first launch instead of where AppKit would squeeze it.
@@ -751,6 +760,27 @@ mod mac {
         // centres it there): sized for that one, not the smaller of the two (a small first
         // display beside a big main one squeezed it; the main screen only when there's no list).
         first.or(main)
+    }
+
+    pub(super) fn dock_height() -> Option<f64> {
+        // SAFETY: the pointer's place and NSScreen's list of displays with each one's frames, read
+        // on the main thread; every one is returned by value, and the list is checked for nil.
+        unsafe {
+            let at: Point = msg_send![class!(NSEvent), mouseLocation];
+            let list: Id = msg_send![class!(NSScreen), screens];
+            if list.is_null() {
+                return None;
+            }
+            let n: usize = msg_send![list, count];
+            let foot = |i: usize| {
+                let s: Id = msg_send![list, objectAtIndex: i];
+                let (all, free): (Rect, Rect) = (msg_send![s, frame], msg_send![s, visibleFrame]);
+                let here = at.x >= all.x && at.x < all.x + all.w && at.y >= all.y && at.y <= all.y + all.h;
+                (here, (free.y - all.y).max(0.0))
+            };
+            let feet: Vec<(bool, f64)> = (0..n).map(foot).collect();
+            feet.iter().find(|(here, _)| *here).or(feet.first()).map(|(_, foot)| *foot)
+        }
     }
 
     /// Every display's frame, rounded to whole points.

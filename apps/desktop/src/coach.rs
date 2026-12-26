@@ -85,6 +85,15 @@ pub const HOLD_SECS: f64 = 0.2;
 /// How long the closing line stays (seconds) before the bar goes.
 pub const END_SECS: f64 = 4.0;
 
+/// What the bar offers once the lessons are over. Neither is a must.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offer {
+    /// Email links open here.
+    Links,
+    /// The mail on the person's iPhone too (Settings › Your iPhone).
+    Phone,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Coach {
     /// The lesson it's on; LESSONS.len() once all are done (the closing line).
@@ -96,9 +105,8 @@ pub struct Coach {
     pub done_at: Option<f64>,
     /// When the closing line first showed (the app's clock, seconds).
     pub ended_at: Option<f64>,
-    /// The closing line has gone and the offer to open email links in Crypt shows; the app sets
-    /// it and the bar shows the offer while it's true.
-    pub offering: bool,
+    /// The closing line has gone and an offer shows in its place, one at a time; the app sets it.
+    pub offering: Option<Offer>,
 }
 
 impl Coach {
@@ -158,7 +166,7 @@ impl Coach {
     /// Whether the bar shows at `at`: the lesson's where its keys mean something, the closing
     /// line and the last card in the list or a conversation, and nothing while writing.
     pub fn shows_at(&self, at: Place) -> bool {
-        match self.current().filter(|_| !self.offering) {
+        match self.current().filter(|_| self.offering.is_none()) {
             Some(lesson) => lesson.at.contains(&at),
             None => at != Place::Writing,
         }

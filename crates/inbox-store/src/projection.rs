@@ -311,6 +311,8 @@ pub const NEWEST_TEXT: usize = 65_536;
 pub struct NewestMessage {
     pub id: String,
     pub from: Person,
+    /// Its own subject, where its headers are here. A conversation's title is its first message's.
+    pub subject: Option<String>,
     pub unsubscribe: Option<inbox_api::mail::Unsubscribe>,
     pub preview: String,
     pub text: Option<String>,
@@ -892,11 +894,12 @@ impl Store {
             .optional()? else { return Ok(None) };
         let text: Option<String> = self
             .db
-            .prepare_cached(&format!("SELECT substr(readable,1,{NEWEST_TEXT}) FROM parts WHERE a=?1 AND entry=?2 AND filename IS NULL ORDER BY mime='text/plain' DESC,id LIMIT 1"))?
+            .prepare_cached(&format!("SELECT substr(readable,1,{NEWEST_TEXT}) FROM parts WHERE a=?1 AND entry=?2 AND filename IS NULL ORDER BY trim(coalesce(readable,''),' '||char(9,10,13,160))='',mime='text/plain' DESC,id LIMIT 1"))?
             .query_row([a, &id], |r| r.get::<_, Option<String>>(0))
             .optional()?
             .flatten();
-        Ok(Some(NewestMessage { unsubscribe: self.unsubscribe(a, &id)?, id, from, preview, text }))
+        let subject: Option<String> = self.db.prepare_cached("SELECT subject FROM compose_headers WHERE a=?1 AND entry=?2")?.query_row([a, &id], |r| r.get(0)).optional()?.flatten();
+        Ok(Some(NewestMessage { unsubscribe: self.unsubscribe(a, &id)?, subject, id, from, preview, text }))
     }
     pub fn message_page(
         &self,

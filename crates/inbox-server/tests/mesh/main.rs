@@ -28,6 +28,7 @@ use fixture::*;
 use inbox_engine::{Answer, Command, Fault, Key, MailAction};
 use inbox_engine::mesh::Page;
 use inbox_mesh::Identity;
+use inbox_server::auth::SessionKind;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -688,20 +689,12 @@ async fn pair_on(server: &Server, app: &Identity) -> (String, String) {
     let (st, code) = server.local(Method::POST, "/api/pair", None).await;
     assert_eq!(st, StatusCode::OK, "{code}");
     let code = code["code"].as_str().unwrap();
-    let url = format!("{}/auth/connect/{code}", server.url());
+    let url = format!("/auth/connect/{code}");
     let host = server.url().trim_start_matches("http://").to_owned();
     let proof = inbox_mesh::pairing_proof(&inbox_mesh::ServerId(server.id()), code, &host);
     let body = json!({"device": "Inbox on a phone", "key": app.public().text(), "signature": b64.encode(app.sign(&proof))});
-    let r = reqwest::Client::new()
-        .post(url)
-        .header("content-type", "application/json")
-        .header("accept", "application/json")
-        .body(body.to_string())
-        .send()
-        .await
-        .unwrap();
-    let status = r.status();
-    let v: Value = serde_json::from_slice(&r.bytes().await.unwrap()).unwrap_or(Value::Null);
+    // As the app does it: with the service's secret, or its key isn't taken.
+    let (status, v) = server.local(Method::POST, &url, Some(body)).await;
     assert_eq!(status, StatusCode::OK, "paired with its key: {v}");
     let id = v["device"]["id"].as_str().unwrap().to_owned();
     assert_eq!(
@@ -765,6 +758,9 @@ async fn s10_a_removal_cuts_a_live_poll_and_the_removed_server_refuses_the_meshs
     })
     .await;
     assert!(there.is_some(), "B has the device A paired, as A's");
+    // It may sign in on B whenever it likes: B's page names it before it has.
+    let (_, v) = b.local(Method::GET, "/api/phone", None).await;
+    assert!(v["phones"].as_array().unwrap().iter().any(|p| p["id"] == device.as_str() && p["seen_ms"] == 0), "{v}");
     let token = key_session(&b, &device, &app)
         .await
         .expect("a session on B by its key");
@@ -868,6 +864,9 @@ async fn s10_a_removal_cuts_a_live_poll_and_the_removed_server_refuses_the_meshs
     );
     // What B paired itself stays there; A keeps the phone it paired.
     assert_eq!(info(own_token).await, StatusCode::OK, "B's own phone stays");
+    // Its key makes no new session on a removed Mac; that it was signed out is never said: it wasn't.
+    let (_, said) = b.call(Method::POST, "/auth/key/challenge", "", Some(json!({"device": own_device}))).await;
+    assert_ne!(said["error"], "removed", "{said}");
     assert_eq!(
         info_a(on_a_token).await,
         StatusCode::OK,
@@ -1156,4 +1155,575 @@ async fn s22_a_refused_folder_does_not_stop_the_linked_mac() {
     let _ = child.wait();
     finish(vec![b, a]).await;
     passed("22 refused folder mesh", began);
+}
+
+/// A phone let in with the window's code and the person's yes; it hasn't signed in yet.
+async fn let_a_phone_in(a: &Server, app: &Identity) {
+    let (st, v, _) = yes_to_a_phone(a, app).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+/// The answer to the yes, and what the phone hears then.
+async fn yes_to_a_phone(a: &Server, app: &Identity) -> (StatusCode, Value, Value) {
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let (st, v) = a.local(Method::POST, "/api/phone/code", None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let code = v["code"]["link"].as_str().unwrap().split(['?', '&']).find_map(|p| p.strip_prefix("c=")).unwrap().to_owned();
+    let at = a.at().unwrap();
+    let to = async |path: &str, body: Value| {
+        let r = caller(a.key(), None).post(format!("https://{at}{path}")).header("content-type", "application/json").body(body.to_string()).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        serde_json::from_slice::<Value>(&r.bytes().await.unwrap()).unwrap()
+    };
+    let proof = inbox_mesh::pairing_proof(&inbox_mesh::ServerId(a.id()), &code, &at.to_string());
+    let promised = b64.encode(inbox_mesh::commitment(&app.public(), &[1; 32]).unwrap());
+    let asked = to("/auth/phone/ask", json!({"code": code, "name": "iPhone", "key": app.public().text(), "commitment": promised, "signature": b64.encode(app.sign(&proof))})).await;
+    to("/auth/phone/open", json!({"id": asked["id"], "nonce": b64.encode([1u8; 32])})).await;
+    let shown = a.local(Method::GET, "/api/phone/asking", None).await.1["asking"]["id"].as_str().unwrap().to_owned();
+    let (st, v) = a.local(Method::POST, &format!("/api/phone/asking/{shown}"), Some(json!({"allow": true}))).await;
+    (st, v, to("/auth/phone/wait", json!({"id": asked["id"]})).await)
+}
+
+/// 35. Eight at once, and why a ninth isn't let in is said on both sides; one that was disconnected
+/// takes nobody's place, and never comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bun; run with --ignored"]
+async fn s35_a_ninth_phone_hears_why_and_a_disconnected_one_takes_no_place() {
+    let began = Instant::now();
+    let w = World::new("ninth").await;
+    let a = w.server("a", false).await;
+    let new = || Identity::generate().unwrap().0;
+    let apps: Vec<Identity> = (0..8).map(|_| new()).collect();
+    for app in &apps {
+        let_a_phone_in(&a, app).await;
+    }
+    let shown = async || a.local(Method::GET, "/api/phone", None).await.1["phones"].as_array().unwrap().len();
+    assert_eq!(shown().await, 8, "all that count are shown");
+    // As many sessions as there may be: another would end the oldest one, a connected phone's among them.
+    let (served, core) = (a.served().clone(), a.core().clone());
+    while served.auth.devices().len() < 100 {
+        served.auth.issue("Browser", SessionKind::Token, &served.auth.basis(), false).unwrap().unwrap();
+    }
+    let all = || served.auth.devices().into_iter().map(|d| (d.id, d.created_ms)).collect::<Vec<_>>();
+    let before = all();
+    let ninth = new();
+    let (st, v, heard) = yes_to_a_phone(&a, &ninth).await;
+    assert_eq!((st, v["error"].as_str()), (StatusCode::CONFLICT, Some("full")), "{v}");
+    assert_eq!(all(), before, "somebody went for one that wasn't let in");
+    assert!(apps.iter().all(|app| core.device(&inbox_mesh::device_id(&app.public())).is_some()));
+    for (id, _) in before.iter().filter(|(id, _)| core.device(id).is_none()) {
+        served.auth.revoke(id).1.unwrap();
+    }
+    assert_eq!((heard["state"].as_str(), heard["words"].as_str()), (Some("failed"), Some(inbox_api::connect::FULL)), "{heard}");
+    let refused = inbox_mesh::device_id(&ninth.public());
+    assert!(shown().await == 8 && a.core().device(&refused).is_none() && !a.core().was_removed(&refused), "nothing of it was kept");
+    assert!(key_session(&a, &refused, &ninth).await.is_none());
+    // One goes, and the same phone comes in.
+    let gone = inbox_mesh::device_id(&apps[0].public());
+    assert_eq!(a.local(Method::DELETE, &format!("/api/devices/{gone}"), None).await.0, StatusCode::NO_CONTENT);
+    let_a_phone_in(&a, &ninth).await;
+    assert!(key_session(&a, &refused, &ninth).await.is_some());
+    assert!(key_session(&a, &gone, &apps[0]).await.is_none() && a.core().was_removed(&gone));
+    assert_eq!(shown().await, 8);
+    finish(vec![a]).await;
+    passed("35 ninth", began);
+}
+
+/// 36. With another Mac linked, only what this one connected counts, and it says so; a phone the other one
+/// connected stays as it was when this one has no room for it: no record of it here, and nobody tells it
+/// that it was removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bun; run with --ignored"]
+async fn s36_a_phone_of_another_mac_leaves_nothing_behind_where_there_is_no_room() {
+    let began = Instant::now();
+    let w = World::new("others").await;
+    let (a, b) = (w.server("a", false).await, w.server("b", false).await);
+    join(&a, &b).await;
+    let theirs = Identity::generate().unwrap().0;
+    let id = inbox_mesh::device_id(&theirs.public());
+    b.core().add_device("iPhone", theirs.public()).unwrap();
+    assert!(until(s(30), || a.core().device(&id).is_some()).await.is_some(), "A never heard of it");
+    for _ in 0..8 {
+        let_a_phone_in(&a, &Identity::generate().unwrap().0).await;
+    }
+    let (st, v, heard) = yes_to_a_phone(&a, &theirs).await;
+    assert_eq!((st, v["error"].as_str()), (StatusCode::CONFLICT, Some("full_here")), "{v}");
+    assert_eq!(heard["words"].as_str(), Some(inbox_api::connect::FULL_HERE), "{heard}");
+    assert!(a.served().auth.devices().iter().all(|d| d.id != id), "a record of it stayed");
+    assert!(a.core().device(&id).is_some() && !a.core().was_removed(&id) && !b.core().was_removed(&id), "it was cut off");
+    assert!(key_session(&a, &id, &theirs).await.is_some(), "it still signs in by its key");
+    finish(vec![b, a]).await;
+    passed("36 others", began);
+}
+
+/// 34. A phone that signs in by its key at the moment it is disconnected has no session afterwards,
+/// whichever came first; and one that gives its key twice at once keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bun; run with --ignored"]
+async fn s34_a_session_never_outlives_a_removal_and_a_key_given_twice_stays() {
+    let began = Instant::now();
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let w = World::new("late").await;
+    let a = w.server("a", false).await;
+    let mut late = 0;
+    for round in 0..10u64 {
+        let app = Identity::generate().unwrap().0;
+        let device = inbox_mesh::device_id(&app.public());
+        let_a_phone_in(&a, &app).await;
+        let path = format!("/api/devices/{device}");
+        let out = async {
+            tokio::time::sleep(Duration::from_micros(round * 400)).await;
+            a.local(Method::DELETE, &path, None).await.0
+        };
+        let (token, st) = tokio::join!(key_session(&a, &device, &app), out);
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        assert!(a.core().device(&device).is_none(), "round {round}: its key stayed");
+        let now = a.local(Method::GET, "/api/phone", None).await.1;
+        assert!(now["phones"].as_array().unwrap().is_empty(), "round {round}: {now}");
+        if let Some(token) = token {
+            late += 1;
+            assert_eq!(a.call(Method::GET, "/api/info", &token, None).await.0, StatusCode::UNAUTHORIZED, "round {round}: its session stayed");
+        }
+    }
+    eprintln!("suite: {late} of 10 had a session before they were out");
+    // Now with the order of it forced. Signed out right after its session was made, its key put in the list
+    // all the same, and a session made by that key before the last look: all of it goes.
+    let (served, core) = (a.served().clone(), a.core().clone());
+    let app = Identity::generate().unwrap().0;
+    let id = inbox_mesh::device_id(&app.public());
+    let made = served.auth.issue_phone(&id, &app.public().text(), "iPhone", String::new(), &served.auth.basis()).unwrap().unwrap();
+    assert_eq!(served.auth.revoke(&id).0, [id.clone()]);
+    core.add_device("iPhone", app.public()).unwrap();
+    assert!(until(s(15), || a.at().is_some()).await.is_some());
+    let token = key_session(&a, &id, &app).await.expect("the key signs in, for now");
+    assert!(!core.still_there(&served, &id, Some(made.device.created_ms), false));
+    assert!(core.device(&id).is_none(), "its key stayed");
+    assert_eq!(a.call(Method::GET, "/api/info", &token, None).await.0, StatusCode::UNAUTHORIZED, "its session stayed");
+    // One whose key was in the list before stays on the person's Macs when this one's password changes
+    // meanwhile: it isn't told that it was removed.
+    let known = Identity::generate().unwrap().0;
+    let id = inbox_mesh::device_id(&known.public());
+    let made = served.auth.issue_phone(&id, &known.public().text(), "iPhone", String::new(), &served.auth.basis()).unwrap().unwrap();
+    served.auth.new_password().unwrap();
+    core.add_device("iPhone", known.public()).unwrap();
+    assert!(!core.still_there(&served, &id, Some(made.device.created_ms), true));
+    assert!(core.device(&id).is_some() && !core.was_removed(&id), "another Mac's phone would take its mail off");
+    // Twice at once: either answer may come first, and the key stays.
+    a.local(Method::PUT, "/api/hosts", Some(json!({"hosts": ["mac.example.test"]}))).await;
+    let outside = async |path: &str, auth: &str, body: &Value| {
+        let mut r = reqwest::Client::new().post(format!("{}{path}", a.url())).header("x-forwarded-host", "mac.example.test").header("x-forwarded-proto", "https").header("content-type", "application/json");
+        if !auth.is_empty() {
+            r = r.header("authorization", auth);
+        }
+        let r = r.body(body.to_string()).send().await.unwrap();
+        (r.status(), serde_json::from_slice::<Value>(&r.bytes().await.unwrap()).unwrap_or(Value::Null))
+    };
+    for round in 0..3 {
+        let path = path_of(&a).await;
+        let body = json!({"device": "twice"});
+        let yes = async {
+            let id = a.local(Method::GET, "/api/phone/asking", None).await.1["asking"]["id"].as_str().unwrap().to_owned();
+            a.local(Method::POST, &format!("/api/phone/asking/{id}"), Some(json!({"allow": true}))).await
+        };
+        let ((st, v), _) = tokio::join!(outside(&path, "", &body), yes);
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let bearer = format!("Bearer {}", v["token"].as_str().unwrap());
+        let app = Identity::generate().unwrap().0;
+        let host = a.url().trim_start_matches("http://").to_owned();
+        let proof = inbox_mesh::key_claim_proof(&inbox_mesh::ServerId(a.id()), v["device"]["id"].as_str().unwrap(), &host);
+        let body = json!({"key": app.public().text(), "signature": b64.encode(app.sign(&proof))});
+        let (one, two) = tokio::join!(outside("/api/devices/key", &bearer, &body), outside("/api/devices/key", &bearer, &body));
+        assert!(one.0 == StatusCode::OK || two.0 == StatusCode::OK, "{one:?} {two:?}");
+        let derived = inbox_mesh::device_id(&app.public());
+        assert!(core.device(&derived).is_some() && !core.was_removed(&derived), "round {round}: the key it was given went again: {one:?} {two:?}");
+    }
+    finish(vec![a]).await;
+    passed("34 late", began);
+}
+
+/// 33. A yes and a removal of everybody at the same moment, again and again: a new password, or all
+/// phones off. Whichever comes first, that phone is not let in afterwards, by its key either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bun; run with --ignored"]
+async fn s33_a_yes_never_outlives_a_removal_at_the_same_moment() {
+    let began = Instant::now();
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let w = World::new("race").await;
+    let a = w.server("a", false).await;
+    let mut let_in = 0;
+    // (The service takes sixteen new keys an hour.)
+    for round in 0..14u64 {
+        let app = Identity::generate().unwrap().0;
+        let device = inbox_mesh::device_id(&app.public());
+        let (st, v) = a.local(Method::POST, "/api/phone/code", None).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let code = v["code"]["link"].as_str().unwrap().split(['?', '&']).find_map(|p| p.strip_prefix("c=")).unwrap().to_owned();
+        let at = a.at().unwrap();
+        let to = async |path: &str, body: Value| {
+            let r = caller(a.key(), None).post(format!("https://{at}{path}")).header("content-type", "application/json").body(body.to_string()).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+            serde_json::from_slice::<Value>(&r.bytes().await.unwrap()).unwrap()
+        };
+        let proof = inbox_mesh::pairing_proof(&inbox_mesh::ServerId(a.id()), &code, &at.to_string());
+        let promised = b64.encode(inbox_mesh::commitment(&app.public(), &[1; 32]).unwrap());
+        let asked = to("/auth/phone/ask", json!({"code": code, "name": "iPhone", "key": app.public().text(), "commitment": promised, "signature": b64.encode(app.sign(&proof))})).await;
+        to("/auth/phone/open", json!({"id": asked["id"], "nonce": b64.encode([1u8; 32])})).await;
+        let shown = a.local(Method::GET, "/api/phone/asking", None).await.1["asking"]["id"].as_str().unwrap().to_owned();
+        let answer = format!("/api/phone/asking/{shown}");
+        // One a little after the other, now this way round and now that.
+        let late = Duration::from_micros(round / 2 * 150);
+        let yes = async {
+            a.local(Method::POST, &answer, Some(json!({"allow": true}))).await.0
+        };
+        let out = async {
+            tokio::time::sleep(late).await;
+            if round % 2 == 0 { a.local(Method::POST, "/api/password", None).await.0 } else { a.local(Method::DELETE, "/api/phone", None).await.0 }
+        };
+        let (st, gone) = tokio::join!(yes, out);
+        assert!(gone.is_success(), "{gone}");
+        let_in += usize::from(st == StatusCode::OK);
+        let now = a.local(Method::GET, "/api/phone", None).await.1;
+        assert!(now["phones"].as_array().unwrap().is_empty(), "round {round}: {now}");
+        assert!(a.core().device(&device).is_none(), "round {round}: its key stayed behind");
+    }
+    eprintln!("suite: {let_in} of 14 were in before they were out");
+    finish(vec![a]).await;
+    passed("33 race", began);
+}
+
+/// A code made on this Mac, as the path that redeems it.
+async fn path_of(a: &Server) -> String {
+    a.local(Method::POST, "/api/pair", None).await.1["path"].as_str().unwrap().to_owned()
+}
+
+/// 32. The old connection goes only when the person says so and a phone has used the new way: with
+/// exactly the devices they were shown, the name it was reached by and Tailscale's entry for it, and
+/// nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bun; run with --ignored"]
+async fn s32_the_old_connection_goes_alone_and_only_after_a_yes() {
+    let began = Instant::now();
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let w = World::new("old").await;
+    let a = w.server("a", false).await;
+    let old = async |body: Value| a.local(Method::DELETE, "/api/phone/old_way", Some(body)).await;
+    assert_eq!(old(json!({"devices": []})).await.0, StatusCode::NOT_FOUND, "there is none");
+    // As the script leaves it: the Mac's name allowed, Tailscale leading to it at a port of its own, beside
+    // another program's; and a proxy that has nothing to do with it.
+    let name = "mac.example.ts.net";
+    a.local(Method::PUT, "/api/hosts", Some(json!({"hosts": [name, "mail.example.test"]}))).await;
+    let t3 = (name.to_owned(), 443, 3773);
+    *a.serves() = vec![t3.clone(), (name.to_owned(), 8449, a.port())];
+    let (_, v) = a.local(Method::POST, "/api/pair", None).await;
+    let path = v["path"].as_str().unwrap().to_owned();
+    assert_eq!(v["urls"][0].as_str(), Some(format!("https://{name}:8449{path}").as_str()), "the link names the port that leads here");
+    let outside = async |method: Method, path: &str, auth: &str, body: Value| {
+        let mut r = reqwest::Client::new().request(method, format!("{}{path}", a.url())).header("x-forwarded-host", name).header("x-forwarded-proto", "https").header("content-type", "application/json");
+        if !auth.is_empty() {
+            r = r.header("authorization", auth);
+        }
+        let r = r.body(body.to_string()).send().await.unwrap();
+        (r.status(), serde_json::from_slice::<Value>(&r.bytes().await.unwrap()).unwrap_or(Value::Null))
+    };
+    let person = async || {
+        let (_, v) = a.local(Method::GET, "/api/phone/asking", None).await;
+        let id = v["asking"]["id"].as_str().unwrap().to_owned();
+        a.local(Method::POST, &format!("/api/phone/asking/{id}"), Some(json!({"allow": true}))).await
+    };
+    let ((st, before), _) = tokio::join!(outside(Method::POST, &path, "", json!({"device": "iPhone"})), person());
+    assert_eq!(st, StatusCode::OK, "{before}");
+    let old_id = before["device"]["id"].as_str().unwrap().to_owned();
+    let old_token = format!("Bearer {}", before["token"].as_str().unwrap());
+    let info = async |token: &str| outside(Method::GET, "/api/info", token, json!({})).await.0;
+    assert_eq!(info(&old_token).await, StatusCode::OK);
+    let page = async || a.local(Method::GET, "/api/phone", None).await.1;
+    assert_eq!(page().await["old_way"], json!({"devices": [old_id], "ready": false}));
+    assert_eq!(old(json!({"devices": [old_id]})).await.0, StatusCode::CONFLICT, "no phone has used the new way");
+    // The new way: let in, and still not ready until it has signed in by its key.
+    let app = Identity::generate().unwrap().0;
+    let (_, v) = a.local(Method::POST, "/api/phone/code", None).await;
+    let link = v["code"]["link"].as_str().unwrap().to_owned();
+    let code = link.split(['?', '&']).find_map(|p| p.strip_prefix("c=")).unwrap().to_owned();
+    let at = a.at().unwrap();
+    let proof = inbox_mesh::pairing_proof(&inbox_mesh::ServerId(a.id()), &code, &at.to_string());
+    let promised = b64.encode(inbox_mesh::commitment(&app.public(), &[1; 32]).unwrap());
+    let body = json!({"code": code, "name": "iPhone", "key": app.public().text(), "commitment": promised, "signature": b64.encode(app.sign(&proof))});
+    let to = async |path: &str, body: Value| {
+        let r = caller(a.key(), None).post(format!("https://{at}{path}")).header("content-type", "application/json").body(body.to_string()).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        serde_json::from_slice::<Value>(&r.bytes().await.unwrap()).unwrap()
+    };
+    let asked = to("/auth/phone/ask", body).await;
+    to("/auth/phone/open", json!({"id": asked["id"], "nonce": b64.encode([1u8; 32])})).await;
+    assert_eq!(person().await.0, StatusCode::OK);
+    assert_eq!(page().await["old_way"]["ready"], false, "let in isn't been here");
+    let new_token = key_session(&a, &inbox_mesh::device_id(&app.public()), &app).await.unwrap();
+    let new_info = async || caller(a.key(), None).get(format!("https://{at}/api/info")).header("authorization", &new_token).send().await.unwrap().status();
+    assert_eq!(new_info().await, StatusCode::OK);
+    assert_eq!(page().await["old_way"]["ready"], true);
+    // Not on a list the person wasn't shown, and then nothing has changed.
+    for wrong in [json!([]), json!([old_id, "0123456789abcdef"])] {
+        assert_eq!(old(json!({"devices": wrong})).await.0, StatusCode::CONFLICT);
+    }
+    assert_eq!(info(&old_token).await, StatusCode::OK);
+    assert_eq!(a.serves().len(), 2);
+    let as_phone = caller(a.key(), None).delete(format!("https://{at}/api/phone/old_way")).header("authorization", &new_token).header("content-type", "application/json").body(json!({"devices": [old_id]}).to_string()).send().await.unwrap().status();
+    assert_eq!(as_phone, StatusCode::FORBIDDEN, "only on the Mac");
+    // Yes.
+    let (st, v) = old(json!({"devices": [old_id]})).await;
+    assert_eq!((st, v["address_gone"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
+    assert_eq!(*a.serves(), [t3], "another program's address stays");
+    assert_eq!(a.local(Method::GET, "/api/hosts", None).await.1, json!({"hosts": ["mail.example.test"]}));
+    assert_ne!(info(&old_token).await, StatusCode::OK, "the old phone is out");
+    assert_eq!(new_info().await, StatusCode::OK, "the new one stays");
+    let now = page().await;
+    assert!(now["old_way"].is_null() && now["phones"].as_array().unwrap().len() == 1, "{now}");
+    finish(vec![a]).await;
+    passed("32 old", began);
+}
+
+/// 31. Every new device needs the person's yes, the old way too: a device can't make a code, and a link
+/// or the password from a proxy's address waits for the answer. This computer's own programs don't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bun; run with --ignored"]
+async fn s31_no_device_comes_in_without_a_yes() {
+    let began = Instant::now();
+    let w = World::new("yes").await;
+    let a = w.server("a", false).await;
+    let (st, _) = a.local(Method::PUT, "/api/hosts", Some(json!({"hosts": ["mac.example.test"]}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let outside = async |method: Method, path: &str, auth: Option<&str>, body: Value| {
+        let mut r = reqwest::Client::new().request(method, format!("{}{path}", a.url())).header("x-forwarded-host", "mac.example.test").header("x-forwarded-proto", "https").header("content-type", "application/json");
+        if let Some(auth) = auth {
+            r = r.header("authorization", auth);
+        }
+        let r = r.body(body.to_string()).send().await.unwrap();
+        (r.status(), serde_json::from_slice::<Value>(&r.bytes().await.unwrap()).unwrap_or(Value::Null))
+    };
+    // The person: waits for the question, and answers it.
+    let person = async |allow: bool| {
+        for _ in 0..3 {
+            // Heard as soon as it asks.
+            let (_, v) = a.local(Method::GET, "/api/phone/asking", None).await;
+            if let Some(id) = v["asking"]["id"].as_str() {
+                assert_eq!((v["asking"]["old_way"].as_bool(), v["asking"]["digits"].as_str()), (Some(true), Some("")));
+                return a.local(Method::POST, &format!("/api/phone/asking/{id}"), Some(json!({"allow": allow}))).await;
+            }
+        }
+        panic!("nobody was asked");
+    };
+    let code = async || {
+        let (_, v) = a.local(Method::POST, "/api/pair", None).await;
+        v["path"].as_str().unwrap().to_owned()
+    };
+    // This computer's own: at once, as before.
+    let program = Identity::generate().unwrap().0;
+    let (program_id, token) = pair_on(&a, &program).await;
+    // The page names it as what it is, and doesn't say that a phone was connected.
+    let (_, v) = a.local(Method::GET, "/api/phone", None).await;
+    assert!(v["just_connected"].is_null(), "{v}");
+    assert_eq!((v["phones"][0]["here"].as_bool(), v["phones"][0]["old_way"].as_bool()), (Some(true), Some(false)), "{v}");
+    // And it is let in here alone: not by its token from outside, nor by its key at the private address.
+    assert_eq!(a.call(Method::GET, "/api/info", &token, None).await.0, StatusCode::OK);
+    assert_eq!(outside(Method::GET, "/api/info", Some(&token), json!({})).await.0, StatusCode::UNAUTHORIZED);
+    assert!(until(s(15), || a.at().is_some()).await.is_some());
+    assert!(key_session(&a, &program_id, &program).await.is_none(), "a program's key makes no session elsewhere");
+    // Without the secret (a plain forward to this address, say) the same code gets a session and no key: it
+    // can't sign in at the person's other Macs. A wrong secret is refused, and the code is still good.
+    let stranger = Identity::generate().unwrap().0;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let at_home = path_of(&a).await;
+    let host = a.url().trim_start_matches("http://").to_owned();
+    let proof = inbox_mesh::pairing_proof(&inbox_mesh::ServerId(a.id()), at_home.rsplit('/').next().unwrap(), &host);
+    let with_key = json!({"device": "forward", "key": stranger.public().text(), "signature": b64.encode(stranger.sign(&proof))});
+    let listed = || a.core().device(&inbox_mesh::device_id(&stranger.public())).is_some();
+    assert_eq!(a.call(Method::POST, &at_home, "Bearer not-the-secret", Some(with_key.clone())).await.0, StatusCode::UNAUTHORIZED);
+    let r = reqwest::Client::new().post(format!("{}{at_home}", a.url())).header("content-type", "application/json").body(with_key.to_string()).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "the code was still good");
+    let v: Value = serde_json::from_slice(&r.bytes().await.unwrap()).unwrap();
+    assert!(!listed(), "nothing of it is in the list all Macs share");
+    let forwarded = format!("Bearer {}", v["token"].as_str().unwrap());
+    // Nor afterwards.
+    let claim = inbox_mesh::key_claim_proof(&inbox_mesh::ServerId(a.id()), v["device"]["id"].as_str().unwrap(), &host);
+    let claimed = json!({"key": stranger.public().text(), "signature": b64.encode(stranger.sign(&claim))});
+    let (st, v) = a.call(Method::POST, "/api/devices/key", &forwarded, Some(claimed)).await;
+    assert_eq!((st, v["error"].as_str(), listed()), (StatusCode::FORBIDDEN, Some("here"), false));
+    assert_eq!(a.call(Method::GET, "/api/info", &forwarded, None).await.0, StatusCode::OK, "it reads here");
+    assert_eq!(outside(Method::GET, "/api/info", Some(&forwarded), json!({})).await.0, StatusCode::UNAUTHORIZED, "and nowhere else");
+    // A device makes no code for another, whichever way it comes.
+    assert_eq!(a.call(Method::POST, "/api/pair", &token, None).await.0, StatusCode::FORBIDDEN);
+    // A link from outside: no is no, and spends it; yes lets in.
+    let path = code().await;
+    let next = code().await;
+    let meanwhile = async {
+        assert!(!a.local(Method::GET, "/api/phone/asking", None).await.1["asking"].is_null());
+        let busy = outside(Method::POST, &next, None, json!({"device": "iPhone"})).await;
+        assert_eq!((busy.0, busy.1["error"].as_str()), (StatusCode::CONFLICT, Some("busy")));
+        person(false).await
+    };
+    let ((st, v), _) = tokio::join!(outside(Method::POST, &path, None, json!({"device": "Stranger"})), meanwhile);
+    assert_eq!((st, v["error"].as_str()), (StatusCode::FORBIDDEN, Some("refused")));
+    assert_eq!(outside(Method::POST, &path, None, json!({"device": "Stranger"})).await.0, StatusCode::GONE);
+    // The one that was told to wait is still good.
+    let ((st, v), _) = tokio::join!(outside(Method::POST, &next, None, json!({"device": "iPhone"})), person(true));
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, now) = a.local(Method::GET, "/api/phone", None).await;
+    assert_eq!(now["just_connected"], v["device"]["id"]);
+    // It gave no key, and is named all the same: what isn't can't be disconnected.
+    let phone = now["phones"].as_array().unwrap().iter().find(|p| p["id"] == v["device"]["id"]).unwrap();
+    assert_eq!((phone["old_way"].as_bool(), phone["here"].as_bool()), (Some(true), Some(false)), "{now}");
+    let bearer = format!("Bearer {}", v["token"].as_str().unwrap());
+    assert_eq!(outside(Method::POST, "/api/pair", Some(&bearer), json!({})).await.0, StatusCode::FORBIDDEN);
+    // The password from outside: the same; and with every request it opens nothing.
+    let password = a.local(Method::GET, "/api/password", None).await.1["password"].as_str().unwrap().to_owned();
+    let login = json!({"username": "inbox", "password": password, "device": "Stranger"});
+    let ((st, _), _) = tokio::join!(outside(Method::POST, "/auth/login", None, login.clone()), person(false));
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("inbox:{password}")));
+    assert_eq!(outside(Method::GET, "/api/info", Some(&basic), json!({})).await.0, StatusCode::UNAUTHORIZED);
+    // It still signs a lost device out.
+    let lost = v["device"]["id"].as_str().unwrap();
+    assert_eq!(outside(Method::DELETE, &format!("/api/devices/{lost}"), Some(&basic), json!({})).await.0, StatusCode::NO_CONTENT);
+    // After that no the password asks nobody for a while, and a code made here still does.
+    let (st, v) = outside(Method::POST, "/auth/login", None, login).await;
+    assert_eq!((st, v["error"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("later")));
+    assert!(a.local(Method::GET, "/api/phone", None).await.1["asking"].is_null());
+    // Nobody at the Mac: nothing in time is a no.
+    let path = code().await;
+    let asked = Instant::now();
+    let (st, v) = outside(Method::POST, &path, None, json!({"device": "Stranger"})).await;
+    assert_eq!((st, v["error"].as_str()), (StatusCode::FORBIDDEN, Some("unanswered")));
+    assert!(asked.elapsed() < s(20), "before the phone's own request gives up");
+    finish(vec![a]).await;
+    passed("31 yes", began);
+}
+
+/// 30. A phone connected with the code the Mac's window shows: it gets nothing before the person's yes,
+/// both sides make the same digits, a code is good once, a no and a stranger get nothing, and cut off
+/// it is out at once, with the listener gone after the last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bun; run with --ignored"]
+async fn s30_a_phone_connects_with_a_code_and_a_yes() {
+    let began = Instant::now();
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let w = World::new("phone").await;
+    let a = w.server("a", false).await;
+    assert!(a.core().listening().is_empty(), "nothing listens before a code");
+    let ask = async |server: &Server, code: &str, app: &Identity, nonce: [u8; 32]| {
+        let at = server.at().unwrap();
+        let proof = inbox_mesh::pairing_proof(&inbox_mesh::ServerId(server.id()), code, &at.to_string());
+        let promised = b64.encode(inbox_mesh::commitment(&app.public(), &nonce).unwrap());
+        let body = json!({"code": code, "name": "iPhone", "model": "iPhone 16", "key": app.public().text(), "commitment": promised, "signature": b64.encode(app.sign(&proof))});
+        let r = caller(server.key(), None).post(format!("https://{at}/auth/phone/ask")).header("content-type", "application/json").body(body.to_string()).send().await.unwrap();
+        (r.status(), serde_json::from_slice::<Value>(&r.bytes().await.unwrap()).unwrap_or(Value::Null))
+    };
+    let open = async |server: &Server, id: &str, nonce: [u8; 32]| {
+        let at = server.at().unwrap();
+        caller(server.key(), None).post(format!("https://{at}/auth/phone/open")).header("content-type", "application/json").body(json!({"id": id, "nonce": b64.encode(nonce)}).to_string()).send().await.unwrap().status()
+    };
+    let wait = async |server: &Server, id: &str| {
+        let at = server.at().unwrap();
+        let r = caller(server.key(), None).post(format!("https://{at}/auth/phone/wait")).header("content-type", "application/json").body(json!({"id": id}).to_string()).send().await.unwrap();
+        (r.status(), serde_json::from_slice::<Value>(&r.bytes().await.unwrap()).unwrap_or(Value::Null))
+    };
+    let made = async |server: &Server| {
+        let (st, v) = server.local(Method::POST, "/api/phone/code", None).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let link = v["code"]["link"].as_str().unwrap().to_owned();
+        let field = |name: &str| link.split(['?', '&']).find_map(|p| p.strip_prefix(name)).unwrap().to_owned();
+        assert_eq!(field("a="), server.at().unwrap().to_string());
+        assert_eq!(b64.decode(field("k=")).unwrap(), ring::digest::digest(&ring::digest::SHA256, &server.key().0).as_ref());
+        field("c=")
+    };
+    let app = Identity::generate().unwrap().0;
+    // The entrance is there for a phone alone: no mail, no joining, no other sign-in.
+    let code = made(&a).await;
+    let at = a.at().unwrap();
+    for path in ["/api/health", "/api/info", "/api/phone", "/mesh/v1/offer", "/auth/connect/x", "/login"] {
+        let st = caller(a.key(), None).get(format!("https://{at}{path}")).send().await.unwrap().status();
+        assert_eq!(st, StatusCode::NOT_FOUND, "{path}");
+    }
+    let (st, _) = ask(&a, "0123456789abcdefghijkl", &app, [1; 32]).await;
+    assert_eq!(st, StatusCode::GONE, "a made-up code");
+    // It asks, and has nothing yet.
+    let (st, asked) = ask(&a, &code, &app, [1; 32]).await;
+    assert_eq!(st, StatusCode::OK, "{asked}");
+    let device = inbox_mesh::device_id(&app.public());
+    assert!(key_session(&a, &device, &app).await.is_none(), "no session before the yes");
+    // Nobody is asked before the phone has shown its nonce, which it promised without this Mac's.
+    assert!(a.local(Method::GET, "/api/phone", None).await.1["asking"].is_null());
+    assert_eq!(open(&a, asked["id"].as_str().unwrap(), [1; 32]).await, StatusCode::OK);
+    assert_eq!(open(&a, asked["id"].as_str().unwrap(), [1; 32]).await, StatusCode::GONE, "shown once");
+    let (st, _) = ask(&a, &code, &Identity::generate().unwrap().0, [2; 32]).await;
+    assert_eq!(st, StatusCode::GONE, "a code is good once");
+    let theirs: [u8; 32] = b64.decode(asked["nonce"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let digits = inbox_mesh::confirm_code((&app.public(), &[1; 32]), (&a.key(), &theirs)).unwrap();
+    let (_, v) = a.local(Method::GET, "/api/phone", None).await;
+    assert_eq!((v["asking"]["digits"].as_str(), v["asking"]["model"].as_str(), v["code"].is_null()), (Some(digits.as_str()), Some("iPhone 16"), true), "{v}");
+    let phone_id = asked["id"].as_str().unwrap();
+    assert_ne!(v["asking"]["id"].as_str().unwrap(), phone_id, "what the phone waits with is its own");
+    let (st, _) = a.local(Method::POST, "/api/phone/code", None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "no new code while one waits");
+    // Yes.
+    let shown = v["asking"]["id"].as_str().unwrap().to_owned();
+    let answer = format!("/api/phone/asking/{shown}");
+    let (heard, (st, v)) = tokio::join!(wait(&a, phone_id), a.local(Method::POST, &answer, Some(json!({"allow": true}))));
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!((heard.1["state"].as_str(), v["just_connected"].as_str()), (Some("allowed"), Some(device.as_str())), "{v}");
+    assert_eq!((v["phones"][0]["model"].as_str(), v["phones"][0]["old_way"].as_bool()), (Some("iPhone 16"), Some(false)), "{v}");
+    let token = key_session(&a, &device, &app).await.expect("signed in by its key");
+    let info = async |token: &str| caller(a.key(), None).get(format!("https://{at}/api/info")).header("authorization", token).send().await.map(|r| r.status());
+    assert_eq!(info(&token).await.unwrap(), StatusCode::OK);
+    let health = caller(a.key(), None).get(format!("https://{at}/api/health")).header("authorization", "Bearer x").send().await.unwrap().status();
+    assert_eq!(health, StatusCode::NOT_FOUND, "whether Aplos runs here is nobody's business");
+    let local_only = caller(a.key(), None).get(format!("https://{at}/api/phone")).header("authorization", &token).send().await.unwrap().status();
+    assert_eq!(local_only, StatusCode::FORBIDDEN, "a phone doesn't manage phones");
+    // Another asks, and hears no; the first stays.
+    let code = made(&a).await;
+    let other = Identity::generate().unwrap().0;
+    let (_, asked) = ask(&a, &code, &other, [3; 32]).await;
+    assert_eq!(open(&a, asked["id"].as_str().unwrap(), [3; 32]).await, StatusCode::OK);
+    let (_, v) = a.local(Method::GET, "/api/phone", None).await;
+    let shown = v["asking"]["id"].as_str().unwrap().to_owned();
+    let (st, _) = a.local(Method::POST, &format!("/api/phone/asking/{shown}"), Some(json!({"allow": false}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let heard = wait(&a, asked["id"].as_str().unwrap()).await.1;
+    assert_eq!((heard["state"].as_str(), heard["words"].as_str()), (Some("refused"), Some("Your Mac didn't let this iPhone in. If that was a mistake, scan a new code.")));
+    assert!(key_session(&a, &inbox_mesh::device_id(&other.public()), &other).await.is_none());
+    let (st, _) = a.local(Method::POST, &format!("/api/phone/asking/{shown}"), Some(json!({"allow": true}))).await;
+    assert_eq!(st, StatusCode::GONE, "a no can't be turned into a yes");
+    let challenge = async |id: &str| {
+        let r = caller(a.key(), None).post(format!("https://{at}/auth/key/challenge")).header("content-type", "application/json").body(json!({"device": id}).to_string()).send().await.unwrap();
+        (r.status(), serde_json::from_slice::<Value>(&r.bytes().await.unwrap()).unwrap_or(Value::Null))
+    };
+    // A device it never knew, and an answer to no question of its own, are never "removed".
+    let (st, v) = challenge("0123456789abcdef").await;
+    assert_eq!((st, v["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("unauthorized")));
+    let r = caller(a.key(), None).post(format!("https://{at}/auth/key/session")).header("content-type", "application/json").body(json!({"device": device, "nonce": b64.encode([0u8; 32]), "signature": b64.encode([0u8; 70])}).to_string()).send().await.unwrap();
+    assert_eq!((r.status(), serde_json::from_slice::<Value>(&r.bytes().await.unwrap()).unwrap()["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("unauthorized")));
+    // One that shows another nonce than it promised is out, and nobody is asked.
+    let code = made(&a).await;
+    let (_, asked) = ask(&a, &code, &other, [4; 32]).await;
+    assert_eq!(open(&a, asked["id"].as_str().unwrap(), [5; 32]).await, StatusCode::BAD_REQUEST);
+    assert!(a.local(Method::GET, "/api/phone", None).await.1["asking"].is_null());
+    assert_eq!(wait(&a, asked["id"].as_str().unwrap()).await.1["state"], "failed");
+    // Cut off: out at once.
+    let (st, _) = a.local(Method::DELETE, &format!("/api/devices/{device}"), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(!info(&token).await.is_ok_and(|st| st == StatusCode::OK));
+    a.local(Method::DELETE, "/api/phone/code", None).await;
+    // It hears that it is out, as often as it asks, and nothing else is there for anybody.
+    for _ in 0..2 {
+        let (st, v) = challenge(&device).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("removed")));
+        assert!(v["words"].as_str().is_some_and(|w| w.starts_with("This iPhone isn't connected")), "{v}");
+    }
+    // (The one that was refused may still hear so for half a minute.)
+    let st = caller(a.key(), None).get(format!("https://{at}/api/info")).header("authorization", &token).send().await.unwrap().status();
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // All off: nothing listens for nobody.
+    let (st, _) = a.local(Method::DELETE, "/api/phone", None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(until(s(60), || a.core().listening().is_empty()).await.is_some(), "still listening");
+    finish(vec![a]).await;
+    passed("30 phone", began);
 }

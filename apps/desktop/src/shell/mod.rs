@@ -167,6 +167,16 @@ pub(crate) fn photo_scale<S>(cx: &Cx<S>) -> f32 {
     cx.env().scale
 }
 
+fn on_phone_page(s: &App) -> bool {
+    *s.mail.overlay() == crate::mail::Overlay::Settings && s.settings_section == settings::Section::Phone
+}
+
+/// Whether what's in the window keeps a sign-in code out of sight: the first run, which has it to itself, Your
+/// iPhone, and the question of a phone over the mail. The code waits until that is over.
+pub(crate) fn hides_codes(s: &App) -> bool {
+    s.onboard.shown || on_phone_page(s) || s.phone.over_mail()
+}
+
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let mail = &s.mail;
     // Drops land on the drawer only where this frame's layout shows it.
@@ -341,7 +351,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // With no account the add steps are the first run's page itself (onboard/), not a sheet over it;
     // so is the last of them, once the account is here.
     if !(matches!(mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && (mail.directory().none() || s.onboard.on_its_pages())) {
-        settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, s.settings_section, &s.settings_search, chrome.width, chrome.height, &mut layer, &s.agents);
+        settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.phone, &s.servers, s.settings_section, &s.settings_search, chrome.width, chrome.height, &mut layer, &s.agents);
     }
     settings::delete_dialog::<App>(&k, mail, chrome.height, &mut layer);
     // Quick Look where the system has no panel (preview.rs).
@@ -360,9 +370,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // over the floating bar, so the foot is one calm stack and nothing overlaps.
     let notice_room = if matches!(mail.notice(), crate::mail::Notice::Shown { .. }) && !mail.notice_covered() && !s.notice_entering() { notice::height_for(mail, region) + 8.0 } else { 0.0 };
     let lift = notice_room + dock::reach(mail);
-    // (A code that came with the mail waits for the inbox: the first run has the window to itself.)
+    // (`hides_codes` says the same of both to the login code card, whose time stands still meanwhile.)
     let signin_room = if alone { 0.0 } else { crate::parts::signin::toast_room(mail, lift) };
-    layer.extend(crate::parts::signin::toast(s, &k, region, lift).filter(|_| !alone));
+    // Nor over Your iPhone: its sheet reaches down to where this floats, and its buttons are there.
+    // The code waits until the page closes.
+    let phone_page = on_phone_page(s);
+    layer.extend(crate::parts::signin::toast(s, &k, region, lift).filter(|_| !hides_codes(s)));
     let coach = s.coach.as_ref().filter(|c| *mail.overlay() == crate::mail::Overlay::None && c.shows_at(s.coach_place()));
     layer.extend(crate::parts::coach::bar(&k, coach, region, lift + signin_room));
     // The standing note about an account's other addresses: over the list alone (Split view's list
@@ -388,6 +401,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         }
         None => body,
     };
+    // A phone that asks to be let in, over all of it; on its own page the page asks.
+    if !phone_page {
+        crate::parts::phone::question::<App>(&k, &s.phone, &mut layer);
+    }
     // The window coming forward asks every account for new mail (at most every 30 s; 2W7).
     let root = col()
         .key(ROOT)

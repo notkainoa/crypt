@@ -110,6 +110,7 @@ impl World {
             dir,
             machine: format!("machine-{name}"),
             lab_port: lab_port(),
+            serves: Arc::default(),
             provider,
         }
         .start()
@@ -512,6 +513,8 @@ pub struct Spec {
     pub dir: PathBuf,
     machine: String,
     lab_port: u16,
+    /// What Tailscale would serve on its computer: a name, its port, the port it leads to.
+    pub serves: Arc<Mutex<Vec<(String, u16, u16)>>>,
     provider: Option<Proxy>,
 }
 
@@ -545,6 +548,7 @@ impl Spec {
             machine: self.machine.clone(),
             name: self.name.clone(),
             others: Arc::default(),
+            serves: self.serves.clone(),
         });
         let core = mesh::Core::open(&self.dir, "lab", false, place, handle.clone()).await;
         let mut o = options(&self.dir);
@@ -660,6 +664,10 @@ impl Server {
         self.claim().is_some_and(|c| c.role == Role::Follow)
     }
 
+    pub fn served(&self) -> &Arc<Served> {
+        &self.served
+    }
+
     pub fn core(&self) -> &Arc<mesh::Core> {
         &self.served.mesh
     }
@@ -726,6 +734,15 @@ impl Server {
             s,
             serde_json::from_slice(&a.bytes().await.unwrap()).unwrap_or(Value::Null),
         )
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// What Tailscale would serve here, to look at and to change.
+    pub fn serves(&self) -> std::sync::MutexGuard<'_, Vec<(String, u16, u16)>> {
+        self.spec.serves.lock().unwrap()
     }
 
     pub fn url(&self) -> String {

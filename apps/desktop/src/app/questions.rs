@@ -24,11 +24,15 @@ impl Ran {
     }
 
     pub(super) fn sized(name: &str, height: f32, pace: (u32, f64)) -> Ran {
+        Ran::window(name, (1180.0, height), pace)
+    }
+
+    pub(super) fn window(name: &str, size: (f32, f32), pace: (u32, f64)) -> Ran {
         let path = std::env::temp_dir().join(format!("inbox-headless-{}-{name}", std::process::id()));
         let mut app = App::new(Saved::default(), Store::memory(), Profile { path, fixture: true, disposable: true }, true, Instant::now());
         app.step(Event::SetPreset(inbox_core::PresetId::Column));
         app.step(Event::DismissNotice);
-        let mut ran = Ran { rt: Runtime::new(app, crate::shell::view, (1180.0, height), Env::new(true, 1.0)), now: 0.0, pace };
+        let mut ran = Ran { rt: Runtime::new(app, crate::shell::view, size, Env::new(true, 1.0)), now: 0.0, pace };
         ran.frames();
         ran
     }

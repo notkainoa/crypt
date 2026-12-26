@@ -49,6 +49,9 @@ pub struct Clients {
     whole: Vec<(String, String)>,
     /// Asked of the engine at least once.
     pub asked: bool,
+    /// They are another Mac's, whose mail is in this window: only that Mac adds, renames or removes one, or
+    /// moves an account to another.
+    pub elsewhere: bool,
     pub revision: u64,
 }
 

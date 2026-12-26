@@ -165,7 +165,26 @@ pub fn page<S: Host>(k: &Kit, mail: &Mail, remote: &Remote, servers: &Servers) -
     c
 }
 
-/// "Connect a device": its button, then the link as a code and an address, with the time left.
+fn to_iphone<S: Host>(k: &Kit) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key("remote-to-iphone")
+        .role("button")
+        .label("Connect your iPhone or iPad")
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text("Connect").font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
+        .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(crate::mail::Event::OpenSettingsAt("settings-phone"), tx));
+    k.interactive(b.craft_key(k.dark))
+}
+
+/// "Connect a browser": its button, then the link as a code and an address, with the time left.
 fn pairing<S: Host>(k: &Kit, remote: &Remote) -> El {
     let i = theme::ink(k.dark);
     let live = remote.pairing.as_ref().filter(|p| p.left() > 0);
@@ -174,7 +193,12 @@ fn pairing<S: Host>(k: &Kit, remote: &Remote) -> El {
         (None, _) => w::MAKE_LINK,
         _ => w::NEW_LINK,
     };
-    let mut c = col().key("remote-pair").w_full().child(setting(k, "remote-connect", w::CONNECT_DEVICE, button::<S>(k, "remote-make", label, true, Act::Pair)));
+    let mut c = col().key("remote-pair").w_full();
+    // A phone's way is a page of its own; the link here is for a browser.
+    if !cfg!(target_arch = "wasm32") {
+        c = c.child(setting(k, "remote-iphone", "Your iPhone or iPad", to_iphone::<S>(k)));
+    }
+    c = c.child(setting(k, "remote-connect", w::CONNECT_DEVICE, button::<S>(k, "remote-make", label, true, Act::Pair)));
     if remote.pairing.is_some() && live.is_none() {
         return c.child(line("remote-expired").child(text(w::LINK_EXPIRED).font(ty::UI).color(i.muted).role("status")));
     }

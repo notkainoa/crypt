@@ -403,6 +403,34 @@ fn a_message_that_takes_a_deleted_ones_place_is_fetched() {
     app.in_step(&mut server, Duration::from_secs(20), "one deleted, one new");
 }
 
+/// A login code is read once its whole email is here (`words_are_here`), so all of a new one is fetched
+/// with nobody opening it: also on a network where nothing is read ahead.
+#[test]
+fn a_new_emails_text_comes_though_nobody_opens_it() {
+    let folder = Folder::new("text");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 5}));
+    let mut app = App::added(&folder, &server, Duration::from_millis(500));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::NetworkChanged(NetworkPath::Metered)).expect("the network");
+    let entries = |app: &App| app.store().known(&app.account).expect("known").into_iter().map(|(_, entry, ..)| entry).collect::<BTreeSet<_>>();
+    let before = entries(&app);
+    server.ask(json!({"do": "deliver", "user": USER, "n": 1}));
+    let (mut began, mut new) = (Instant::now(), None);
+    loop {
+        if new.is_none() {
+            new = entries(&app).difference(&before).next().cloned();
+            began = if new.is_some() { Instant::now() } else { began };
+        }
+        if new.as_ref().is_some_and(|e| app.store().words_are_here(&app.account, e).expect("its parts")) {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(20), "{}", if new.is_some() { "its text never came" } else { "the email never came" });
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    eprintln!("its text came {:?} after its row", began.elapsed());
+}
+
 /// A folder this account may not open (shared by a colleague, a leftover) is that folder's
 /// trouble: the inbox stays in step, listens for new mail and announces it.
 #[test]

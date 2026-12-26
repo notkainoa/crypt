@@ -41,6 +41,16 @@ macro_rules! mac {
     (on) => { " on your Mac" };
 }
 
+/// The Mac whose mail is in a window that isn't on it.
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! that_mac {
+    () => { "that Mac" };
+}
+#[cfg(target_arch = "wasm32")]
+macro_rules! that_mac {
+    () => { "your Mac" };
+}
+
 pub mod accounts;
 pub mod clients;
 pub mod coach;
@@ -68,6 +78,7 @@ mod native;
 /// the person's own is here.
 mod onboard;
 pub mod parts;
+pub mod phone;
 pub mod preview;
 mod print;
 pub mod remote;
@@ -89,4 +100,4 @@ pub mod snippets;
 pub mod agents;
 pub mod contributed;
 
-pub use native::run;
+pub use native::{code_card_alone, run};

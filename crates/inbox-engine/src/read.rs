@@ -333,7 +333,7 @@ pub(super) fn run(
             },
         };
         let is_directory = matches!(c, Command::Directory);
-        let mut result = (|| {
+        let answer = || {
             // While the worker repairs the file there is no store to read: the directory says
             // so (the last good page, marked repairing; never an empty set), the rest waits.
             let guard = if ui_lane {
@@ -529,12 +529,14 @@ pub(super) fn run(
                     }
                     Command::SearchMail { text, scope, limit, after } => {
                         let mut people = meta.people.lock().unwrap_or_else(|p| p.into_inner());
+                        crate::break_on_purpose("question", &text);
                         Answer::SearchPage(list::search_page(st, &mut snaps, &mut people, &text, &scope, limit, after.as_deref(), LocalClock::now(), rev)?)
                     }
                     Command::Know(k) => Answer::Know(crate::knowing::read(st, k)?),
                     // Aplos: the unified sidebar's live search (mail search plus the triage index).
                     Command::AiUnifiedSearch { query, limit } => {
                         let mut people = meta.people.lock().unwrap_or_else(|p| p.into_inner());
+                        crate::break_on_purpose("question", &query);
                         Answer::SearchPage(list::unified_search(st, &mut snaps, &mut people, &query, limit, LocalClock::now(), rev)?)
                     }
                     Command::TriageListRules => {
@@ -570,7 +572,19 @@ pub(super) fn run(
                     _ => return Err(Fault::Invalid),
                 })
             })
-        })();
+        };
+        // The second wall, behind the nets each email is read in: a fault nobody thought of ends this one
+        // question, and the thread goes on with the next. (The panic itself is in the crash report.)
+        let mut result = inbox_core::caught::caught(answer).unwrap_or_else(|| {
+            crate::log::note("a question broke", if ui_lane { "one the window waits for" } else { "one in the background" });
+            // What it may have left half changed is made again.
+            snaps = list::Snapshots::default();
+            if let Err(p) = meta.people.lock() {
+                *p.into_inner() = inbox_store::intent::Cache::default();
+                meta.people.clear_poison();
+            }
+            Err(Fault::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::InvalidResponse, "questionBroke")))
+        });
         // Damage met by a read: the worker repairs now, in this session; the directory never
         // answers an empty set meanwhile.
         if result.is_err() && crate::api::DAMAGED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -948,6 +962,12 @@ pub(super) fn reader_tail(store: &Store, revision: u64, meta: &Meta, key: Key, b
 /// One message's header as the reader reads it (its preview cut, its names cleaned), the sender's
 /// name exactly as the message gave it, and the impostor guard's verdict on it.
 fn guarded(store: &Store, a: &str, mut header: Header, owners: &[String]) -> (Header, String, Option<Impostor>) {
+    let from_raw = cleaned(&mut header);
+    let impostor = crate::impostor::check(store, a, &header, &from_raw, owners);
+    (header, from_raw, impostor)
+}
+/// A header as the reader reads it; the sender's name as the message gave it.
+fn cleaned(header: &mut Header) -> String {
     header.preview = inbox_store::text::preview(&header.preview, 300);
     let from_raw = header.from.name.clone();
     let clean = |p: &mut inbox_store::projection::Person| {
@@ -958,14 +978,26 @@ fn guarded(store: &Store, a: &str, mut header: Header, owners: &[String]) -> (He
     clean(&mut header.from);
     header.to.iter_mut().for_each(clean);
     header.cc.iter_mut().for_each(clean);
-    let impostor = crate::impostor::check(store, a, &header, &from_raw, owners);
-    (header, from_raw, impostor)
+    from_raw
 }
 /// The impostor guard's verdict on a conversation's newest message, read as the reader reads it
 /// (its stored text, its cleaned names, its List-Unsubscribe); a store error goes back to the
 /// caller, and fails the list as any other read does.
 pub(crate) fn newest_impostor(store: &Store, a: &str, c: &str, owners: &[String]) -> inbox_store::Result<Option<Impostor>> {
-    let Some(m) = store.newest_message(a, c)? else { return Ok(None) };
+    Ok(store.newest_message(a, c)?.and_then(|m| impostor_in(store, a, m, owners)))
+}
+/// How much of a message is here: what broke on a part of it may be read well once the rest has come
+/// (`caught::once`).
+pub(crate) fn seen(store: &Store, a: &str, id: &str) -> Option<(usize, Option<usize>, bool)> {
+    let m = store.message_start(a, id.to_owned()).ok()??;
+    Some((m.preview.len(), m.text.map(|t| t.len()), store.words_are_here(a, id).unwrap_or(false)))
+}
+/// `seen`, of a conversation's newest message.
+pub(crate) fn seen_newest(store: &Store, a: &str, c: &str) -> Option<(usize, Option<usize>, bool)> {
+    seen(store, a, &store.newest_message(a, c).ok()??.id)
+}
+/// The guard's verdict on one message.
+pub(crate) fn impostor_in(store: &Store, a: &str, m: inbox_store::projection::NewestMessage, owners: &[String]) -> Option<Impostor> {
     // impostor::check reads these and no others: from (its address and its cleaned name), the
     // List-Unsubscribe, the message's ID, and its text (or, with none stored, its preview); the
     // sender's name exactly as the message gave it is from_raw. The rest is default for the type.
@@ -994,32 +1026,62 @@ pub(crate) fn newest_impostor(store: &Store, a: &str, c: &str, owners: &[String]
         text: m.text,
         clipped: false,
     };
-    Ok(guarded(store, a, header, owners).2)
+    guarded(store, a, header, owners).2
 }
 /// The sign-in a conversation's newest message holds (inbox_core::signin): its link, from its
 /// original HTML or its text, and when it says it stops working (date: the message's). None when
-/// it holds neither. Of one that asks for a device code only that.
+/// it holds neither a link, a time nor a code. Of one that asks for a device code, or that can't be read,
+/// only that.
 pub(crate) fn newest_signin(store: &Store, a: &str, c: &str, subject: &str, preview: &str, date: i64) -> inbox_store::Result<Option<SignInFacts>> {
+    let held_back = || Ok(Some(SignInFacts { held_back: true, ..SignInFacts::default() }));
+    inbox_core::caught::once(|| ("row", a, c, subject, preview, date, seen_newest(store, a, c)), || signin_facts(store, a, c, subject, preview, date)).unwrap_or_else(held_back)
+}
+fn signin_facts(store: &Store, a: &str, c: &str, subject: &str, preview: &str, date: i64) -> inbox_store::Result<Option<SignInFacts>> {
     let Some(m) = store.newest_message(a, c)? else { return Ok(None) };
     let text = m.text.as_deref().unwrap_or(&m.preview);
+    crate::break_on_purpose("row", text);
     // HTML the reader itself would refuse (over its limit, unreadable) gives no link; the row
     // stands, and the text may still have one.
-    let html = store.html_original(a, c, &m.id).ok().flatten();
+    let html = store.html_original(a, c, &m.id);
+    let is_whole = is_whole(store, a, &m.id, &html)?;
+    let html = html.ok().flatten();
     let html = html.as_deref().map(|b| String::from_utf8_lossy(&b[..b.len().min(HTML_MAX)]));
     let in_html = html.as_deref().map(inbox_core::html_to_text);
     if [Some(text), in_html.as_deref()].into_iter().flatten().any(|t| inbox_core::signin::asks_for_device_code(subject, t)) {
         return Ok(Some(SignInFacts { device_code: true, ..SignInFacts::default() }));
     }
-    let link = inbox_core::signin::link(html.as_deref(), text, m.from.address.as_deref());
+    let alert = [Some(text), in_html.as_deref()].into_iter().flatten().any(|t| inbox_core::signin::is_security_warning(subject, t));
+    let link = if alert { None } else { inbox_core::signin::link(html.as_deref(), text, m.from.address.as_deref()) };
     // Its HTML may say what its text leaves out.
     let life = inbox_core::signin::life(text);
     let told = match (life.stops, in_html.as_deref()) {
         (inbox_core::signin::Stops::Unsaid, Some(html)) => inbox_core::signin::lasts(html),
         _ => life.told,
     };
-    let expires = told.map(|ms| date + ms);
     let code_to_copy = completed_code(store, a, c, &m, subject, preview)?;
-    Ok((link.is_some() || expires.is_some() || code_to_copy.is_some()).then_some(SignInFacts { link, expires, device_code: false, code_to_copy }))
+    // The card's, by stricter rules and from anywhere in it: a preview or a part that was cut can end in the
+    // middle of one, and what isn't here yet can hold another or say that it's a device's.
+    // Never of one that warns by its subject, as the notification has it: "New sign-in to Harbor".
+    let warns = [Some(subject), m.subject.as_deref()].into_iter().flatten().any(inbox_core::signin::is_security_warning_subject);
+    let proven = store.authenticated_domain(a, &m.id)?;
+    let code = m.text.as_deref().filter(|_| is_whole && !warns).and_then(|text| {
+        inbox_core::login_code::popup_code(&inbox_core::login_code::Input {
+            // Its own, or none: "Re: Your login code" stands under the title "Your login code", and is
+            // somebody's answer.
+            subject: m.subject.as_deref().unwrap_or_default(),
+            text,
+            html: html.as_deref(),
+            // The guard's verdict is the caller's: it doesn't ask about mail that's flagged.
+            impostor: false,
+            from_name: Some(&m.from.name),
+            from_addr: m.from.address.as_deref(),
+            authenticated_domain: proven.as_deref(),
+        })
+    });
+    let security_alert = alert && code_to_copy.is_none() && code.is_none();
+    let expires = (!security_alert).then_some(told).flatten().map(|ms| date + ms);
+    let facts = SignInFacts { link, expires, security_alert, code_to_copy, code, ..SignInFacts::default() };
+    Ok((facts != SignInFacts::default()).then_some(facts))
 }
 /// The most of a message's HTML read for its link and its code.
 const HTML_MAX: usize = 512 * 1024;
@@ -1105,13 +1167,20 @@ fn reader_page(
                 target: f.target,
                 domain: f.domain,
             }).collect();
-            let (header, from_raw, impostor) = guarded(store, &key.account, header, &owners);
+            let mut header = header;
+            let from_raw = cleaned(&mut header);
             let headers = store.message_headers(&key.account, &header.id)?;
             // The title can say it alone ("482913 is your Harbor login code"), or the HTML where the plain part
             // is empty.
             let said = header.text.as_deref();
             let speaks = crate::list::says_code(&title) || said.is_some_and(|t| crate::list::says_code(t) || t.trim().is_empty());
-            let code_to_copy = if speaks { open_code(store, &key.account, &key.id, &header.id, &title, said)? } else { None };
+            // One that can't be read is shown as it is, and nothing is said of it.
+            let (impostor, code_to_copy) = inbox_core::caught::once(|| ("open", &key.account, &header.id, said), || {
+                crate::break_on_purpose("open", said.unwrap_or_default());
+                let impostor = crate::impostor::check(store, &key.account, &header, &from_raw, &owners);
+                let code = if speaks { open_code(store, &key.account, &key.id, &header.id, &title, said)? } else { None };
+                Ok::<_, inbox_store::Error>((impostor, code))
+            }).unwrap_or(Ok((None, None)))?;
             Ok(ReaderMessage {
                 code_to_copy,
                 headers,
@@ -1195,14 +1264,31 @@ pub(super) fn new_mail(st: &Store, after: i64, limit: usize) -> Result<ArrivalPa
                 continue;
             }
             let preview = inbox_store::text::preview(&v.preview, 200);
-            // Asked as the row asks it: of mail that just came and could hold one.
-            let code_to_copy = if crate::list::may_hold_a_code(&v.subject, &v.preview, v.date_ms, now_ms) {
-                st.message_start(&v.account, v.entry.clone())?.map_or(Ok(None), |m| completed_code(st, &v.account, &v.conversation, &m, &v.subject, &preview))?
+            // Asked as the row asks it: of mail that just came and could hold one, and with the guard.
+            let (held_back, code_to_copy, security_alert, body_incomplete) = if crate::list::may_hold_a_code(&v.subject, &v.preview, v.date_ms, now_ms) {
+                let read = || {
+                    crate::break_on_purpose("notice", &v.preview);
+                    let Some(m) = st.message_start(&v.account, v.entry.clone())? else {
+                        return Ok((false, None, inbox_core::signin::is_security_warning(&v.subject, &v.preview), false));
+                    };
+                    let code = completed_code(st, &v.account, &v.conversation, &m, &v.subject, &preview)?;
+                    let text = m.text.as_deref().unwrap_or(&m.preview);
+                    let html = st.html_original(&v.account, &v.conversation, &m.id).ok().flatten();
+                    let in_html = html.as_deref().map(|b| inbox_core::html_to_text(&String::from_utf8_lossy(&b[..b.len().min(HTML_MAX)])));
+                    let alert = [Some(text), in_html.as_deref()].into_iter().flatten().any(|t| inbox_core::signin::is_security_warning(&v.subject, t));
+                    let held_back = crate::list::guard_holds(st, &v.account, m, &v.subject, v.date_ms, now_ms, &own[&v.account]);
+                    Ok::<_, inbox_store::Error>((held_back, code.filter(|_| !held_back), alert, false))
+                };
+                // One that couldn't be read has no code, and no link either: not all of it was seen.
+                inbox_core::caught::once(|| ("notice", &v.account, &v.entry, &v.preview, seen(st, &v.account, &v.entry)), read).unwrap_or(Ok((true, None, false, true)))?
             } else {
-                None
+                (false, None, false, false)
             };
             items.push(Arrival {
                 code_to_copy,
+                held_back,
+                security_alert,
+                body_incomplete,
                 seq: v.seq,
                 from: inbox_store::text::best_name(&v.author, v.endpoint.as_deref()),
                 address: v.endpoint,

@@ -9,7 +9,7 @@ use rune::{El, Spring, SpringPair, Transition, Tx, col, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
 use crate::app::App;
-use crate::coach::Coach;
+use crate::coach::{Coach, Offer};
 use crate::parts::reveal::{REVEAL, SWAP, swap};
 use crate::theme::{self, ty, weight};
 
@@ -74,21 +74,28 @@ fn quiet(k: &Kit, key: &'static str, words: &'static str, press: fn(&mut App, &m
 /// is up, so none of them overlap). The layer stays when there's no bar, so the bar leaves with its fade.
 pub fn bar(k: &Kit, coach: Option<&Coach>, region: (f32, f32), lift: f32) -> Option<El> {
     let (x, w) = region;
-    // The notice's foot (clear of a phone's home indicator), then `lift`: the floating bar's reach
-    // and a notice's room, so the bar's tip stands over them, never on them.
-    let foot = 16.0_f32.max(theme::frame::safe()[2] + 8.0);
+    // Where a notice stands, then `lift`: the floating bar's reach and a notice's room, so the bar's
+    // tip stands over them, never on them.
+    let foot = crate::shell::dock::notice_foot();
     let layer = col().key("coach-layer").absolute(x, 0.0).w(w).h_full().justify_end().items_center().pb(foot + lift);
     let Some(coach) = coach else { return Some(layer) };
     let i = theme::ink(k.dark);
     // Once the closing line has gone, the last card: the offer to open email links in Crypt, in
     // place of the lesson or the closing line.
     let offering = coach.offering;
-    let lesson = if offering { None } else { coach.current() };
-    let said = if offering { crate::words::COACH_LINKS } else { lesson.map_or(crate::words::COACH_END, |l| l.words) };
+    let lesson = if offering.is_some() { None } else { coach.current() };
+    let said = match offering {
+        Some(Offer::Links) => crate::words::COACH_LINKS,
+        Some(Offer::Phone) => crate::words::COACH_PHONE,
+        None => lesson.map_or(crate::words::COACH_END, |l| l.words),
+    };
     // The sentence swaps from one lesson to the next (the last one gone in the frame the next
     // rises in, never over it); the rest of the bar lands in a frame.
     let sentence = text(said.to_owned())
-        .key(if offering { "coach-words-links".to_owned() } else { format!("coach-words-{}", coach.lesson) })
+        .key(match offering {
+            Some(offer) => format!("coach-words-{offer:?}").to_lowercase(),
+            None => format!("coach-words-{}", coach.lesson),
+        })
         .font(weight(ty::CONTROL, 560.0))
         .color(i.text)
         .wrap()
@@ -109,7 +116,7 @@ pub fn bar(k: &Kit, coach: Option<&Coach>, region: (f32, f32), lift: f32) -> Opt
         .min_h(HEIGHT)
         .py(6.0)
         .pl(14.0)
-        .pr(if lesson.is_some() || offering { 6.0 } else { 14.0 })
+        .pr(if lesson.is_some() || offering.is_some() { 6.0 } else { 14.0 })
         .gap(12.0)
         .center_y()
         .radius(10.0)
@@ -139,15 +146,16 @@ pub fn bar(k: &Kit, coach: Option<&Coach>, region: (f32, f32), lift: f32) -> Opt
         }
         // The last card's two answers, where the keys and Skip were: one row fading on the
         // sentence's springs, so they come with its words, not a frame before them.
-        None if offering => {
+        None if offering.is_some() => {
+            let yes = if offering == Some(Offer::Phone) { quiet(k, "coach-use-phone", crate::words::COACH_USE_PHONE, App::coach_use_phone) } else { quiet(k, "coach-use-crypt", crate::words::COACH_USE_CRYPT, App::coach_use_crypt) };
             let answers = row()
-                .key("coach-answers")
+                .key(format!("coach-answers-{offering:?}"))
                 .gap(12.0)
                 .center_y()
                 .animated_changes()
                 .transition(with_words())
-                .child(quiet(k, "coach-use-crypt", crate::words::COACH_USE_CRYPT, App::coach_use_crypt))
-                .child(quiet(k, "coach-skip", crate::words::COACH_NOT_NOW, App::coach_skip));
+                .child(yes)
+                .child(quiet(k, "coach-skip", crate::words::COACH_NOT_NOW, App::coach_next));
             sheet = sheet.child(answers);
         }
         // All done: the closing line, and a check where the keys and Skip were.

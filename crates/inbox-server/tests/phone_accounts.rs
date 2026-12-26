@@ -334,7 +334,7 @@ impl Mac {
     async fn start(profile: &Path) -> Mac {
         let handle = tokio::runtime::Handle::current();
         std::fs::create_dir_all(profile).expect("profile");
-        let place = Place::Lab(Lab { port: 0, machine: "machine".into(), name: "Made-up Mac".into(), others: Arc::default() });
+        let place = Place::Lab(Lab { port: 0, machine: "machine".into(), name: "Made-up Mac".into(), others: Arc::default(), serves: Arc::default() });
         let core = mesh::Core::open(profile, "lab", false, place, handle.clone()).await;
         let mut o = Options::new(profile);
         o.fixture = true;

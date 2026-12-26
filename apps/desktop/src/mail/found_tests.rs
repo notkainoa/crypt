@@ -1412,6 +1412,20 @@ fn nothing_is_told_of_mail_that_is_not_on_the_screen() {
         assert_eq!(mail.saw(&done, false).map(|s| (s.messages, s.date_ms)), Some((None, 5_000)), "{what}");
         let _ = mail.glance_step(smart::Act::CopyNotice(done.clone(), "705218".into(), 7_000), 1.0);
         assert_eq!(mail.saw(&done, false), None, "{what}, after it");
+        // And on a login code's card, however much has come in its conversation since: Done, or Copy where that
+        // marks it Done.
+        let card = super::login_card::Card::new(Some(done.clone()), "Harbor".into(), None, None, "705218".into(), i64::MAX).dated(61_000);
+        let mut told = 0;
+        for did in [super::login_card::Do::Done(card.clone()), super::login_card::Do::Copy(card)] {
+            let mut mail = hidden(hide);
+            let _ = mail.glance_step(smart::Act::CardDid(did.clone()), 1.0);
+            for s in mail.acts.iter().flat_map(|a| &a.seen) {
+                assert_eq!((&s.key, s.messages, s.date_ms), (&done, None, 61_000), "{what}, {did:?}");
+                told += 1;
+            }
+            assert_eq!(mail.saw(&done, false), None, "{what}, after the card");
+        }
+        assert!(told > 0, "{what}: neither put it away, or this tests nothing");
     }
 }
 

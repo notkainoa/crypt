@@ -341,7 +341,9 @@ fn what_another_mac_keeps_to_itself_is_not_shown_empty() {
         assert!(words(&ran, "who-sorts").contains("Claude sorts your mail"));
         // (The search is on the first page.)
         ran.rt.state.settings_section = front;
-        for name in ["What the AI knows about you", "How much the AI may do in a day"] {
+        ran.frames();
+        assert_eq!(words(&ran, "settings-front-lines").contains("expired codes"), here);
+        for name in ["What the AI knows about you", "How much the AI may do in a day", "Expired sign-in codes & links"] {
             search(&mut ran, name);
             assert_eq!(has(&ran, "settings-found") && words(&ran, "settings-found").contains(name), here, "{name}");
         }
@@ -397,6 +399,22 @@ fn another_macs_ai_is_said_as_it_is_and_changed_there() {
         let said = words(&ran, "who-sorts");
         assert!(said.contains("Aplos sorts your mail on that Mac.") && said.contains("OpenCode only helps when you ask"), "{said}");
         assert_eq!(has(&ran, "ai-auto-triage-switch"), on);
+    }
+}
+
+/// Another Mac's sign-in clients are named here, and changed there.
+#[test]
+fn another_macs_clients_are_only_named() {
+    let mut ran = open("their-clients");
+    let client = crate::clients::GoogleClient { id: "one".into(), name: "Made-up client".into(), hint: String::new(), project: String::new(), accounts: vec![], legacy: false, built_in: false };
+    for elsewhere in [false, true] {
+        ran.rt.state.settings_section = Section::Clients;
+        let clients = &mut ran.rt.state.accounts.clients;
+        (clients.list, clients.elsewhere) = (vec![client.clone()], elsewhere);
+        ran.rt.state.accounts.revision += 1;
+        ran.frames();
+        assert!(words(&ran, "client-rows").contains("Made-up client"));
+        assert_eq!((has(&ran, "more-client-one"), has(&ran, "clients-there")), (!elsewhere, elsewhere));
     }
 }
 

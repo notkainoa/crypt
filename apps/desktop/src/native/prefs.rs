@@ -42,6 +42,9 @@ pub struct Prefs {
     pub badge_all: bool,
     #[serde(default)]
     pub notify: Notify,
+    /// Login codes over other apps (code_card.rs).
+    #[serde(default)]
+    pub code_card: super::CodeCard,
     /// The service (the engine, syncing) goes on when the app quits.
     #[serde(default = "yes")]
     pub keep_running: bool,
@@ -60,6 +63,7 @@ impl Default for Prefs {
             badge: true,
             badge_all: false,
             notify: Notify::default(),
+            code_card: super::CodeCard::default(),
             keep_running: true,
             asked: false,
         }
@@ -102,6 +106,7 @@ pub enum MacChange {
     Update,
     Badge(Badge),
     Notify(Notify),
+    CodeCard(super::CodeCard),
     Login(bool),
     /// The service goes on when the app quits.
     KeepRunning(bool),

@@ -16,11 +16,12 @@ pub async fn opencode_here() -> Option<(String, zeroize::Zeroizing<String>)> {
 }
 mod impostor;
 mod shown;
+
+use inbox_store::break_on_purpose;
 pub use api::*;
 pub use worker::same_server;
 /// The test-only environment readers (inbox-source), for the app.
 pub use inbox_source::{lab_var, lab_var_os};
-pub use inbox_source::html::catching as catching_decode;
 pub use inbox_store::image_cache;
 pub use inbox_store::private_folder;
 pub use source_gmail::oauth::client_callback;

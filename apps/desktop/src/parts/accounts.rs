@@ -680,7 +680,7 @@ pub fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w
         let words = col().key("client-words").grow(1.0).min_w(0.0).gap(2.0).child(name).child(text(used).key("client-facts").font(ty::META).color(i.muted).wrap().w_full());
         let mut r = row().key(format!("client-{}", x.id)).w_full().min_h(52.0).px(12.0).py(6.0).gap(8.0).center_y().child(words);
         // Copy ID, Rename and Remove behind one More (six buttons in a block for two clients).
-        let open = accounts.client_more.as_deref() == Some(x.id.as_str());
+        let open = !c.elsewhere && accounts.client_more.as_deref() == Some(x.id.as_str());
         if open {
             let mut acts = row().key("client-actions").gap(2.0).center_y();
             if c.whole_id(&x.id).is_some() {
@@ -691,7 +691,7 @@ pub fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w
                 acts = acts.child(button::<S>(k, &format!("rename-client-{}", x.id), "Rename", false, false, true, Action::StartClientRename(x.id.clone()))).child(button::<S>(k, &format!("remove-client-{}", x.id), "Remove", false, false, true, Action::RemoveClient(x.id.clone())));
             }
             r = r.child(acts);
-        } else if c.whole_id(&x.id).is_some() || !(x.legacy || x.built_in) {
+        } else if !c.elsewhere && (c.whole_id(&x.id).is_some() || !(x.legacy || x.built_in)) {
             r = r.child(button::<S>(k, &format!("more-client-{}", x.id), "More", false, false, true, Action::ClientMore(x.id.clone())).label(crate::words::fill("More for {name}", &[("name", &x.name)])));
         }
         block = block.child(r);
@@ -710,6 +710,9 @@ pub fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w
             };
             block = block.child(row().key("client-refused").w_full().px(24.0).pb(6.0).child(text(words).font(ty::UI).color(k.c.danger.fg).wrap().w_full().role("status")));
         }
+    }
+    if c.elsewhere && c.list.iter().any(|x| !x.built_in) {
+        block = block.child(row().key("clients-there").w_full().px(12.0).pb(6.0).child(text(crate::words::CLIENTS_THERE).font(ty::META).color(i.muted).wrap().w_full()));
     }
     Some(block)
 }
@@ -1568,7 +1571,9 @@ fn ways<S: Host>(k: &Kit, accounts: &Accounts, first: Vec<El>) -> Option<El> {
     // signed in with Google keeps them for signing in again.
     let google = (inbox_api::google_sign_in_offered() && matches!(f.discovery.as_ref().map(|d| &d.provider), Some(Provider::Google))) || (f.reauth.is_some() && f.kind == Kind::Google);
     if google {
-        for x in &accounts.clients.list {
+        // Another Mac's account signs in again with its own client: only that Mac moves it to another.
+        let elsewhere = accounts.clients.elsewhere;
+        for x in accounts.clients.list.iter().filter(|_| !elsewhere || f.reauth.is_none()) {
             if f.step == Step::Google && f.client.as_deref() == Some(x.id.as_str()) {
                 continue;
             }
@@ -1578,7 +1583,7 @@ fn ways<S: Host>(k: &Kit, accounts: &Accounts, first: Vec<El>) -> Option<El> {
         if f.step != Step::Password && f.reauth.is_none() && f.by_password().is_some() {
             list.push(way("way-app-password", crate::words::USE_APP_PASSWORD, Action::UsePassword));
         }
-        if f.step != Step::Client {
+        if f.step != Step::Client && !elsewhere {
             // On one of their own already: another.
             let own = f.step == Step::Google && f.client.as_deref().is_some_and(|c| c != crate::clients::BUILT_IN);
             list.push(way("way-client", if own { crate::words::USE_ANOTHER_CLIENT } else { crate::words::USE_OWN_CLIENT }, Action::NewClient));

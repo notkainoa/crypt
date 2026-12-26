@@ -8,6 +8,7 @@
 pub mod join;
 pub mod listener;
 pub mod peers;
+pub mod phones;
 pub mod reach;
 pub mod routes;
 pub mod tls;
@@ -55,6 +56,7 @@ const SAID_EVERY: Duration = Duration::from_secs(1);
 /// Devices' keys added here within an hour, and in the list at once: the list keeps removed ones for
 /// good, so one device must not be able to fill it.
 const KEYS_HOUR: usize = 16;
+const HOUR: Duration = Duration::from_secs(60 * 60);
 const KEYS: usize = 100;
 /// How long telling the others that this server leaves may take, and how long they may take to have
 /// all it had.
@@ -134,6 +136,26 @@ impl Own {
     fn lone(&self) -> bool {
         self.alone() && !self.list.devices().iter().any(|d| d.removed_ms.is_none())
     }
+    /// The device a key would be here, when it may be one; nothing is changed.
+    fn may_add(&self, name: &str, key: PublicKey) -> Result<Device, AddRefused> {
+        if self.removed {
+            return Err(AddRefused::Off);
+        }
+        if self.identity.public() == key || self.list.server_for_key(&key).is_some() {
+            return Err(AddRefused::Taken);
+        }
+        let id = inbox_mesh::device_id(&key);
+        let there = self.list.device(&id).is_some_and(|d| d.removed_ms.is_none());
+        if there && self.list.vouchers(&id).contains(&self.me().0) {
+            return Err(AddRefused::There);
+        }
+        if self.added.iter().filter(|at| at.elapsed() < HOUR).count() >= KEYS_HOUR || !there && self.list.devices().iter().filter(|d| d.removed_ms.is_none()).count() >= KEYS {
+            return Err(AddRefused::Many);
+        }
+        let device = Device { id, name: reach::clean(name), key, added_by: self.identity.id(), added_ms: now_ms(), removed_ms: None };
+        self.list.may_add_device(&self.identity, &device).map_err(AddRefused::of)?;
+        Ok(device)
+    }
     /// Another list in this one's place: its revision goes on from here.
     fn replace_list(&mut self, mut list: List) -> List {
         list.resume(self.list.revision().saturating_add(1));
@@ -182,6 +204,7 @@ pub struct Core {
     pub(crate) invites: join::Invites,
     pub(crate) offers: join::Offers,
     pub(crate) challenges: routes::Challenges,
+    pub(crate) phones: phones::Phones,
     /// One join, invitation or new key at a time.
     joining: tokio::sync::Mutex<()>,
 }
@@ -218,6 +241,7 @@ impl Core {
             invites: join::Invites::default(),
             offers: join::Offers::default(),
             challenges: routes::Challenges::new(),
+            phones: phones::Phones::default(),
             joining: tokio::sync::Mutex::new(()),
         })
     }
@@ -322,6 +346,21 @@ impl Core {
         let (out, _kept) = served.auth.revoke(id);
         served.pairing.forget(&out);
         self.devices_gone(&out);
+        // Its key too when it has no session here, or never had one: the key alone signs in.
+        let _kept = self.remove_device(id);
+    }
+
+    /// Whether a device whose key was just taken is still signed in here, by the session that was made for
+    /// it (`made`, as Auth::still_signed_in takes it). If it was signed out while that was done, nobody
+    /// found its key in the list yet: it goes now, with a session the key may have made meanwhile.
+    /// `before`: the key was in the list already (another Mac's phone, say). Then it isn't this one's to
+    /// take away: it would go on every Mac, and the phone would take its mail off.
+    pub fn still_there(self: &Arc<Self>, served: &Served, id: &str, made: Option<u64>, before: bool) -> bool {
+        let there = served.auth.still_signed_in(id, made);
+        if !there && !before {
+            self.sign_out(served, id);
+        }
+        there
     }
 
     /// Devices were signed out here (with those they paired): their keys go everywhere.
@@ -336,8 +375,8 @@ impl Core {
                         all.extend(own.list.remove(&me, id, &[], now_ms()));
                     }
                 }
-                // Signed out already.
-                all.retain(|id| !ids.contains(id));
+                // All of them are signed out once more now that the key is gone (after_change): one that began
+                // a session by its key since it was signed out has it taken away again, and can begin no other.
                 Ok::<_, std::convert::Infallible>(((), all))
             });
         }
@@ -365,30 +404,25 @@ impl Core {
         }
     }
 
+    /// Whether `add_device` would take this key now: asked before anything else is made for it.
+    pub fn may_add(&self, name: &str, key: PublicKey) -> Result<(), AddRefused> {
+        match self.with(|own| own.may_add(name, key)) {
+            Some(Ok(_)) | Some(Err(AddRefused::There)) => Ok(()),
+            Some(Err(refused)) => Err(refused),
+            None => Err(AddRefused::Off),
+        }
+    }
+
     /// Adds a device's key, under the id it derives; or, one another Mac paired already, this server's
     /// voucher for it: one device, kept while any Mac that paired it is one of them. A key is never
     /// replaced (sign out and connect again for another), and one signed out is out for good.
     pub fn add_device(self: &Arc<Self>, name: &str, key: PublicKey) -> Result<(), AddRefused> {
-        let id = inbox_mesh::device_id(&key);
         let added = self.change(|own| {
-            if own.removed {
-                return Err(AddRefused::Off);
-            }
-            if own.identity.public() == key || own.list.server_for_key(&key).is_some() {
-                return Err(AddRefused::Taken);
-            }
-            let there = own.list.device(&id).is_some_and(|d| d.removed_ms.is_none());
-            if there && own.list.vouchers(&id).contains(&own.me().0) {
-                return Err(AddRefused::There);
-            }
-            own.added.retain(|at| at.elapsed() < Duration::from_secs(60 * 60));
-            if own.added.len() >= KEYS_HOUR || !there && own.list.devices().iter().filter(|d| d.removed_ms.is_none()).count() >= KEYS {
-                return Err(AddRefused::Many);
-            }
-            own.added.push(std::time::Instant::now());
+            let device = own.may_add(name, key)?;
+            own.added.retain(|at| at.elapsed() < HOUR);
             let me = own.identity.clone();
-            let device = Device { id, name: reach::clean(name), key, added_by: me.id(), added_ms: now_ms(), removed_ms: None };
-            own.list.add_device(&me, device).map_err(|_| AddRefused::Taken)?;
+            own.list.add_device(&me, device).map_err(AddRefused::of)?;
+            own.added.push(std::time::Instant::now());
             Ok(((), vec![]))
         });
         match added {
@@ -396,6 +430,15 @@ impl Core {
             Some(Err(refused)) => Err(refused),
             None => Err(AddRefused::Off),
         }
+    }
+
+    /// Where Tailscale's own proxy leads to this service: names and ports.
+    pub async fn served_at(&self, port: u16) -> Vec<(String, u16)> {
+        self.place.served_at(port).await
+    }
+
+    pub async fn serve_no_more(&self, port: u16) -> bool {
+        self.place.serve_no_more(port).await
     }
 
     /// This server's id; None where there is no mesh.
@@ -427,6 +470,12 @@ impl Core {
     /// Whether an id was a server's or a device's, and is removed for good.
     pub fn was_removed(&self, id: &str) -> bool {
         self.with(|own| own.list.removed(id)) == Some(true)
+    }
+
+    /// The same, when this server is still one to say so: not when its list can't be read, nor when
+    /// another removed it, which takes out of the list what is still signed in here.
+    pub fn says_removed(&self, id: &str) -> bool {
+        self.with(|own| !own.removed && own.list.removed(id)) == Some(true)
     }
 
     /// A device with a key, not removed, when this server is still one to say so.
@@ -645,11 +694,16 @@ impl Core {
     }
 
     /// Whether the listener is to be there: another server, a device's key, or the person asked for
-    /// it (Add a Mac…: an offer, or an invitation), for as long as that lives. Settings › Servers open
-    /// is not asking.
+    /// it (Add a Mac…: an offer, or an invitation; a phone's code), for as long as that lives.
+    /// Settings › Servers open is not asking.
     fn wants_listener(&self) -> bool {
         let there = self.with(|own| !own.removed && !own.lone());
-        there == Some(true) || there.is_some() && (self.invites.live() || self.offers.offering())
+        there == Some(true) || there.is_some() && (self.joinable() || self.phones.open() || self.farewell())
+    }
+
+    /// Whether another Mac may ask to join, or to be joined.
+    fn joinable(&self) -> bool {
+        self.with(|own| own.removed) == Some(true) || self.invites.live() || self.offers.offering()
     }
 
     /// No other Mac and no device's key: what the others' listener answers is joining alone.
@@ -905,6 +959,23 @@ pub enum AddRefused {
     There,
     /// Too many were added lately, or are there.
     Many,
+    /// As many of this Mac's adding are there as may be: one has to go first.
+    Full,
+    /// As many of this Mac's adding were removed as may be kept in mind.
+    Marks,
+    /// The list the Macs share has no room, whoever filled it.
+    NoRoom,
+}
+
+impl AddRefused {
+    fn of(why: inbox_mesh::Error) -> AddRefused {
+        match why {
+            inbox_mesh::Error::Full => AddRefused::Full,
+            inbox_mesh::Error::Marks => AddRefused::Marks,
+            inbox_mesh::Error::NoRoom => AddRefused::NoRoom,
+            _ => AddRefused::Taken,
+        }
+    }
 }
 
 /// An address a member says: wss://, an IPv4 address and a port, and nothing else.
@@ -1092,6 +1163,7 @@ impl Mesh {
         running.spawn(sleeps(core.clone(), closing.clone()));
         running.spawn(listener::run(served.clone(), core.clone(), places.clone(), closing.clone()));
         running.spawn(publish(core.clone(), closing.clone()));
+        running.spawn(phones_looked_after(core.clone(), closing.clone()));
         core.table.reconcile(&core);
         core.say_facts();
         Mesh { core, close, running }
@@ -1111,6 +1183,14 @@ impl Mesh {
         self.close.send_replace(true);
         let _ended = tokio::time::timeout(limit, async { while self.running.join_next().await.is_some() {} }).await;
         self.core.table.clear();
+    }
+}
+
+/// phones::look_after, until the service closes.
+async fn phones_looked_after(core: Arc<Core>, mut closing: watch::Receiver<bool>) {
+    tokio::select! {
+        () = phones::look_after(core) => {}
+        () = closed(&mut closing) => {}
     }
 }
 

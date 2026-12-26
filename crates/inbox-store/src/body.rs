@@ -231,9 +231,7 @@ impl Store {
             tx.execute("INSERT OR IGNORE INTO part_cut VALUES(?1,?2,?3)", params![a, m, p])?;
         }
         // schema.org facts, once a message (its HTML is fixed once here).
-        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM markup_scan WHERE a=?1 AND entry=?2)", params![a, m], |r| r.get::<_, bool>(0))? {
-            crate::markup::scan(&tx, a, m)?;
-        }
+        crate::markup::scan(&tx, a, m)?;
         if self.indexed {
             // Defer FTS drain to the idle indexer when eviction dirtied many old rows.
             Self::publish_inner(&tx, true, evicted.is_empty())?;

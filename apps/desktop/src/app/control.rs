@@ -718,6 +718,7 @@ fn json<T: serde::Serialize>(value: T) -> Value {
 /// On normal quit, let the existing worker finish the last local edits before stopping the service.
 /// Queue behind any previous write, so an older request cannot undo a newer local choice.
 pub(super) fn finish(s: &mut App) {
+    s.lists_closed();
     if s.control.link.is_none() || !s.control.known.initialized { return; }
     take_edits(s);
     if s.control.pending.is_empty() { return; }
@@ -874,6 +875,44 @@ mod tests {
         rounds(&mut ran, &mut service);
         let both = json!([snippet("bye", "From the phone"), snippet("tyxy", "Thanks!")]);
         assert_eq!((&service.values["snippets"], &shown(&ran)), (&both, &both));
+    }
+
+    /// The window closed with a signature's editor open only hides, and Settings with it: what was typed
+    /// goes to the service all the same.
+    #[test]
+    fn closing_the_window_sends_what_is_open() {
+        let old = json!({"a@example.com": signature("Old")});
+        let (mut ran, mut service) = Service::start("control-closed", json!({"signatures": old}));
+        rounds(&mut ran, &mut service);
+        ran.rt.state.composer.signature_open = Some("a@example.com".into());
+        sign(&mut ran, "a@example.com", "Typed");
+        rounds(&mut ran, &mut service);
+        assert_eq!(service.values["signatures"], old, "not while it is open");
+        ran.rt.update(crate::native::on_close);
+        rounds(&mut ran, &mut service);
+        assert_eq!(service.values["signatures"], json!({"a@example.com": signature("Typed")}));
+    }
+
+    /// Quitting with a new saved reply open that nothing was written in: it isn't kept.
+    #[test]
+    fn quitting_keeps_no_empty_saved_reply() {
+        let first = json!([{"name": "ty", "text": "Thanks!"}]);
+        let (mut ran, mut service) = Service::start("control-empty", json!({"snippets": first}));
+        rounds(&mut ran, &mut service);
+        ran.send(Event::Snippet(crate::parts::snippets::Act::New));
+        look(&mut ran);
+        assert!(ran.rt.state.control.pending.contains_key("snippets"), "seen as an edit already");
+        let last = std::thread::spawn(move || {
+            loop {
+                if let Ask::Finish(last, done) = service.asked.recv().unwrap() {
+                    done.send(()).unwrap();
+                    return last;
+                }
+            }
+        });
+        finish(&mut ran.rt.state);
+        assert_eq!(last.join().unwrap().edits.get("snippets"), Some(&first));
+        assert_eq!(json(&ran.rt.state.mail.settings().snippets), first);
     }
 
     /// The same when the app quits at that moment: its choices go as when it starts, and of its last edits

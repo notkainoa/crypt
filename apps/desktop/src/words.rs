@@ -1594,6 +1594,8 @@ pub const ANSWER_NOT_SENT: &str = "An answer to an invitation wasn't sent.";
 pub const NOT_REMOVED: &str = "Couldn't remove the account.";
 /// What a phone, a web page or another Mac's window asked for and only the app where the mail is may do.
 pub const ONLY_ON_THE_MAC: &str = "That's only possible in Aplos Mail on the Mac the mail is on.";
+/// Under the sign-in clients of another Mac, whose mail is in this window.
+pub const CLIENTS_THERE: &str = concat!("Rename or remove these on ", that_mac!(), ".");
 /// An outgoing server on another domain than the mail server, named in a window that isn't on the Mac.
 pub const OUTGOING_ONLY_THERE: &str = "This outgoing server isn't on your mail server's domain. To use it, add the account in Aplos Mail on the Mac itself.";
 /// The same mailbox added twice.
@@ -1652,6 +1654,9 @@ pub const COACH_SKIP: &str = "Hide tips";
 pub const COACH_LINKS: &str = "Email links can open in Aplos Mail.";
 pub const COACH_USE_CRYPT: &str = "Use Aplos Mail";
 pub const COACH_NOT_NOW: &str = "Not now";
+/// The offer after it, or in its place: Settings › Your iPhone.
+pub const COACH_PHONE: &str = "Read this mail on your iPhone too?";
+pub const COACH_USE_PHONE: &str = "Connect your iPhone";
 /// The coach's bar, for VoiceOver.
 pub const COACH_LABEL: &str = "Keys to start with";
 /// A personal Microsoft address on a build with no registration of its own: no sign-in yet.
@@ -1862,7 +1867,7 @@ pub const RECONNECTING: &str = "Reconnecting…";
 pub const CONNECTING: &str = "Opening your mail…";
 pub const SERVICE_REFUSED: &str = concat!("Aplos Mail can't reach its mail. Quit Aplos Mail", mac!(on), " and open it again.");
 pub const REMOTE_ACCESS: &str = "Remote access";
-pub const REMOTE_FACT: &str = "Anyone with the password or a connected device can read and send your mail.";
+pub const REMOTE_FACT: &str = "A new device needs your yes on your Mac. Then it can read and send your mail.";
 /// Remote access's first time, `seconds` in, with what it met if it's trying again.
 pub fn setting_up(seconds: u64, trouble: Option<&str>) -> String {
     let so_far = if seconds < 5 { String::new() } else { format!(" {}:{:02}.", seconds / 60, seconds % 60) };
@@ -1886,7 +1891,7 @@ pub const SIGN_OUT: &str = "Sign out";
 pub const SIGN_OUT_FAILED: &str = "Aplos Mail can't reach your Mac, so this browser is still signed in. Try again when it can.";
 /// The service is another version than the page, and the page couldn't get its own by itself.
 pub const UPDATED: &str = "Aplos Mail was updated. Reload the page.";
-pub const CONNECT_DEVICE: &str = "Connect a device";
+pub const CONNECT_DEVICE: &str = "Connect a browser";
 pub const MAKE_LINK: &str = "Make link";
 pub const MAKING_LINK: &str = "Making link…";
 pub const NEW_LINK: &str = "New link";
@@ -2246,6 +2251,7 @@ pub const AGENTS: &str = "Agents";
 /// Settings' last part, closed until asked for: OpenCode, agents, servers, Google clients.
 pub const ADVANCED: &str = "Advanced";
 pub const SETTINGS_ADVANCED: &str = "Settings: More";
+pub const SETTINGS_PHONE: &str = "Your iPhone: connect it, or see how it is";
 pub const SETTINGS_SNIPPETS: &str = "Settings: Snippets";
 /// Settings › General: this Mac's notifications, badge, login and email links.
 pub const GENERAL: &str = "General";

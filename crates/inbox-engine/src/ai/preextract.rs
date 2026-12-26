@@ -125,6 +125,8 @@ pub struct PreExtracted {
     pub start_only: bool,
     /// And there is one: the mail is about a code, which is offered once the rest is here.
     pub code_to_come: bool,
+    /// Its words couldn't be read (`heuristic::sorted`): nothing is known of them, and nobody is asked.
+    pub unread: bool,
     /// Package tracking references.
     pub tracking: Vec<TrackingRef>,
     /// Flight numbers / booking locator references.
@@ -156,6 +158,7 @@ impl PreExtracted {
 
 /// Run the full deterministic O(n) pre-extraction pass over one email.
 pub fn preextract(input: &PreExtractInput<'_>) -> PreExtracted {
+    crate::break_on_purpose("sort", input.plain_text);
     let plain_capped = cap_bytes(input.plain_text, MAX_TEXT_SCAN);
     let (visible_text, hidden_text, html_links) = match input.html {
         Some(h) if !h.trim().is_empty() => strip_html_visible_and_links(cap_bytes(h, MAX_HTML_SCAN)),
@@ -274,6 +277,7 @@ pub fn preextract(input: &PreExtractInput<'_>) -> PreExtracted {
         device_code,
         start_only: false,
         code_to_come: false,
+        unread: false,
         tracking,
         flight_refs,
         links,

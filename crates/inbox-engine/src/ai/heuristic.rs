@@ -94,7 +94,7 @@ pub(crate) fn build_waiting_overdue_action(
 
 /// Full read-only snapshot of one conversation, built synchronously on the actor before
 /// running either local heuristics or detached async LLM triage.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ThreadSnapshot {
     pub account: String,
     pub conversation: String,
@@ -223,23 +223,89 @@ pub fn newest_message_is_external(store: &Store, account: &str, conversation: &s
     })
 }
 
+/// A conversation read and sorted by the rules, as everything in the engine that sorts mail asks for it.
+/// Anybody can send one, and it's read on the thread all mail waits for: should the reading break on it, it
+/// stands on Home (`unread`) and has no facts, and that is decided: it isn't read again until something new
+/// comes in it, or the rest of its text.
+pub fn sorted(store: &Store, account: &str, conversation: &str, now_ms: i64) -> inbox_store::Result<Option<(ThreadSnapshot, HeuristicOutcome)>> {
+    let Some(newest) = store.triage_input_entry(account, conversation)? else { return Ok(None) };
+    let once = |words: bool| {
+        inbox_core::caught::once(|| ("sort", words, account, conversation, crate::read::seen(store, account, &newest)), || {
+            let snap = snapshot(store, account, conversation, words)?;
+            Ok(snap.map(|snap| {
+                let outcome = classify(&snap, now_ms);
+                (snap, outcome)
+            }))
+        })
+    };
+    if let Some(sorted) = once(true) {
+        return sorted;
+    }
+    let before = store.triage_record(account, conversation)?;
+    let sorted = once(false).unwrap_or_else(|| {
+        // Not even by who wrote it.
+        let snap = ThreadSnapshot {
+            account: account.to_owned(),
+            conversation: conversation.to_owned(),
+            newest_entry_id: newest.clone(),
+            expect_rev: before.as_ref().map_or(0, |(_, rev)| *rev),
+            message_count: 1,
+            pre: crate::ai::preextract::PreExtracted { unread: true, ..Default::default() },
+            ..ThreadSnapshot::default()
+        };
+        let outcome = unread(&snap, now_ms);
+        Ok(Some((snap, outcome)))
+    });
+    // What the person had in Needs you isn't taken from there by something nobody could read.
+    let needed = |r: &TriageRecord| r.bucket == SidebarBucket::Home && r.section == Some(HomeSection::NeedsYou);
+    Ok(sorted?.map(|(snap, mut outcome)| {
+        if let Some((before, _)) = before.filter(|(r, _)| needed(r) && !snap.user_wrote_last) {
+            (outcome.record.job, outcome.record.section) = (before.job, before.section);
+        }
+        (snap, outcome)
+    }))
+}
+
+/// Why mail stands where it does that couldn't be read. Such a place is never kept against a better one, and
+/// each new version of the app reads it again (`Store::sort_again_what`).
+pub const UNREAD: &str = "Couldn't be read";
+
+/// Where mail goes that couldn't be read: on Home, shown in full, and it says so. It may be the one that
+/// matters, so no rule and no category files it away, and no AI provider is asked. Where the person wrote
+/// last, they wait for an answer as ever.
+fn unread(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
+    let waits = snap.user_wrote_last && !super::verify::is_closing_courtesy(&snap.last_user_text);
+    let stranger = !snap.user_wrote_last && !snap.has_written_to && !snap.user_participated && !snap.colleague && snap.is_human && asks::is_person(&snap.from_name, &snap.from_addr);
+    let (job, section) = match (waits, stranger) {
+        (true, _) => (AplosJob::Update, HomeSection::WaitingOn),
+        (_, true) => (AplosJob::NewPerson, HomeSection::NewPeople),
+        _ => (AplosJob::Update, HomeSection::Updates),
+    };
+    let overdue = compute_waiting_overdue(SidebarBucket::Home, Some(section), (None, false), snap.message_date_ms, now_ms);
+    let why = Some(UNREAD.to_owned());
+    let record = finalize_record(
+        snap, job, SidebarBucket::Home, Some(section), Treatment::Full, TriageState::Ready, DecidedBy::Heuristic, 1.0, true, waits, overdue, None, why.clone(), None, vec![], vec![], vec![],
+    );
+    HeuristicOutcome { record: TriageRecord { why, ..record }, needs_llm: false }
+}
+
 /// Snapshot a conversation from `Store` for heuristic and/or LLM triage.
-pub fn snapshot_thread(
-    store: &Store,
-    account: &str,
-    conversation: &str,
-) -> inbox_store::Result<Option<ThreadSnapshot>> {
+pub fn snapshot_thread(store: &Store, account: &str, conversation: &str) -> inbox_store::Result<Option<ThreadSnapshot>> {
+    snapshot(store, account, conversation, true)
+}
+
+/// `words`: with what its messages say, or only who wrote them and when (`sorted`).
+fn snapshot(store: &Store, account: &str, conversation: &str, words: bool) -> inbox_store::Result<Option<ThreadSnapshot>> {
     let Some(newest_entry_id) = store.triage_input_entry(account, conversation)? else {
         return Ok(None);
     };
     let expect_rev = store
         .triage_record(account, conversation)?
         .map_or(0, |(_, rev)| rev);
-    let (title, total, headers) = store.mail_page_tail(account, conversation, 8)?;
+    let (mut title, total, mut headers) = store.mail_page_tail(account, conversation, 8)?;
     if headers.is_empty() {
         return Ok(None);
     }
-
     let own: Vec<String> = store
         .own_addresses(account)?
         .into_iter()
@@ -250,6 +316,18 @@ pub fn snapshot_thread(
         !inbox_store::text::relayed(name)
             && addr.is_some_and(|a| own.contains(&a.trim().to_ascii_lowercase()))
     };
+    if !words {
+        title.clear();
+        for h in &mut headers {
+            // The person's own say whether they wait for an answer.
+            if !is_own(h.from.address.as_deref(), &h.from.name) {
+                h.text = Some(String::new());
+                h.preview.clear();
+            }
+            h.quoted = None;
+            h.attachments.clear();
+        }
+    }
 
     let newest = headers
         .iter()
@@ -310,6 +388,7 @@ pub fn snapshot_thread(
     let wrote: Vec<String> = headers.iter().filter_map(|h| h.from.address.as_deref()).map(|a| a.trim().to_ascii_lowercase()).filter(|a| !own.contains(a)).collect();
     let answers = newest.to.iter().chain(&newest.cc).filter_map(|p| p.address.as_deref()).any(|a| wrote.contains(&a.trim().to_ascii_lowercase()));
     let replied = user_wrote_last && answers && !is_own(ext.from.address.as_deref(), &ext.from.name);
+    crate::break_on_purpose("who", &ext.from.name);
     let from_name = ext.from.name.clone();
     let from_addr = ext.from.address.clone().unwrap_or_default();
     let from_lower = from_addr.trim().to_ascii_lowercase();
@@ -334,20 +413,17 @@ pub fn snapshot_thread(
 
     let html_bytes = store.html_original(account, conversation, &newest.id);
     let is_whole = crate::read::is_whole(store, account, &newest.id, &html_bytes)?;
-    let html_bytes = html_bytes.ok().flatten();
+    let html_bytes = html_bytes.ok().flatten().filter(|_| words);
     let html_str = html_bytes
         .as_deref()
         .map(|b| String::from_utf8_lossy(&b[..b.len().min(512 * 1024)]).into_owned());
-    let plain_text = newest
-        .text
-        .as_deref()
-        .unwrap_or(&newest.preview);
-    let markup_facts = store.markup(account, &newest.id).unwrap_or_default();
+    let plain_text = if words { newest.text.as_deref().unwrap_or(&newest.preview) } else { "" };
+    let markup_facts = if words { store.markup(account, &newest.id).unwrap_or_default() } else { vec![] };
     let auth_domain = store
         .authenticated_domain(account, &newest.id)
         .ok()
         .flatten();
-    let impostor = crate::impostor::check(store, account, ext, &ext.from.name, &own);
+    let impostor = if words { crate::impostor::check(store, account, ext, &ext.from.name, &own) } else { None };
     let has_impostor = impostor.is_some();
     let impostor_warns = impostor.as_ref().is_some_and(inbox_api::Impostor::warns);
 
@@ -393,6 +469,7 @@ pub fn snapshot_thread(
     } else {
         plain_text
     };
+    pre.unread = !words;
     let glance_ran = !user_wrote_last && !is_draft && !has_impostor;
     let (hero, hero_from_json_ld) = if glance_ran {
         let source = glance::Source {
@@ -509,9 +586,9 @@ pub fn snapshot_thread(
     let known = has_written_to || user_participated || colleague;
     // Somebody new who asks for gift cards, a transfer or a password isn't who needs the reader, whatever
     // name they go by. It stays on Home, with the new people.
-    let stranger_wants_money = !known && is_human && asks::is_person(&from_name, &from_addr) && crate::impostor::wants_money_or_password(store, account, &newest.id, plain_text);
+    let stranger_wants_money = words && !known && is_human && asks::is_person(&from_name, &from_addr) && crate::impostor::wants_money_or_password(store, account, &newest.id, plain_text);
     // Nobody asks in a message of the person's own.
-    let ask = if user_wrote_last {
+    let ask = if user_wrote_last || !words {
         asks::Reading::default()
     } else {
         asks::read(&asks::Message {
@@ -732,6 +809,9 @@ fn due_fact_value(wall: &inbox_api::HeroWall, verification_source: &str) -> Stri
 
 /// Run the deterministic Stage-0..3 offline classifier on a `ThreadSnapshot`.
 pub fn classify(snap: &ThreadSnapshot, now_ms: i64) -> HeuristicOutcome {
+    if snap.pre.unread {
+        return unread(snap, now_ms);
+    }
     let pre = &snap.pre;
     let subj_low = snap.subject.to_ascii_lowercase();
     let vis_low = pre.visible_text.to_ascii_lowercase();
@@ -2615,6 +2695,40 @@ mod tests {
             assert!(answers_invite(subject), "{subject}");
         }
         assert!(!answers_invite("Invitation: Budget talk") && !answers_invite("Your order was canceled"));
+    }
+
+    /// Nobody knows what it says: neither a rule for its sender nor its category puts it out of sight.
+    #[test]
+    fn mail_that_could_not_be_read_stays_on_home() {
+        let now = 1_797_552_000_000i64;
+        for (bundle, automated) in [("Receipts", true), ("Promotions", true), ("Social", true), ("Newsletters", true), ("Notifications", true), ("People", false), ("People", true)] {
+            for source in [None, Some("user"), Some("kind_memory")] {
+                let mut snap = mk_snap("", "Harbor", "no-reply@harbor.example", "", bundle, automated);
+                snap.sender_rule = source.map(|source| SenderRule {
+                    account: "acct1".into(), sender: "no-reply@harbor.example".into(), shape: String::new(), job: None, bucket: Some(SidebarBucket::EverythingElse), section: None, treatment: Some(Treatment::Hidden),
+                    source: source.into(), hits: 9, at_ms: now,
+                });
+                if source.is_some() {
+                    assert_ne!(classify(&snap, now).record.bucket, SidebarBucket::Home, "the rule counts, or this tests nothing");
+                }
+                snap.pre.unread = true;
+                let got = classify(&snap, now);
+                let r = &got.record;
+                assert_eq!((r.bucket, r.section, r.treatment, r.state), (SidebarBucket::Home, Some(HomeSection::Updates), Treatment::Full, TriageState::Ready), "{bundle} {source:?}");
+                assert_eq!((r.why.as_deref(), got.needs_llm), (Some("Couldn't be read"), false));
+            }
+        }
+        // Who wrote last waits for an answer, and is reminded of it, but not after a "Thanks!".
+        for (said, days, section, overdue) in [("Could you send me the plan?", 0, HomeSection::WaitingOn, false), ("Could you send me the plan?", 30, HomeSection::WaitingOn, true), ("Thanks!", 30, HomeSection::Updates, false)] {
+            let mut snap = mk_snap("", "Harbor", "no-reply@harbor.example", "", "Receipts", true);
+            (snap.pre.unread, snap.user_wrote_last, snap.last_user_text, snap.message_date_ms) = (true, true, said.into(), now - days * 86_400_000);
+            let r = classify(&snap, now).record;
+            assert_eq!((r.bucket, r.section, r.awaiting_reply, r.waiting_overdue), (SidebarBucket::Home, Some(section), section == HomeSection::WaitingOn, overdue), "{said} {days}");
+        }
+        // A person nobody here has written to is still a new one.
+        let mut snap = mk_snap("", "Kim Ode", "kim.ode@example.com", "", "People", false);
+        (snap.has_written_to, snap.pre.unread) = (false, true);
+        assert_eq!(classify(&snap, now).record.section, Some(HomeSection::NewPeople));
     }
 
     #[test]

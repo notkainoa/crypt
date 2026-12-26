@@ -34,6 +34,8 @@ pub enum Section {
     Snippets,
     Look,
     Colors,
+    /// The person's phones (`parts::phone`).
+    Phone,
     More,
     Keys,
     Pictures,
@@ -63,6 +65,7 @@ impl Section {
             Section::Snippets => crate::words::SNIPPETS,
             Section::Look => "Look",
             Section::Colors => "Colors",
+            Section::Phone => "Your iPhone",
             Section::More => "More",
             Section::Keys => "Keyboard shortcuts",
             Section::Pictures => "Pictures and privacy",
@@ -124,6 +127,7 @@ fn place(id: &str) -> (Section, &'static str) {
         "signatures" => (S::Signatures, "signatures-page"),
         "snippets" => (S::Snippets, "snippets-heading"),
         "notify" => (S::Notifications, "notify"),
+        "code-card" => (S::Notifications, "code-card"),
         "quiet-hours" => (S::Notifications, "quiet-hours"),
         "badge" => (S::Notifications, "badge"),
         "ai" => (S::ChooseAi, "ai-provider"),
@@ -162,6 +166,7 @@ fn place(id: &str) -> (Section, &'static str) {
         "open-at-login" => (S::Opening, "login"),
         "keep-running" => (S::Opening, "keep-running"),
         "email-links" => (S::Opening, "mail-links"),
+        "phone" => (S::Phone, "settings-phone"),
         "devices" => (S::More, "remote-open"),
         "agents" => (S::Agents, "agents-heading"),
         "sign-in-app" => (S::Clients, "clients-heading"),
@@ -222,7 +227,7 @@ pub fn places() -> impl Iterator<Item = (&'static str, &'static str, Section, &'
 /// Settings that depend on the computer, or on having an account of one's own.
 #[cfg(test)]
 pub fn not_everywhere(id: &str) -> bool {
-    ["badge", "notify", "quiet-hours", "keep-running", "contact-photos", "open-at-login", "email-links", "devices", "agents", "account-name", "check-mail", "folders", "remove-account", "addresses", "signatures", "ai-limit", "ai-models", "ai-thinking", "ai-accounts", "about-you", "ai-sort", "reset-look", "cold-sales", "updates"].contains(&id)
+    ["badge", "notify", "code-card", "quiet-hours", "keep-running", "contact-photos", "open-at-login", "email-links", "phone", "devices", "agents", "account-name", "check-mail", "folders", "remove-account", "addresses", "signatures", "ai-limit", "ai-models", "ai-thinking", "ai-accounts", "about-you", "ai-sort", "reset-look", "cold-sales", "updates"].contains(&id)
 }
 
 fn title(id: &str) -> &'static str {
@@ -276,6 +281,7 @@ struct Ctx<'a> {
     mac: &'a MacState,
     composer: &'a crate::compose::Composer,
     remote: &'a crate::remote::Remote,
+    phone: &'a crate::phone::Phone,
     servers: &'a crate::servers::Servers,
     agents: &'a crate::agents::Agents,
     /// The width of a card.
@@ -302,7 +308,7 @@ fn another_macs(mail: &Mail) -> Option<&inbox_api::AiConfigView> {
     mail.ai.config.as_ref().filter(|c| c.phone_may_change)
 }
 /// Where the mail is sorted.
-const THERE: &str = if cfg!(target_arch = "wasm32") { mac!() } else { "that Mac" };
+const THERE: &str = that_mac!();
 fn sorted_on(mail: &Mail) -> &'static str {
     if another_macs(mail).is_some() { THERE } else { mac!() }
 }
@@ -687,16 +693,19 @@ fn is_here(c: &Ctx, id: &str) -> bool {
     let native = !cfg!(target_arch = "wasm32");
     match id {
         "badge" => native && !cfg!(target_os = "linux"),
-        "notify" | "quiet-hours" | "keep-running" => native,
+        "notify" | "code-card" | "quiet-hours" | "keep-running" => native,
         "contact-photos" => HAS_CONTACTS,
         "open-at-login" => native && c.mac.login != LoginItem::Unavailable,
         "email-links" => cfg!(target_os = "macos") && c.mac.mail_links != inbox_mac::MailLinks::Unknown,
+        "phone" => native && c.phone.available,
         "devices" => c.remote.available,
         "agents" => native && c.remote.available,
         "account-name" | "check-mail" | "folders" | "remove-account" | "addresses" | "signatures" => own_accounts(c.mail).next().is_some(),
         // With another Mac's mail in the window: that Mac keeps these to itself, and none is shown as empty.
         // (Left on there, it can always be turned off.)
         "ai-sort" => may_turn_on(c.mail) || c.mail.ai.sorts_new_mail(),
+        // (That one is what its service does with the mail.)
+        "expired-codes" => another_macs(c.mail).is_none(),
         "ai" | "about-you" | "ai-limit" | "ai-models" | "ai-thinking" | "how-far" => another_macs(c.mail).is_none(),
         _ => true,
     }
@@ -711,7 +720,7 @@ fn item<S: AiSettingsHost>(c: &Ctx, id: &str, found: bool) -> Option<El> {
     let (k, mail, mac, s) = (c.k, c.mail, c.mac, c.mail.settings());
     let (section, key) = place(id);
     let name = title(id);
-    let at = found.then(|| path(section));
+    let at = found.then(|| path(section)).filter(|p| p != name);
     // Among results: where it lives, and what it does, which is often what was asked.
     let under = |note: Option<&'static str>| -> Option<String> {
         match (&at, note) {
@@ -733,6 +742,10 @@ fn item<S: AiSettingsHost>(c: &Ctx, id: &str, found: bool) -> Option<El> {
         "signatures" => page(None, count(signed(mail), "{n} address has one", "{n} addresses have one")),
         "snippets" => page(Some("Type ; and a name while you write."), count(s.snippets.len(), "{n} snippet", "{n} snippets")),
         "notify" => row(Some("Conversations you watch count too."), menu::<S>(k, key, name, Notify::ALL.iter().map(|&n| (notify_words(n).to_owned(), n == mac.prefs.notify, pick(move |s: &mut S, tx| s.set_mac(MacChange::Notify(n), tx)))).collect())),
+        "code-card" => {
+            use crate::native::CodeCard as C;
+            row(Some("Others see it when you share your screen. Do Not Disturb doesn't hold it back."), menu::<S>(k, key, name, C::ALL.iter().map(|&c| (c.name().to_owned(), c == mac.prefs.code_card, pick(move |s: &mut S, tx| s.set_mac(MacChange::CodeCard(c), tx)))).collect()))
+        }
         "quiet-hours" => {
             let q = s.quiet_hours;
             row(Some("No alerts then, except sign-in codes. One at the end says what came in."), toggle_switch::<S>(k, key, name, q.enabled, move |s, enabled, tx| s.send(Event::SetQuietHours(QuietHours { enabled, ..q }), tx)))
@@ -873,6 +886,7 @@ fn item<S: AiSettingsHost>(c: &Ctx, id: &str, found: bool) -> Option<El> {
         "keep-running" => row(None, toggle_switch::<S>(k, key, name, mac.prefs.keep_running, |s, v, tx| s.set_mac(MacChange::KeepRunning(v), tx))),
         #[cfg(target_os = "macos")]
         "email-links" => row(None, mail_links::<S>(k, &mac.mail_links)?),
+        "phone" => page(found.then_some("Read your mail there too."), crate::parts::phone::standing(mail, c.phone).0),
         "devices" => open(None, String::new(), Go::Devices),
         "agents" => page(None, match c.agents.clients.as_ref().map_or(0, Vec::len) { 0 => "None".to_owned(), n => n.to_string() }),
         "sign-in-app" => page(Some("If you or your company made one for signing in."), match c.accounts.clients.list.len() { 0 => "None".to_owned(), n => n.to_string() }),
@@ -954,9 +968,16 @@ fn front<S: AiSettingsHost>(c: &Ctx) -> El {
         rows.push(front_line::<S>(k, &icons::BELL, Section::Notifications, format!("{}{hours}", notify_words(c.mac.prefs.notify)), false));
     }
     rows.push(front_line::<S>(k, &icons::SPARKLE, Section::Sorting, sorting.0, sorting.1));
-    rows.push(front_line::<S>(k, &icons::TRAY, Section::Inbox, format!("{}, expired codes {}", LAYOUTS[layout(mail)], if s.auto_archive_signin_codes { "marked done" } else { "kept" }), false));
+    rows.push(front_line::<S>(k, &icons::TRAY, Section::Inbox, match (another_macs(mail), s.auto_archive_signin_codes) {
+        (Some(_), _) => LAYOUTS[layout(mail)].to_owned(),
+        (None, done) => format!("{}, expired codes {}", LAYOUTS[layout(mail)], if done { "marked done" } else { "kept" }),
+    }, false));
     rows.push(front_line::<S>(k, &icons::COMPOSE, Section::Writing, "Signatures, snippets, addresses".to_owned(), false));
     rows.push(front_line::<S>(k, &icons::APPEARANCE, Section::Look, "Light or dark, colors, text size, layout".to_owned(), false));
+    if native && c.phone.available {
+        let (state, problem) = crate::parts::phone::standing(mail, c.phone);
+        rows.push(front_line::<S>(k, &icons::IPHONE, Section::Phone, state, problem));
+    }
     let more = front_line::<S>(k, &icons::MORE, Section::More, "Shortcuts, pictures, blocked senders, version".to_owned(), false);
     let ready = (c.mac.update == crate::native::Update::Ready).then(|| {
         group_card(k, "settings-update", None, None, vec![line(k, "settings-update-line", crate::words::UPDATE_READY, None, button::<S>(k, "settings-sidebar-update", crate::words::RESTART_TO_UPDATE, pick(|s: &mut S, tx| s.set_mac(MacChange::Update, tx))))])
@@ -986,7 +1007,7 @@ fn system_note<S: AiSettingsHost>(c: &Ctx) -> Option<El> {
 
 fn notifications<S: AiSettingsHost>(c: &Ctx) -> El {
     let (k, q) = (c.k, c.mail.settings().quiet_hours);
-    let mut rows: Vec<El> = item::<S>(c, "notify", false).into_iter().chain(system_note::<S>(c)).chain(item::<S>(c, "quiet-hours", false)).collect();
+    let mut rows: Vec<El> = item::<S>(c, "notify", false).into_iter().chain(system_note::<S>(c)).chain(item::<S>(c, "code-card", false)).chain(item::<S>(c, "quiet-hours", false)).collect();
     if q.enabled {
         let i = theme::ink(k.dark);
         let h = hour12(c.mail);
@@ -1248,6 +1269,8 @@ fn page<S: AiSettingsHost>(c: &Ctx, section: Section) -> El {
             .child(card_box(k, "snippets-group", None, crate::parts::snippets::section::<S>(k, mail, c.composer))),
         Section::Look => col().key("settings-look").w_full().gap(16.0).children(card::<S>(c, "look-often", &["mode", "colors", "text-size"])).children(card::<S>(c, "look-layout", &["mail-opens", "folder-list", "row-lines", "less-motion"])).children(card::<S>(c, "look-reset", &["reset-look"])),
         Section::Colors => colors::<S>(c),
+        // A sheet of its own (`sheet`).
+        Section::Phone => col(),
         Section::More => more::<S>(c),
         Section::Keys => keyboard_section::<S>(k, c.w),
         Section::Pictures => pictures::<S>(c),
@@ -1376,6 +1399,7 @@ pub(super) fn sheet<S: AiSettingsHost>(
     mac: &MacState,
     composer: &crate::compose::Composer,
     remote: &crate::remote::Remote,
+    phone: &crate::phone::Phone,
     servers: &crate::servers::Servers,
     section: Section,
     search: &TextEdit,
@@ -1390,8 +1414,12 @@ pub(super) fn sheet<S: AiSettingsHost>(
     let (edge, pad) = if narrow { (8.0, 14.0) } else { (24.0, 24.0) };
     let w = SHEET.0.min(width - edge * 2.0).max(260.0);
     let h = SHEET.1.min(height - safe[0] - safe[2] - edge.min(20.0) * 2.0).max(200.0);
-    let c = Ctx { k, mail, accounts, mac, composer, remote, servers, agents, w: w - pad * 2.0 - 2.0, ai: RefCell::new(None) };
+    let c = Ctx { k, mail, accounts, mac, composer, remote, phone, servers, agents, w: w - pad * 2.0 - 2.0, ai: RefCell::new(None) };
 
+    // Your iPhone has a sheet of its own.
+    if section == Section::Phone {
+        return crate::parts::phone::sheet::<S>(k, mail, phone, width, height, layer);
+    }
     // What lies over the pages: another device's, an account's own.
     let over: Option<(String, El)> = if remote.page {
         Some(match &servers.joining {

@@ -217,6 +217,17 @@ pub fn is_fresh_ephemeral(t: &Summary, now_ms: i64) -> bool {
 
 /// Whether a suggested `OpenLink` represents a magic sign-in, login, or email-verification link.
 pub fn is_magic_signin_link(a: &SuggestedAction, t: &Summary) -> bool {
+    if t.signin.as_ref().is_some_and(|s| s.security_alert)
+        || inbox_core::signin::is_security_warning(&t.facts.subject, &t.facts.preview)
+    {
+        return false;
+    }
+    looks_like_signin_link(a, t)
+}
+
+/// Pure shape check for whether a suggested `OpenLink` is a sign-in/login/verification link,
+/// independent of warning suppression (used by both `is_magic_signin_link` and `is_held_back`).
+fn looks_like_signin_link(a: &SuggestedAction, t: &Summary) -> bool {
     if a.kind != ActionKind::OpenLink {
         return false;
     }
@@ -303,6 +314,11 @@ pub fn is_magic_signin_link(a: &SuggestedAction, t: &Summary) -> bool {
         return true;
     }
     false
+}
+
+/// Whether the sorting suggests what the engine holds back of a sign-in (`SignInFacts::offers_none`).
+pub fn is_held_back(a: &SuggestedAction, t: &Summary) -> bool {
+    t.signin.as_ref().is_some_and(inbox_api::SignInFacts::offers_none) && (a.kind == ActionKind::CopyCode || looks_like_signin_link(a, t))
 }
 
 /// Classifies whether `action` stays pinned at rest (`AlwaysVisible`) or reveals only on hover /
@@ -401,6 +417,8 @@ pub fn every(mail: &Mail, t: &Summary, needs: bool, searching: bool) -> Vec<Pill
             .cloned()
             .collect();
     }
+    // What the engine holds back of a sign-in isn't offered by the sorting either.
+    offered.retain(|a| !is_held_back(a, t));
     // In Newsletters (`@bucket:newsletters`), ensure every active publication row offers a calm
     // hover/selection-only `Unsubscribe` action pill (`Visibility::HoverOrSelected`).
     if !searching
@@ -642,6 +660,7 @@ pub fn gate(mail: &Mail, t: &Summary) -> u64 {
         mail.in_spam(&t.key),
         mail.in_trash(&t.key),
         mail.signin_of_row(&t.key).is_some(),
+        t.signin.as_ref().is_some_and(|s| s.security_alert),
         is_fresh_ephemeral(t, mail.clock().now_ms),
         in_newsletters,
         nl_unsubbed,
@@ -1041,6 +1060,23 @@ mod tests {
         });
         let fact_plan = plan(&mail, &fact_row, look, false);
         assert_eq!(fact_plan.for_state(RowState::Rest).pills.len(), 1);
+    }
+
+    /// A sign-in that is held back has no button, though the sorting suggested one.
+    #[test]
+    fn what_is_held_back_has_no_button_from_the_sorting() {
+        let now = 1_700_000_000_000_i64;
+        let mail = mail_at(now);
+        let mut copy = action("c", ActionKind::CopyCode, ActionSlot::RowPrimary, "Copy code");
+        copy.code = Some("482913".into());
+        let mut open = action("o", ActionKind::OpenLink, ActionSlot::RowSecondary, "Verify");
+        open.url = Some("https://harbor.example/auth?token=tok123".into());
+        let mut row = summary_with_actions("held", "Sign in to Harbor", "Your login code is 482913.", now - 60_000, vec![copy, open]);
+        assert_eq!(plan(&mail, &row, default_look(), false).pills.len(), 2, "two there are, or this tests nothing");
+        for facts in [inbox_api::SignInFacts { held_back: true, ..Default::default() }, inbox_api::SignInFacts { device_code: true, ..Default::default() }] {
+            row.signin = Some(facts);
+            assert!(every(&mail, &row, false, false).is_empty());
+        }
     }
 
     fn addressed(mut a: SuggestedAction) -> SuggestedAction {

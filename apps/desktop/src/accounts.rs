@@ -1224,6 +1224,9 @@ pub struct Accounts {
     /// An account just added is looked at for them: its sheet (or the first run's page) stays until
     /// they're answered, or don't come in time.
     pub asking: Option<Asking>,
+    /// How much longer than `ASK_WITHIN` and its like a test waits (`allows`).
+    #[cfg(test)]
+    pub patience: std::time::Duration,
     /// Accounts whose other addresses were asked about and answered (shown, added, skipped, put off),
     /// or whose mail, all of it here, names none: not asked about again by itself.
     pub asked: Vec<String>,
@@ -1317,6 +1320,19 @@ pub const LISTED_WITHIN: std::time::Duration = std::time::Duration::from_secs(15
 /// How long one listed without its outgoing server waits for the list that has it.
 pub const SENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const ASK_GIVEN_UP: std::time::Duration = std::time::Duration::from_millis(3_500);
+
+impl Accounts {
+    /// One of the times above, as it is.
+    #[cfg(not(test))]
+    pub fn allows(&self, time: std::time::Duration) -> std::time::Duration {
+        time
+    }
+    /// And in a test, longer where it says so: how busy the computer is isn't what that is about.
+    #[cfg(test)]
+    pub fn allows(&self, time: std::time::Duration) -> std::time::Duration {
+        time + self.patience
+    }
+}
 
 impl OwnAddresses {
     pub fn ticked(&self, s: &Offered) -> bool {

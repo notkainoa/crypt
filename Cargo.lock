@@ -2669,6 +2669,7 @@ dependencies = [
 name = "inbox-html-rune"
 version = "0.1.0"
 dependencies = [
+ "inbox-core",
  "inbox-html",
  "rune",
 ]

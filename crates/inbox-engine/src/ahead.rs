@@ -24,6 +24,15 @@ const LATE_DAYS: i64 = 5;
 /// Mail older than this isn't read for a day to come.
 const READ_MS: i64 = 400 * DAY_MS;
 
+/// One mail's own reading, under the net: what can't be read has nothing to come that is known, and all the
+/// others keep theirs. `what`: what is asked of it.
+fn one<T>(s: &Slot, what: &str, read: impl FnOnce() -> T) -> Option<T> {
+    inbox_core::caught::once(|| ("ahead", what, &s.key.0, &s.key.1, &s.subject, &s.preview, s.date), || {
+        crate::break_on_purpose("ahead", &s.preview);
+        read()
+    })
+}
+
 /// Which of `slots` have something still to come, and when. `asks` are those whose own deadline counts: an
 /// advert's "order by 20 December" is no plan of the person's.
 pub(crate) fn ahead(st: &Store, slots: &[Slot], asks: impl Fn(&Slot) -> bool, clock: &LocalClock) -> Result<HashMap<Key2, Ahead>> {
@@ -41,7 +50,7 @@ pub(crate) fn ahead(st: &Store, slots: &[Slot], asks: impl Fn(&Slot) -> bool, cl
     let (paid, told_again) = paid_and_told_again(st, &recent, &facts)?;
     Ok(recent
         .into_iter()
-        .filter_map(|s| {
+        .filter_map(|s| one(s, "day", || {
             let f = facts.get(&s.key);
             let hero = f.and_then(|f| f.hero.as_ref());
             if let Some(HeroFact::Package { number: Some(n), .. }) = hero
@@ -63,7 +72,7 @@ pub(crate) fn ahead(st: &Store, slots: &[Slot], asks: impl Fn(&Slot) -> bool, cl
                 }
             };
             when.map(|w| (s.key.clone(), w))
-        })
+        }).flatten())
         .collect())
 }
 
@@ -127,7 +136,7 @@ fn paid_and_told_again(
     facts: &HashMap<Key2, inbox_store::fold::DayFacts>,
 ) -> Result<(HashSet<Key2>, HashSet<Key2>)> {
     let hero = |s: &Slot| facts.get(&s.key).and_then(|f| f.hero.as_ref());
-    let bills: Vec<(&Slot, String)> = mail.iter().filter(|s| is_bill(s, hero(s))).filter_map(|s| Some((*s, place(s)?))).collect();
+    let bills: Vec<(&Slot, String)> = mail.iter().filter(|s| one(s, "bill", || is_bill(s, hero(s))).unwrap_or(false)).filter_map(|s| Some((*s, place(s)?))).collect();
     let parcels: Vec<(&Slot, &HeroFact, String)> = mail
         .iter()
         .filter_map(|s| Some((*s, facts.get(&s.key)?.hero.as_ref()?, place(s)?)))
@@ -146,7 +155,7 @@ fn told_again_with(parcels: &[(&Slot, &HeroFact, String)], later: &[inbox_store:
     let here = |a: &Slot, d: &str| parcels.iter().filter(|(s, _, at)| at == d && s.key.0 == a.key.0).count();
     parcels
         .iter()
-        .filter(|(s, h, d)| later.iter().filter(|l| l.account == s.key.0 && l.domain == *d && l.date > s.date).any(|l| same_parcel(s, h, l, here(s, d) == 1)))
+        .filter(|(s, h, d)| one(s, "told", || later.iter().filter(|l| l.account == s.key.0 && l.domain == *d && l.date > s.date).any(|l| same_parcel(s, h, l, here(s, d) == 1))).unwrap_or(false))
         .map(|(s, _, _)| s.key.clone())
         .collect()
 }
@@ -183,7 +192,7 @@ fn paid_with(bills: &[(&Slot, String)], facts: &HashMap<Key2, inbox_store::fold:
     let figures = |t: &str| -> String { t.chars().filter(char::is_ascii_digit).collect() };
     bills
         .iter()
-        .filter(|(s, domain)| {
+        .filter(|(s, domain)| one(s, "paid", || {
             let (amount, reference) = match hero(s) {
                 Some(HeroFact::Total { amount, reference, .. }) => (Some(amount.clone()), reference.clone()),
                 _ => (extract_amounts(&format!("{} {}", s.subject, s.preview)).into_iter().next(), None),
@@ -201,7 +210,7 @@ fn paid_with(bills: &[(&Slot, String)], facts: &HashMap<Key2, inbox_store::fold:
                     same_reference || same_amount && !matches!((reference.as_deref(), its_reference), (Some(x), Some(y)) if x != y)
                 })
             })
-        })
+        }).unwrap_or(false))
         .map(|(s, _)| s.key.clone())
         .collect()
 }

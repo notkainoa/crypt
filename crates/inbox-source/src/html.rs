@@ -1,8 +1,5 @@
 //! Plain-text conversion and decode safety net for incoming mail bodies.
 
-use std::cell::Cell;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
 /// Shown in place of a message's text when decoding it fails.
 pub const UNREADABLE_TEXT: &str = "This email's text couldn't be read.";
 
@@ -11,33 +8,10 @@ pub const UNREADABLE_TEXT: &str = "This email's text couldn't be read.";
 const MAX_TABLE_WORK: u64 = 200_000;
 const MAX_TOTAL_TABLE_WORK: u64 = 1_000_000;
 
-thread_local! {
-    static CATCHING: Cell<u32> = const { Cell::new(0) };
-    static UNWINDING: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Whether a panic on this thread is caught by `decode_guarded` (read by the crash hook so a
-/// caught decode failure never shows a close alert or writes email text to a crash report).
-pub fn catching() -> bool {
-    if CATCHING.get() == 0 || UNWINDING.get() {
-        return false;
-    }
-    UNWINDING.set(true);
-    true
-}
-
-/// Runs a single-message decode step behind a panic net so one unreadable email never stops the
-/// rest.
+/// Runs a single-message decode step behind the program's one panic net (`inbox_domain::caught`), so one
+/// unreadable email never stops the rest.
 pub fn decode_guarded<T>(f: impl FnOnce() -> T, fallback: impl FnOnce() -> T) -> T {
-    CATCHING.set(CATCHING.get() + 1);
-    UNWINDING.set(false);
-    let out = catch_unwind(AssertUnwindSafe(f));
-    UNWINDING.set(false);
-    CATCHING.set(CATCHING.get().saturating_sub(1));
-    match out {
-        Ok(v) => v,
-        Err(_) => fallback(),
-    }
+    inbox_domain::caught::caught(f).unwrap_or_else(fallback)
 }
 
 /// Estimates worst-case cell-grid work for a single `<table>` element (ignoring nested tables,

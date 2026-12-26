@@ -272,6 +272,11 @@ impl Worker {
         Ok(n)
     }
 }
+/// `classify_ephemeral_signin_in`, under the net: one that can't be read holds none, and stays where it is.
+fn signin_in(store: &Store, cand: &inbox_store::pins::ExpiredSigninCandidate) -> Result<Option<inbox_core::signin::Stops>> {
+    inbox_core::caught::once(|| ("expiry", &cand.account, &cand.entry, &cand.preview, &cand.text), || classify_ephemeral_signin_in(store, cand)).unwrap_or(Ok(None))
+}
+
 /// Verify whether a candidate active inbox message holds a real ephemeral sign-in code (OTP or
 /// device code) or a verified magic sign-in link (never a security alert, impostor, or self-sent
 /// note), and what it says of when that stops working (`inbox_core::signin::life`).
@@ -292,6 +297,7 @@ pub(super) fn classify_ephemeral_signin_in(
     } else {
         cand.text.as_str()
     };
+    crate::break_on_purpose("expiry", body);
     if !inbox_core::signin::intent(&cand.subject, body) {
         return Ok(None);
     }
@@ -379,7 +385,7 @@ pub(super) fn next_signin_expiry_in(
         if !can_archive(&cand.account) {
             continue;
         }
-        let Some(stops) = classify_ephemeral_signin_in(store, &cand)? else {
+        let Some(stops) = signin_in(store, &cand)? else {
             continue;
         };
         if let Some(at) = inbox_core::signin::expires_at(cand.date_ms, stops).filter(|at| *at > clock_now) {
@@ -464,7 +470,7 @@ impl Worker {
             if !self.can_archive_signin_account(&cand.account) {
                 continue;
             }
-            let Some(stops) = classify_ephemeral_signin_in(&self.store, &cand)? else {
+            let Some(stops) = signin_in(&self.store, &cand)? else {
                 continue;
             };
             if !inbox_core::signin::expired(cand.date_ms, stops, clock_now) {
@@ -1597,6 +1603,91 @@ mod wishlist_tests {
         assert_eq!(crate::read::newest_signin(&store, "demo", "c_long", "Your login code", preview, now - 60_000).expect("read").and_then(|f| f.code_to_copy), None);
     }
 
+    /// A preview can end in the middle of a code, and a mail's HTML can say another one than its text.
+    #[test]
+    fn a_login_code_waits_until_all_of_the_mail_is_here() {
+        let tmp = TempProfile::new("card-half");
+        let now = LocalClock::now().now_ms;
+        let text = "Your login code is 482913.".to_owned();
+        let html = format!("<p>{text}</p>");
+        let part = |key: &str, media_type: &str, bytes: usize| inbox_source::Part { charset: Some("utf-8".into()), cid: None, key: key.into(), media_type: media_type.into(), filename: None, bytes: bytes as u64, size_estimated: false, downloadable: true };
+        let mut store = seed_demo(&tmp.0);
+        register_demo(&mut store);
+        let mut mail = make_entry("demo", "c_code", "e_code", "Harbor", "login@harbor.example", "me@demo.test", "Your login code", "Your login code is 4829", now - 60_000, "Notifications");
+        for change in &mut mail {
+            if let inbox_source::Change::Entry(e) = change {
+                e.parts = vec![part("1", "text/plain", text.len()), part("2", "text/html", html.len())];
+            }
+        }
+        arrive(&mut store, mail);
+        let headers = inbox_source::MailHeaders { unsubscribe: None, unsubscribe_post: false, bcc: vec![], delivery_addresses: Default::default(), mid: String::new(), refs: vec![], reply_to: vec![], subject: "Your login code".into(), signals: Default::default(), authenticated: Some("harbor.example".into()) };
+        store.refresh_headers("demo", "e_code", &headers).expect("headers");
+        let code = |store: &Store| crate::read::newest_signin(store, "demo", "c_code", "Your login code", "Your login code is 4829", now - 60_000).expect("read").and_then(|f| f.code);
+        assert_eq!(code(&store), None, "only the preview is here");
+        store.cache_message_parts("demo", "e_code", None, vec![("1".into(), text.clone().into_bytes(), Some(text.clone()))], None, false).expect("its text");
+        assert_eq!(code(&store), None, "its HTML isn't here");
+        store.cache_message_parts("demo", "e_code", None, vec![("2".into(), html.into_bytes(), Some(text))], None, false).expect("its HTML");
+        assert_eq!(code(&store), Some("482913".into()));
+    }
+
+    /// A name the person writes to, at an address they never wrote to, is only a weak sign, and the row
+    /// says "código", not "code". Its domain proves itself, as anybody's can.
+    #[test]
+    fn a_login_code_goes_at_any_sign_of_an_impostor() {
+        let tmp = TempProfile::new("code-impostor");
+        let now = LocalClock::now().now_ms;
+        {
+            let mut store = seed_demo(&tmp.0);
+            register_demo(&mut store);
+            let mut sent = make_entry("demo", "c_sent", "e_sent", "Me", "me@demo.test", "ana@northwind.example", "Lunch", "Friday at one?", now - 86_400_000, "People");
+            for change in &mut sent {
+                if let inbox_source::Change::Entry(e) = change {
+                    e.to[0].name = "Ana Ruiz".into();
+                }
+            }
+            let text = "Tu código de acceso es 482913.";
+            let title = "Tu código de verificación";
+            sent.extend(make_entry("demo", "c_weak", "e_weak", "Ana Ruiz", "ana@quietpost.example", "me@demo.test", "Tu código de verificación", text, now - 60_000, "Notifications"));
+            sent.extend(make_entry("demo", "c_fine", "e_fine", "Harbor", "login@harbor.example", "me@demo.test", "Tu código de verificación", text, now - 60_000, "Notifications"));
+            sent.extend(make_entry("demo", "c_warns", "e_warns", "Harbor", "login@harbor.example", "me@demo.test", "New sign-in to Harbor", "We noticed a new sign-in from Chrome. Your verification code is 482913.", now - 60_000, "Notifications"));
+            sent.extend(make_entry("demo", "c_blank", "e_blank", "Harbor", "login@harbor.example", "me@demo.test", "Tu código de verificación", text, now - 60_000, "Notifications"));
+            // A shop's code is no sign-in, whatever it says of when it ends.
+            sent.extend(make_entry("demo", "c_shop", "e_shop", "Alder & Co", "hello@alder.example", "me@demo.test", "A code for you", "Your code SPRING20 is valid for 10 minutes. Shop at https://alder.example/spring", now - 60_000, "Promotions"));
+            // An answer to such a mail. The conversation can still have the first one's subject as its title.
+            sent.extend(make_entry("demo", "c_reply", "e_reply", "Harbor", "login@harbor.example", "me@demo.test", "Tu código de verificación", text, now - 60_000, "Notifications"));
+            // Only its first words are here, and they end inside the number.
+            sent.extend(make_html_entry("demo", "c_half", "e_half", "Harbor", "login@harbor.example", "me@demo.test", "Tu código de verificación", "Tu código de acceso es 4829", 9_000, now - 60_000, "Notifications", true, false));
+            arrive(&mut store, sent);
+            for (entry, domain, subject) in [("e_half", "harbor.example", title), ("e_weak", "quietpost.example", title), ("e_fine", "harbor.example", title), ("e_warns", "harbor.example", "New sign-in to Harbor"), ("e_blank", "harbor.example", ""), ("e_shop", "alder.example", "A code for you"), ("e_reply", "harbor.example", "Re: Tu código de verificación")] {
+                let headers = inbox_source::MailHeaders { unsubscribe: None, unsubscribe_post: false, bcc: vec![], delivery_addresses: Default::default(), mid: String::new(), refs: vec![], reply_to: vec![], subject: subject.into(), signals: Default::default(), authenticated: Some(domain.into()) };
+                store.refresh_headers("demo", entry, &headers).expect("headers");
+            }
+            let own = ["me@demo.test".to_owned()];
+            let weak = crate::read::newest_impostor(&store, "demo", "c_weak", &own).expect("read");
+            assert!(weak.is_some_and(|i| !i.warns()), "a weak sign, or this tests nothing");
+        }
+        let mut engine = start_engine(&tmp.0);
+        let query = ViewQuery { route: Route { all: true, ..Route::default() }, ..ViewQuery::new(PresetId::Splits) };
+        let Ok(Answer::View(page)) = ask(&mut engine, Command::View(query)) else { panic!("no list") };
+        let code = |id: &str| page.rows.iter().find_map(|r| match r {
+            Row::Thread(t) if t.key.id == id => Some(t.signin.as_ref().and_then(|s| s.code.clone())),
+            _ => None,
+        });
+        assert_eq!(code("c_fine"), Some(Some("482913".into())));
+        assert_eq!(code("c_weak"), Some(None));
+        assert_eq!(code("c_warns"), Some(None), "a warning brings no card, whatever number is in it");
+        assert_eq!(code("c_half"), Some(None), "never from a preview");
+        assert_eq!(code("c_blank"), Some(None), "with no subject of its own, not by the title either");
+        assert_eq!(code("c_reply"), Some(None), "judged by its own subject, not by the title");
+        let facts = |id: &str| page.rows.iter().any(|r| matches!(r, Row::Thread(t) if t.key.id == id && t.signin.is_some()));
+        assert!(page.rows.iter().any(|r| matches!(r, Row::Thread(t) if t.key.id == "c_shop")), "the shop's email is in the list");
+        assert!(!facts("c_weak"), "nothing of it is offered");
+        // Its code may be copied, as any is that a mail calls one; that is all.
+        let shop = page.rows.iter().find_map(|r| if let Row::Thread(t) = r && t.key.id == "c_shop" { t.signin.clone() } else { None });
+        assert!(shop.as_ref().is_none_or(|s| s.code.is_none() && s.link.is_none() && s.expires.is_none()), "no sign-in: {shop:?}");
+        engine.stop_within(std::time::Duration::from_secs(2));
+    }
+
     /// The list shows an email's first words; the engine has read the rest.
     #[test]
     fn a_device_code_further_down_is_no_sign_in_either() {
@@ -2348,5 +2439,246 @@ mod wishlist_tests {
             assert!(left.contains(&keep.to_owned()), "{keep} must remain in inbox");
         }
         assert!(!left.contains(&"c_expired".to_owned()), "real expired sign-in code with text and HTML must still auto-archive");
+    }
+
+    /// While an email is fresh (<15 min):
+    /// - A security warning in HTML holds back its sign-in link (never offered as a sign-in).
+    /// - A real sign-in code is NEVER lost even when the email has security-alert / unauthorized-access
+    ///   small print.
+    /// - Across the synthetic sign-in test emails, zero emails lose a sign-in code and only genuine
+    ///   security warnings lose a sign-in link.
+    #[test]
+    fn fresh_security_warning_hides_link_never_code_and_checks_synthetic_corpus() {
+        let tmp = TempProfile::new("signin-fresh-warning");
+        let now = LocalClock::now().now_ms;
+        let mut store = seed_demo(&tmp.0);
+        register_demo(&mut store);
+
+        let stub = "Sign in to Acme to review.";
+        let alert_html = "<h2>Security<br>Alert</h2><p>New<br>sign-in from another city.</p><p><a href=\"https://acme.example/login?t=1\">Sign in</a></p>";
+        let footer_link_html = "<p>Click below to sign in to Inkwell.</p><p><a href=\"https://inkwell.example/login?t=2\">Sign in</a></p><p>Security alert: Never share this link. Contact us if you believe someone is attempting unauthorized access.</p>";
+        let code_with_security_footer_text = "Enter this 6-digit code to finish signing in to Inkwell Notes:\n\n  482-917\n\nThis code expires in 10 minutes.\n\nSecurity alert: Never share this code with anyone, including Inkwell staff. If you did not make this request, you can ignore this email or contact us immediately at security@inkwellnotes.example if you believe someone is attempting unauthorized access to your email.";
+        let code_and_new_login = "New sign-in request: enter verification code 615293 to finish signing in. Expires in 10 minutes.";
+
+        let mut changes = Vec::new();
+        let add = |changes: &mut Vec<inbox_source::Change>, id: &str, from: &str, subj: &str, plain: &str, html_len: Option<usize>| {
+            let mut made = make_entry("demo", &format!("c_{id}"), &format!("e_{id}"), "Service", from, "me@demo.test", subj, plain, now - 300_000, "Notifications");
+            let Some(inbox_source::Change::Entry(e)) = made.last_mut() else { panic!("an entry") };
+            e.parts[0].bytes = plain.len() as u64;
+            if let Some(bytes) = html_len {
+                e.parts.push(inbox_source::Part {
+                    charset: None,
+                    cid: None,
+                    key: "2".into(),
+                    media_type: "text/html".into(),
+                    filename: None,
+                    bytes: bytes as u64,
+                    size_estimated: false,
+                    downloadable: true,
+                });
+            }
+            changes.extend(made);
+        };
+
+        add(&mut changes, "alert", "security@acme.example", "Sign in to Acme", stub, Some(alert_html.len()));
+        add(&mut changes, "footer_link", "login@inkwell.example", "Sign in to Inkwell", stub, Some(footer_link_html.len()));
+        add(&mut changes, "code_with_security_footer", "login@inkwellnotes.example", "Your Inkwell sign-in code: 482-917", code_with_security_footer_text, None);
+        add(&mut changes, "code_new", "login@acme.example", "Your Acme sign-in code", code_and_new_login, None);
+
+        store.ingest("demo", "seed", inbox_source::ChangePage { changes, end: inbox_source::PageEnd::Complete("1".into()) }).expect("ingest");
+        store.cache_message_parts("demo", "e_alert", None, vec![
+            ("1".into(), stub.as_bytes().to_vec(), Some(stub.into())),
+            ("2".into(), alert_html.as_bytes().to_vec(), Some(inbox_core::html_to_text(alert_html))),
+        ], None, false).expect("alert");
+        store.cache_message_parts("demo", "e_footer_link", None, vec![
+            ("1".into(), stub.as_bytes().to_vec(), Some(stub.into())),
+            ("2".into(), footer_link_html.as_bytes().to_vec(), Some(inbox_core::html_to_text(footer_link_html))),
+        ], None, false).expect("footer_link");
+        store.cache_message_parts("demo", "e_code_with_security_footer", None, vec![
+            ("1".into(), code_with_security_footer_text.as_bytes().to_vec(), Some(code_with_security_footer_text.into())),
+        ], None, false).expect("code_with_security_footer");
+        store.cache_message_parts("demo", "e_code_new", None, vec![
+            ("1".into(), code_and_new_login.as_bytes().to_vec(), Some(code_and_new_login.into())),
+        ], None, false).expect("code_new");
+
+        let alert_facts = crate::read::newest_signin(&store, "demo", "c_alert", "Sign in to Acme", stub, now - 300_000).expect("read");
+        assert_eq!(
+            alert_facts,
+            Some(inbox_api::SignInFacts { security_alert: true, ..Default::default() }),
+            "HTML security warning must mark security_alert and offer no sign-in link"
+        );
+
+        let footer_facts = crate::read::newest_signin(&store, "demo", "c_footer_link", "Sign in to Inkwell", stub, now - 300_000).expect("read").expect("facts");
+        assert!(footer_facts.link.is_some() && !footer_facts.security_alert, "magic link with small-print security footer must keep its link");
+
+        let code_footer_facts = crate::read::newest_signin(&store, "demo", "c_code_with_security_footer", "Your Inkwell sign-in code: 482-917", code_with_security_footer_text, now - 300_000).expect("read").expect("facts");
+        assert_eq!(code_footer_facts.code_to_copy.as_deref(), Some("482917"), "real sign-in code with security footer must never be lost");
+        assert!(!code_footer_facts.security_alert);
+
+        let code_new_facts = crate::read::newest_signin(&store, "demo", "c_code_new", "Your Acme sign-in code", code_and_new_login, now - 300_000).expect("read").expect("facts");
+        assert_eq!(code_new_facts.code_to_copy.as_deref(), Some("615293"), "code must stay even when body says new sign-in");
+        assert!(!code_new_facts.security_alert);
+
+        // Every ordinary sign-in line that looks superficially like a warning must keep its sign-in
+        // link — both when written in plain text and when only in the HTML.
+        let benign_cases = [
+            ("req_login", "Sign in to Harbor", "This link has expired? Request a new login link."),
+            ("get_signin", "Sign in to Harbor", "Get a new sign-in link."),
+            ("stay_signed", "Sign in to Harbor", "You'll stay signed in on this device for 30 days."),
+            ("future_alert", "Sign in to Harbor", "We'll email you about any new sign-in from a device we don't know."),
+            ("new_req", "Sign in to Harbor", "New sign-in request from Chrome on macOS."),
+            ("footer_unauth", "Sign in to Harbor", "Security alert: Never share this link. Contact us if you suspect unauthorized sign-in."),
+            ("subj_new_link", "Your new login link", "Click below to finish signing in to Harbor."),
+            ("used_once", "Sign in to Harbor", "This link can only be used to sign in once."),
+            ("used_other_dev", "Sign in to Harbor", "This link can be used to sign in on another device."),
+            ("subj_magic", "Your new sign-in magic link", "Click below to open Harbor."),
+            ("subj_verify_code", "New sign-in verification code: 482913", "Use this link or enter 482913 on your new device."),
+            ("subj_onetime", "Your new sign-in one-time link", "Valid for 10 minutes."),
+            ("subj_token", "Your new login token", "Continue signing in to Harbor."),
+            ("subj_passcode", "Your new login passcode", "Tap the button below to continue."),
+            ("subj_email", "Your new sign-in email", "Tap below to access your workspace."),
+            ("subj_page", "Open the new login page", "Continue signing in with the link below."),
+            ("subj_button", "Use your new login button", "One tap signs you in."),
+            ("remain_signed", "Sign in to Harbor", "You will remain signed in on this browser until you sign out."),
+            ("keep_signed", "Sign in to Harbor", "Check the box to keep signed in on your Mac."),
+            ("be_signed", "Sign in to Harbor", "Once confirmed you will be signed in on this laptop."),
+            ("notify_future", "Sign in to Harbor", "We will notify you whenever a new login occurs from another city."),
+            ("if_not_req", "Sign in to Harbor", "If you didn't request a new sign-in, ignore this email."),
+            ("valid_once", "Sign in to Harbor", "This one-time link is valid once for signing in on a new device."),
+            ("device_req", "Sign in to Harbor", "Sign in on your new device with the link below."),
+            ("dont_share", "Sign in to Harbor", "Security alert: Do not share this link with anyone."),
+        ];
+        for (tag, subj, line) in benign_cases {
+            let plain_body = format!("{line}\nSign in: https://harbor.example/auth?t={tag}");
+            let html_body = format!("<p>{line}</p><p><a href=\"https://harbor.example/auth?t={tag}\">Sign in</a></p>");
+            let mut batch = Vec::new();
+            add(&mut batch, &format!("pt_{tag}"), "auth@harbor.example", subj, &plain_body, None);
+            add(&mut batch, &format!("ht_{tag}"), "auth@harbor.example", subj, stub, Some(html_body.len()));
+            store.ingest("demo", "seed", inbox_source::ChangePage { changes: batch, end: inbox_source::PageEnd::Complete("1".into()) }).expect("ingest");
+            store.cache_message_parts("demo", &format!("e_pt_{tag}"), None, vec![("1".into(), plain_body.as_bytes().to_vec(), Some(plain_body.clone()))], None, false).expect("pt");
+            store.cache_message_parts("demo", &format!("e_ht_{tag}"), None, vec![
+                ("1".into(), stub.as_bytes().to_vec(), Some(stub.into())),
+                ("2".into(), html_body.as_bytes().to_vec(), Some(inbox_core::html_to_text(&html_body))),
+            ], None, false).expect("ht");
+            let pt_f = crate::read::newest_signin(&store, "demo", &format!("c_pt_{tag}"), subj, &plain_body, now - 300_000).expect("pt read").expect("pt facts");
+            assert!(pt_f.link.is_some() && !pt_f.security_alert, "plain-text benign case {tag} must keep its link: {pt_f:?}");
+            let ht_f = crate::read::newest_signin(&store, "demo", &format!("c_ht_{tag}"), subj, stub, now - 300_000).expect("ht read").expect("ht facts");
+            assert!(ht_f.link.is_some() && !ht_f.security_alert, "HTML-only benign case {tag} must keep its link: {ht_f:?}");
+        }
+
+        // Genuine warnings (including heading-only "Security alert" at the top, bank sign-in notices,
+        // login confirmations, and unrecognized sign-in alerts) must suppress their link and set `security_alert: true`.
+        let warn_cases = [
+            ("head_only", "Sign in to Acme", "<h2>Security<br>Alert</h2><p>Review recent activity on your account.</p><p><a href=\"https://acme.example/login?t=h\">Sign in</a></p>"),
+            ("head_if_p2", "Sign in to Acme", "<h2>Security Alert</h2><p>If you didn't sign in, secure your account.</p><p><a href=\"https://acme.example/login?t=h2\">Sign in</a></p>"),
+            ("bank_signin", "Harborline Bank: New Online Banking Sign-In", "<p>This alert confirms a sign-in to Harborline Online Banking on December 4.</p><p><a href=\"https://acme.example/login?t=45\">Sign in</a></p>"),
+            ("portal_login", "CarePortal Account Login Confirmation", "<p>A new browser was trusted and used to sign in to your CarePortal account.</p><p><a href=\"https://acme.example/login?t=53\">Sign in</a></p>"),
+            ("unrecognized_signin", "Harborline Bank: Please review an unrecognized sign-in", "<p>We recorded a sign-in to your profile.</p><p><a href=\"https://acme.example/login?t=126\">Sign in</a></p>"),
+        ];
+        for (tag, subj, html_body) in warn_cases {
+            let mut batch = Vec::new();
+            add(&mut batch, &format!("w_{tag}"), "security@acme.example", subj, stub, Some(html_body.len()));
+            store.ingest("demo", "seed", inbox_source::ChangePage { changes: batch, end: inbox_source::PageEnd::Complete("1".into()) }).expect("ingest");
+            store.cache_message_parts("demo", &format!("e_w_{tag}"), None, vec![
+                ("1".into(), stub.as_bytes().to_vec(), Some(stub.into())),
+                ("2".into(), html_body.as_bytes().to_vec(), Some(inbox_core::html_to_text(html_body))),
+            ], None, false).expect("warn");
+            let f = crate::read::newest_signin(&store, "demo", &format!("c_w_{tag}"), subj, stub, now - 300_000).expect("warn read").expect("warn facts");
+            assert!(f.link.is_none() && f.security_alert, "warning case {tag} must hide link and set security_alert: {f:?}");
+        }
+
+        // `read::new_mail` computes post-HTML `security_alert` and `body_incomplete` on Arrival so
+        // notifications do not rely on a stale pre-HTML list row.
+        store.arrivals_from("demo", now - 86_400_000).expect("caught up");
+        let mut arr_batch = Vec::new();
+        let preview_url = "Sign in to Acme to review: https://acme.example/login?t=arr";
+        add(&mut arr_batch, "arr_html", "security@acme.example", "Sign in to Acme", preview_url, Some(alert_html.len()));
+        add(&mut arr_batch, "arr_missing", "security@acme.example", "Sign in to Acme", preview_url, Some(alert_html.len()));
+        for c in &mut arr_batch {
+            if let inbox_source::Change::Entry(e) = c {
+                e.unread = true;
+            }
+        }
+        store.ingest("demo", "seed", inbox_source::ChangePage { changes: arr_batch, end: inbox_source::PageEnd::Complete("2".into()) }).expect("live ingest");
+        store.cache_message_parts("demo", "e_arr_html", None, vec![
+            ("1".into(), preview_url.as_bytes().to_vec(), Some(preview_url.into())),
+            ("2".into(), alert_html.as_bytes().to_vec(), Some(inbox_core::html_to_text(alert_html))),
+        ], None, false).expect("arr_html");
+        store.cache_message_parts("demo", "e_arr_missing", None, vec![
+            ("1".into(), preview_url.as_bytes().to_vec(), Some(preview_url.into())),
+        ], None, false).expect("arr_missing");
+        let arrivals = crate::read::new_mail(&store, 0, 500).expect("new_mail").items;
+        let a_html = arrivals.iter().find(|a| a.message == "e_arr_html").expect("arr_html arrival");
+        assert!(a_html.security_alert && !a_html.body_incomplete, "post-HTML arrival must carry security_alert: {a_html:?}");
+        let a_miss = arrivals.iter().find(|a| a.message == "e_arr_missing").expect("arr_missing arrival");
+        assert!(!a_miss.body_incomplete, "missing HTML must not permanently mark body_incomplete: {a_miss:?}");
+        let miss_facts = crate::read::newest_signin(&store, "demo", "c_arr_missing", "Sign in to Acme", preview_url, now - 300_000).expect("miss read").expect("miss facts");
+        assert!(miss_facts.link.is_some() && !miss_facts.security_alert, "missing HTML must not hold back an ordinary sign-in link: {miss_facts:?}");
+        // CRLF plain-text email with leading blank lines and a second paragraph starting with
+        // "If you didn't sign in..." must still recognize the leading "Security Alert" heading.
+        assert!(
+            inbox_core::signin::is_security_warning(
+                "Sign in to Acme",
+                "\r\n\r\nSecurity Alert\r\n\r\nIf you didn't sign in, secure your account.\r\nhttps://acme.example/login?t=crlf"
+            ),
+            "leading blank lines and CRLF must not defeat the Security Alert heading check"
+        );
+
+        // Before/after engine comparison across every sign-in candidate in the synthetic sorting
+        // test emails (both plain text and HTML): compare old `newest_signin` (no warning check)
+        // against actual `crate::read::newest_signin`.
+        let corpus_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sorting/working.jsonl");
+        let raw = std::fs::read_to_string(&corpus_path).expect("synthetic test corpus");
+        let mut lost_codes: Vec<String> = Vec::new();
+        let mut held_links: Vec<String> = Vec::new();
+        let mut corpus_changes = Vec::new();
+        let mut corpus_items: Vec<(String, String, String, String, String, String)> = Vec::new();
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line).expect("json");
+            let id = v["id"].as_str().unwrap_or("");
+            let subj = v["subject"].as_str().unwrap_or("");
+            let text = v["text"].as_str().unwrap_or("");
+            let from = v["from_addr"].as_str().unwrap_or("sender@example.test");
+            let template = v["template"].as_str().unwrap_or("");
+            let preview = inbox_store::text::preview(text, 200);
+            if !crate::list::may_hold_a_code(subj, &preview, now - 300_000, now) {
+                continue;
+            }
+            let html = format!("<div>{}</div>", text.replace('\n', "<br>"));
+            add(&mut corpus_changes, &format!("corp_{id}"), from, subj, text, Some(html.len()));
+            corpus_items.push((id.to_owned(), subj.to_owned(), text.to_owned(), html, from.to_owned(), template.to_owned()));
+        }
+        store.ingest("demo", "seed", inbox_source::ChangePage { changes: corpus_changes, end: inbox_source::PageEnd::Complete("3".into()) }).expect("corpus ingest");
+        for (id, subj, text, html, from, template) in &corpus_items {
+            store.cache_message_parts("demo", &format!("e_corp_{id}"), None, vec![
+                ("1".into(), text.as_bytes().to_vec(), Some(text.clone())),
+                ("2".into(), html.as_bytes().to_vec(), Some(inbox_core::html_to_text(html))),
+            ], None, false).expect("corp parts");
+            let preview = inbox_store::text::preview(text, 200);
+            // Old engine behavior (without warning filter): `completed_code` and `signin::link`.
+            let old_code = crate::ai::glance::completed(subj, &preview, text, Some(html));
+            let old_link = if inbox_core::signin::asks_for_device_code(subj, text) {
+                None
+            } else {
+                inbox_core::signin::link(Some(html), text, Some(from.as_str()))
+            };
+            // New engine behavior: call actual `crate::read::newest_signin`.
+            let new_facts = crate::read::newest_signin(&store, "demo", &format!("c_corp_{id}"), subj, &preview, now - 300_000).expect("corp read");
+            let new_code = new_facts.as_ref().and_then(|f| f.code_to_copy.clone());
+            let new_link = new_facts.as_ref().and_then(|f| f.link.clone());
+            if old_code.is_some() && new_code != old_code {
+                lost_codes.push(format!("{id}: {old_code:?} -> {new_code:?}"));
+            }
+            if old_link.is_some() && new_link.is_none() {
+                assert!(
+                    !template.contains("magic-link") && !template.contains("email-verify"),
+                    "legitimate sign-in link {id} ({template}) lost its link"
+                );
+                held_links.push(format!("{id} ({template})"));
+            }
+        }
+        assert!(!corpus_items.is_empty(), "synthetic test corpus must have sign-in candidates");
+        assert!(lost_codes.is_empty(), "no email may lose a code: {lost_codes:?}");
+        eprintln!("corpus candidates checked: {}, links held back ({}): {held_links:?}", corpus_items.len(), held_links.len());
     }
 }

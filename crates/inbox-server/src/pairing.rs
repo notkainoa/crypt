@@ -70,7 +70,7 @@ impl Pairing {
             return false;
         }
         let live = self.live.lock().unwrap_or_else(|p| p.into_inner());
-        live.iter().any(|l| l.code == code && now.saturating_duration_since(l.issued) < LIVE)
+        live.iter().any(|l| same(&l.code, code) && now.saturating_duration_since(l.issued) < LIVE)
     }
 
     /// Spend `code`: what its session rests on, the one time a live code is redeemed; None when it
@@ -80,7 +80,7 @@ impl Pairing {
             return None;
         }
         let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
-        let at = live.iter().position(|l| l.code == code)?;
+        let at = live.iter().position(|l| same(&l.code, code))?;
         let spent = live.remove(at)?;
         (now.saturating_duration_since(spent.issued) < LIVE).then_some(spent.basis)
     }
@@ -100,6 +100,11 @@ pub(crate) fn setup_digest(code: &str) -> String {
     crate::auth::hex(ring::digest::digest(&ring::digest::SHA256, code.as_bytes()).as_ref())
 }
 
+/// Whether two secrets are the same, in a time that says nothing of where they differ.
+pub(crate) fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |all, (a, b)| std::hint::black_box(all | (a ^ b))) == 0
+}
+
 /// Whether `code` looks like one of ours: 22 characters of base64url without padding, which is
 /// 16 random bytes. A code taken from a path is checked with this before it is looked up.
 pub fn well_formed(code: &str) -> bool {
@@ -107,8 +112,8 @@ pub fn well_formed(code: &str) -> bool {
 }
 
 /// The addresses `code` may be redeemed at: the tunnel's first when remote access is on, then the
-/// allowed hosts' (a proxy's, over https); loopback only when there is no other. `tunnel` is a host
-/// or the whole https URL the tunnel reports.
+/// allowed hosts' (a proxy's, over https, with its port when it has one: "name:8449"); loopback only
+/// when there is no other. `tunnel` is a host or the whole https URL the tunnel reports.
 pub fn urls(local_port: u16, tunnel: Option<&str>, hosts: &[String], code: &str) -> Vec<String> {
     let mut urls = Vec::with_capacity(1 + hosts.len());
     if let Some(tunnel) = tunnel {
@@ -123,4 +128,42 @@ pub fn urls(local_port: u16, tunnel: Option<&str>, hosts: &[String], code: &str)
         urls.push(format!("http://127.0.0.1:{local_port}/auth/connect/{code}"));
     }
     urls
+}
+
+/// The allowed hosts as a link has to name them. Tailscale's own names are served at ports of the
+/// person's choosing, and another program often has the plain address (443): `served` is where
+/// Tailscale leads to this service, and a name it doesn't lead here is left out, since its link would
+/// open somebody else's page. Any other proxy is taken at its name.
+pub fn reachable(hosts: Vec<String>, served: &[(String, u16)]) -> Vec<String> {
+    let mut all = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        if !host.ends_with(".ts.net") {
+            all.push(host);
+            continue;
+        }
+        let here = served.iter().filter(|(name, _)| name.eq_ignore_ascii_case(&host));
+        all.extend(here.map(|(_, port)| if *port == 443 { host.clone() } else { format!("{host}:{port}") }));
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_same_is_the_same() {
+        assert!(same("abc", "abc") && !same("abc", "abd") && !same("abc", "ab") && !same("", "a") && same("", ""));
+    }
+
+    #[test]
+    fn a_link_leads_to_this_service_or_isnt_there() {
+        let hosts = || vec!["mac.example.ts.net".to_owned(), "mail.example.com".to_owned()];
+        let served = |port| vec![("mac.example.ts.net".to_owned(), port)];
+        let links = |served: &[(String, u16)]| urls(49731, None, &reachable(hosts(), served), "CODE");
+        assert_eq!(links(&served(8449)), ["https://mac.example.ts.net:8449/auth/connect/CODE", "https://mail.example.com/auth/connect/CODE"]);
+        assert_eq!(links(&served(443))[0], "https://mac.example.ts.net/auth/connect/CODE");
+        assert_eq!(links(&[]), ["https://mail.example.com/auth/connect/CODE"], "the plain address is another program's");
+        assert_eq!(urls(49731, None, &reachable(vec!["mac.example.ts.net".to_owned()], &[]), "CODE"), ["http://127.0.0.1:49731/auth/connect/CODE"]);
+    }
 }

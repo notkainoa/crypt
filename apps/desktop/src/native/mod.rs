@@ -10,6 +10,8 @@
 //! (`mailto`), the window coming back as it was left (`session`), a check for mail on waking
 //! from sleep, opening at login, and a calm report when something fails (`crash`).
 
+mod code_card;
+pub(crate) use code_card::CodeCard;
 mod crash;
 mod instance;
 mod keys;
@@ -99,6 +101,8 @@ pub struct Native {
     #[cfg(target_os = "windows")]
     pub(super) window: Option<rune::WindowHandle>,
     headless: bool,
+    /// The phone that asks to be let in, once it was told of (`watch::phone_asks`).
+    pub(super) phone_told: Option<String>,
     /// True once `on_ready` has fired (after the first frame is presented): non-critical native
     /// chrome (`NSStatusItem` XPC setup, deferred theme watcher) waits for this so frame 1 paints
     /// without blocking on system services.
@@ -123,6 +127,8 @@ pub struct Native {
     /// The Dock badge and notification choices.
     pub(crate) prefs: Prefs,
     watch: watch::Watch,
+    /// Login codes over other apps.
+    code_cards: code_card::Cards,
     /// The menu bar's item (the tray elsewhere): Important's unread count, its latest, New Message.
     status: status::Status,
     /// The window coming back as it was left, and what was last kept of it.
@@ -323,7 +329,12 @@ pub fn run() {
     {
         app = app.on_window(window_chrome::configure);
     }
+    // A test build that closes its window once the mail is there (`closes`) never takes the front.
+    if closes() {
+        app = app.open_inactive();
+    }
     let handle = app.handle();
+    let code_cards = (!headless).then(|| code_card::install(&mut app));
     // The menu bar's item (the tray elsewhere) can show before the first frame: its picks come
     // to the app's queue from the start (status.rs).
     status::install(handle.clone());
@@ -400,6 +411,7 @@ pub fn run() {
         s.native.headless = headless;
         s.native.mail_upgrade = mail_upgrade;
         s.native.compact = compact;
+        s.native.code_cards.window = code_cards;
         s.onboard.expected = first;
         s.onboard.shown = first || s.onboard.setup.is_some();
         if !headless && trying() {
@@ -727,6 +739,13 @@ pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
         tx.wake_after(due);
     }
     launch::tend(s, tx);
+    code_card::tend(s, tx);
+    if closes() && s.mail.ready() {
+        static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !CLOSED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tx.close_window();
+        }
+    }
     watch::tend(s, tx);
     if let Some(left) = status::tend(s) {
         tx.wake_after(left);
@@ -757,6 +776,17 @@ fn stamp_profile(profile: &std::path::Path) {
     if moved.is_err() {
         let _removed = std::fs::remove_file(&tmp);
     }
+}
+
+/// INBOX_TEST_CLOSED: a test build goes on with its window closed, as after ⌘W.
+fn closes() -> bool {
+    crate::mailer::LAB && std::env::var_os("INBOX_TEST_CLOSED").is_some()
+}
+
+/// `inbox --code-card`: one login code card with no app behind it (code_card.rs), if that's what
+/// was asked for; the program's exit code.
+pub fn code_card_alone() -> Option<i32> {
+    std::env::args().nth(1).filter(|a| a == code_card::ALONE).map(|_| code_card::alone())
 }
 
 /// The service's panics are written down as the app's are (crash.rs).
@@ -946,6 +976,11 @@ fn open_github_issue(s: &mut App, tx: &mut Tx, url: String) {
     }
 }
 
+/// A phone that asks to be let in while the window isn't in front is told of (`watch::phone_asks`).
+pub(crate) fn phone_asks(s: &mut App) {
+    watch::phone_asks(s);
+}
+
 /// The window came forward (true) or went to the back (false): the engine is told, and what's
 /// being written is kept as it goes (another app, the Attach panel).
 pub(crate) fn window_focus(s: &mut App, focused: bool) {
@@ -1005,6 +1040,7 @@ fn wake(s: &mut App, tx: &mut Tx) {
         eprintln!("inbox: woke from sleep");
     }
     crate::host::Host::send(s, crate::mail::Event::CheckMail, tx);
+    code_card::woke(s);
     tx.wake_after(Duration::ZERO);
 }
 
@@ -1168,6 +1204,7 @@ pub(crate) fn mac_change(s: &mut App, change: MacChange, tx: &mut Tx) {
     match change {
         MacChange::Update => return update_now(s, tx),
         MacChange::Badge(b) => s.native.prefs.set_badge(b),
+        MacChange::CodeCard(c) => s.native.prefs.code_card = c,
         MacChange::KeepRunning(on) => s.native.prefs.keep_running = on,
         MacChange::Notify(n) => {
             s.native.prefs.notify = n;
@@ -1214,10 +1251,11 @@ pub(crate) fn on_ctrl_chord(s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx) -> bo
 }
 
 /// The window closed (hidden: the app keeps running). The message being written is saved at
-/// once (the process may be ended before the composer's pause is over); the menus follow once
-/// the window is gone.
-fn on_close(s: &mut App, tx: &mut Tx) {
+/// once (the process may be ended before the composer's pause is over), and a signature or saved
+/// reply that is open in Settings goes to the service; the menus follow once the window is gone.
+pub(crate) fn on_close(s: &mut App, tx: &mut Tx) {
     let _kept = s.save_writing(None);
+    s.lists_closed();
     foreground(s, false);
     tx.wake_after(Duration::from_millis(30));
 }
@@ -1227,6 +1265,7 @@ fn on_close(s: &mut App, tx: &mut Tx) {
 /// leaves the screen at once, then the engine gets up to `STOP_WITHIN` to finish, checkpoint
 /// the database (no `-wal` left behind) and let the profile go. It normally takes milliseconds.
 fn on_quit(s: &mut App, _: &mut Tx) {
+    code_card::let_go_of_keys();
     if !s.native.headless {
         inbox_mac::hide_windows();
     }

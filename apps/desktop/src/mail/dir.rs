@@ -981,6 +981,8 @@ pub fn sentence(f: Fault) -> &'static str {
         Fault::Provider(p) if p.reason == "aiNotReady" => "Nothing was turned on: the AI on that Mac isn't ready.",
         Fault::Provider(p) if p.reason == "onlyOnTheMac" => crate::words::ONLY_ON_THE_MAC,
         // The mailbox's own reasons (inbox-store's `Fault::from`), each after what didn't happen.
+        // The engine's own, about no server (its `read::run`).
+        Fault::Provider(p) if p.reason == "questionBroke" => "Something in your mail couldn't be read, so this can't be shown.",
         Fault::Provider(p) if p.reason == "cameMeanwhile" => "New mail has just come in, so it stays.",
         Fault::Provider(p) if p.reason == "addressElsewhere" => crate::words::OWN_ADDRESS_ELSEWHERE,
         Fault::Provider(p) if p.reason == "fromRewritten" => crate::words::OWN_ADDRESS_REWRITTEN,

@@ -224,10 +224,28 @@ pub struct SignInFacts {
     /// code or link of it is offered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_code: bool,
+    /// It is a security warning (`signin::is_security_warning`), perhaps only in its HTML: no
+    /// sign-in link is offered from it (a real code, if any, is never held back).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub security_alert: bool,
+    /// It couldn't be read, or not by the impostor guard: no code or link of it is offered, whatever the
+    /// row's own words have.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held_back: bool,
     /// Its sign-in code, to copy: read from all of its words, and never while only their start is here
     /// (a preview can end in the middle of a number).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_to_copy: Option<String>,
+    /// The login code, where the whole message leaves no doubt which it is and its sender's domain is
+    /// proven (inbox_core::login_code): the only one a card may show over other apps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+impl SignInFacts {
+    /// Whether nothing of it is offered, neither a code nor a link.
+    pub fn offers_none(&self) -> bool {
+        self.device_code || self.held_back
+    }
 }
 /// Where a search matched, as UTF-8 byte ranges into the row's own strings, for highlighting.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -487,6 +505,18 @@ pub struct Arrival {
     /// conversation's last one, or be from before the text came.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_to_copy: Option<String>,
+    /// Post-HTML security-warning check (`signin::is_security_warning`), computed once arrival
+    /// hydration finishes so notifications do not rely on a pre-HTML list row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub security_alert: bool,
+    /// Some text or HTML body part has not arrived whole yet, so notifications must not fall back
+    /// to a preview sign-in link before the HTML is checked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_incomplete: bool,
+    /// The impostor guard found something in this message, or it couldn't be read: it's told of as any
+    /// mail, never as a sign-in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held_back: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArrivalPage {

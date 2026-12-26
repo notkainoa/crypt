@@ -51,8 +51,12 @@ const RETRIAGE_COOLDOWN: Duration = Duration::from_millis(800);
 
 /// Newer rules only bring older mail closer. What stood in Needs you stays there, what stood on Home
 /// stays on Home, and a stranger's letter isn't put among the updates: the person may have been keeping
-/// an eye on it, and the new rules can be wrong about the one that matters.
+/// an eye on it, and the new rules can be wrong about the one that matters. What couldn't be read has no place
+/// to keep: it was put there because nobody knew what it says.
 fn keeps_its_place(old: &TriageRecord, new: &TriageRecord) -> bool {
+    if old.why.as_deref() == Some(heuristic::UNREAD) {
+        return false;
+    }
     let at = |r: &TriageRecord, s| r.bucket == inbox_api::SidebarBucket::Home && r.section == Some(s);
     let needs = inbox_api::HomeSection::NeedsYou;
     (at(old, needs) && !at(new, needs))
@@ -116,18 +120,41 @@ pub(super) struct TriageRunner {
     thrown_away: u64,
 }
 
-/// Which conversations with new mail are sorted now: every one that was sorted before, or it would keep its
-/// old summary as if that were of the new mail. Of those that weren't, so many: a first sync brings
-/// thousands, and the others are caught up on.
-fn due_again<'a>(keys: impl Iterator<Item = &'a Key>, known: impl Fn(&Key) -> bool) -> Vec<&'a Key> {
-    const NEW: usize = 50;
-    let mut new = 0;
+/// Which conversations with new mail are sorted now: every one whose summary is of an older mail
+/// (`outdated`), or it would stand there as if it were of the new one. Of the others so many: a first sync
+/// brings thousands, and those are caught up on.
+fn due_again<'a>(keys: impl Iterator<Item = &'a Key>, outdated: impl Fn(&Key) -> bool) -> Vec<&'a Key> {
+    const OTHERS: usize = 50;
+    let mut others = 0;
     keys.filter(|k| {
-        let was_sorted = known(k);
-        new += usize::from(!was_sorted);
-        was_sorted || new <= NEW
+        let must = outdated(k);
+        others += usize::from(!must);
+        must || others <= OTHERS
     })
     .collect()
+}
+
+/// Whether a conversation was sorted from a mail that is still there, and has a newer one now. (One moved by
+/// another program comes in under a new number, often once the old one is gone: that alone is no new mail.)
+fn outdated(store: &Store, k: &Key) -> bool {
+    let Ok(Some((sorted, _))) = store.triage_record(&k.account, &k.id) else { return false };
+    let Some(from) = sorted.decided_from_entry else { return true };
+    let date = |id: &str| store.entry_date(&k.account, id).ok().flatten();
+    let newest = store.triage_input_entry(&k.account, &k.id).ok().flatten();
+    date(&from).is_some_and(|was| newest.and_then(|n| date(&n)).is_some_and(|is| is > was))
+}
+
+/// The messages a page brings that weren't here before: not those it only marks, moves or tells of once more.
+pub(super) fn not_here_yet(store: &Store, a: &str, changes: &[inbox_source::Change]) -> inbox_store::Result<Vec<String>> {
+    let mut new = vec![];
+    for change in changes {
+        if let inbox_source::Change::Entry(e) = change
+            && store.conversation_for(a, &e.key)?.is_none()
+        {
+            new.push(e.key.clone());
+        }
+    }
+    Ok(new)
 }
 
 /// How much mail is sorted, as counted at `at`. With a large mailbox and "Everything" that takes a fifth
@@ -1356,6 +1383,7 @@ impl Worker {
         if self.demo || self.store.has_only_synthetic_accounts().unwrap_or(false) {
             return;
         }
+        self.unread_mail_is_due_again();
         let now = submission::now();
         let Some(outdated) = crate::log::ok_or_note(
             "find mail sorted by older rules",
@@ -1378,9 +1406,9 @@ impl Worker {
             if !self.fetches(&account) {
                 continue;
             }
-            match heuristic::snapshot_thread(&self.store, &account, &conversation) {
-                Ok(Some(snap)) => {
-                    let mut record = heuristic::classify(&snap, now).record;
+            match heuristic::sorted(&self.store, &account, &conversation, now) {
+                Ok(Some((snap, outcome))) => {
+                    let mut record = outcome.record;
                     // Kept as it was, but for the rules it has now been held against.
                     if let Ok(Some((old, _))) = self.store.triage_record(&account, &conversation)
                         && keeps_its_place(&old, &record)
@@ -1394,6 +1422,20 @@ impl Worker {
             }
         }
         self.aplos_count_moved(&before, now, whole);
+    }
+
+    /// Mail that couldn't be read is tried once by each new version, which may read it. The program's own file
+    /// tells one from another: each update replaces it.
+    fn unread_mail_is_due_again(&self) {
+        let file = std::env::current_exe().and_then(std::fs::metadata);
+        let Ok(program) = file.and_then(|m| Ok(format!("{} {:?}", m.len(), m.modified()?))) else { return };
+        let kept = self.dir.join("unread-tried-by");
+        if std::fs::read_to_string(&kept).is_ok_and(|by| by == program) {
+            return;
+        }
+        if crate::log::ok_or_note("find mail that couldn't be read", self.store.sort_again_what(heuristic::UNREAD)).is_some() {
+            crate::log::ok_or_note("note which version tried it", std::fs::write(&kept, program));
+        }
     }
 
     /// Counts what moved into and out of Needs you since it held `before`, on top of what earlier
@@ -1616,8 +1658,7 @@ impl Worker {
 
         let mut cleared_waiting: Vec<Key> = Vec::new();
         let mut pairs: Vec<(String, String)> = Vec::new();
-        let known = |k: &Key| self.store.triage_record(&k.account, &k.id).is_ok_and(|r| r.is_some());
-        for k in due_again(keys.iter().filter(|k| k.account == account), known) {
+        for k in due_again(keys.iter().filter(|k| k.account == account), |k| outdated(&self.store, k)) {
             // Feature 3: Auto-clear `Waiting on` immediately when the other party replies (!from_me).
             if heuristic::newest_message_is_external(&self.store, &k.account, &k.id, &own) {
                 // They have written again: the person's reply isn't the last word any more, and what
@@ -1725,9 +1766,9 @@ impl Worker {
     }
     fn decided_by_rules(&self, account: &str, conversation: &str, keep_words: bool, now: i64) -> Option<(ThreadSnapshot, TriageRecord)> {
         let Ok(Some((before, _))) = self.store.triage_record(account, conversation) else { return None };
-        match heuristic::snapshot_thread(&self.store, account, conversation) {
-            Ok(Some(snap)) => {
-                let mut record = heuristic::classify(&snap, now).record;
+        match heuristic::sorted(&self.store, account, conversation, now) {
+            Ok(Some((snap, outcome))) => {
+                let mut record = outcome.record;
                 // The mail it answers is the same: the words its row reads by don't change under the eyes.
                 if keep_words && (snap.replied || before.decided_from_entry == record.decided_from_entry) && before.short_summary.is_some() {
                     record.short_summary = before.short_summary;
@@ -1909,8 +1950,8 @@ impl Worker {
                 to_dequeue.push(pair);
                 continue;
             }
-            let snap = match heuristic::snapshot_thread(&self.store, &q.account, &q.conversation) {
-                Ok(Some(s)) => s,
+            let (snap, outcome) = match heuristic::sorted(&self.store, &q.account, &q.conversation, now) {
+                Ok(Some(sorted)) => sorted,
                 Ok(None) => {
                     to_dequeue.push(pair);
                     continue;
@@ -1921,7 +1962,6 @@ impl Worker {
                 }
             };
 
-            let outcome = heuristic::classify(&snap, now);
             let poisoned = self
                 .triage
                 .failures
@@ -1934,6 +1974,7 @@ impl Worker {
             let needs_one = (cfg.auto_triage || asked)
                 && (outcome.needs_llm || forced_explicit)
                 && !outcome.record.prompt_injection_suspected
+                && !snap.pre.unread
                 && !poisoned
                 && !demo_background_skip;
             if needs_one && live_target.is_none() {
@@ -2436,8 +2477,8 @@ impl Worker {
         let Ok((_, _, keys)) = self.store.retriage_demo_inbox(inbox_api::TriageRunMode::RetriageAll, now) else { return };
         let mut updated = Vec::new();
         for (n, (account, conversation)) in keys.iter().enumerate() {
-            let Ok(Some(snap)) = heuristic::snapshot_thread(&self.store, account, conversation) else { continue };
-            let mut record = heuristic::classify(&snap, now).record;
+            let Ok(Some((snap, outcome))) = heuristic::sorted(&self.store, account, conversation, now) else { continue };
+            let mut record = outcome.record;
             if how == "many" && n < 60 {
                 (record.job, record.bucket, record.section) = (inbox_api::AplosJob::Ask, inbox_api::SidebarBucket::Home, Some(inbox_api::HomeSection::NeedsYou));
             }
@@ -2580,11 +2621,65 @@ mod tests {
 
     /// Gmail brings up to 256 emails in one round.
     #[test]
-    fn every_conversation_sorted_before_is_sorted_again_when_mail_comes() {
+    fn every_conversation_with_an_old_summary_is_sorted_again_when_mail_comes() {
         let keys: Vec<Key> = (0..200).map(|n| Key::new("a", format!("c{n}"))).collect();
         let due = due_again(keys.iter(), |k| k.id.ends_with(['0', '1', '2', '3', '4']));
         let known = due.iter().filter(|k| k.id.ends_with(['0', '1', '2', '3', '4'])).count();
         assert_eq!((known, due.len() - known), (100, 50));
+    }
+
+    /// Only an email that wasn't here before is new mail: not one that is marked read, told of once more, or moved
+    /// by another program, which gives it a new number.
+    #[test]
+    fn a_mark_or_a_move_sorts_nothing_again() {
+        use inbox_source as s;
+        let dir = std::env::temp_dir().join(format!("inbox-new-mail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut st = Store::create(&dir, None, true).unwrap();
+            st.init_credentials().unwrap();
+            st.init_google().unwrap();
+            st.init_outbox().unwrap();
+            st.init_submissions().unwrap();
+            st.init_attachments().unwrap();
+            st.init_search().unwrap();
+            st.enable_projection(0).unwrap();
+            let place = |name: &str, role| s::Collection { key: name.into(), name: name.into(), role };
+            st.register(&s::Discovery {
+                account: "a".into(),
+                name: "a".into(),
+                source_kind: "imap".into(),
+                identity: s::Actor { name: "Jordan Ellis".into(), endpoint: Some("jordan@a.example".into()) },
+                mark_hue: 0.5,
+                filing: s::Filing::Folders,
+                capabilities: vec![],
+                stream: "main".into(),
+                collections: vec![place("inbox", s::Role::Inbox), place("archive", s::Role::Archive)],
+                label_colors: vec![],
+            })
+            .unwrap();
+            let now = submission::now();
+            let mail = |c: &str, id: &str, ago: i64, folder: &str| {
+                [
+                    s::Change::Conversation(s::Conversation { key: c.into(), title: c.into(), last_ms: now - ago, category: "People".into(), team: false }),
+                    s::Change::Entry(s::Entry { size_estimate: None, key: id.into(), conversation: c.into(), author: s::Actor { name: "Robin Hale".into(), endpoint: Some("robin@harbor.example".into()) }, to: vec![], cc: vec![], date_ms: now - ago, preview: "Hello".into(), unread: true, starred: false, collections: vec![folder.into()], parts: vec![], quoted: None, invite: None }),
+                ]
+            };
+            let page = |changes| s::ChangePage { changes, end: s::PageEnd::Complete("1".into()) };
+            let before = ["read", "again", "moved", "gone", "answered"].into_iter().flat_map(|c| mail(c, &format!("{c}-1"), 9_000, "inbox")).collect();
+            st.ingest("a", "main", page(before)).unwrap();
+            for c in ["read", "again", "moved", "gone", "answered"] {
+                let sorted = TriageRecord { account: "a".into(), conversation: c.into(), state: TriageState::Ready, decided_from_entry: Some(format!("{c}-1")), ..TriageRecord::default() };
+                st.put_thread_triage(&sorted, None, now).unwrap();
+            }
+            let mut changes = vec![s::Change::Flags { entry: "read-1".into(), unread: false, starred: false }, s::Change::RemoveEntry("gone-1".into())];
+            changes.extend([mail("again", "again-1", 9_000, "inbox"), mail("moved", "moved-2", 9_000, "archive"), mail("gone", "gone-2", 9_000, "archive"), mail("answered", "answered-2", 5, "inbox"), mail("first", "first-1", 5, "inbox")].into_iter().flatten());
+            assert_eq!(not_here_yet(&st, "a", &changes).unwrap(), ["moved-2", "gone-2", "answered-2", "first-1"]);
+            st.ingest("a", "main", page(changes)).unwrap();
+            let due: Vec<_> = ["read", "again", "moved", "gone", "answered", "first"].into_iter().filter(|c| outdated(&st, &Key::new("a", *c))).collect();
+            assert_eq!(due, ["answered"]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Counting takes long in a large mailbox: not for every notice, and never one of another question.
@@ -2603,6 +2698,17 @@ mod tests {
         cfg.disabled_accounts.clear();
         cfg.catchup_scope = inbox_api::TriageCatchupScope::Everything;
         assert_eq!(kept(&t, &cfg, Count::Last, 0), None);
+    }
+
+    /// Once it can be read, that decides, whatever it was put among.
+    #[test]
+    fn a_place_nobody_could_read_is_not_kept() {
+        let at = |section, why: &str| TriageRecord { bucket: inbox_api::SidebarBucket::Home, section: Some(section), why: Some(why.to_owned()), ..TriageRecord::default() };
+        let receipt = TriageRecord { bucket: inbox_api::SidebarBucket::ReceiptsRecords, section: None, ..TriageRecord::default() };
+        for section in [inbox_api::HomeSection::NeedsYou, inbox_api::HomeSection::Updates, inbox_api::HomeSection::NewPeople] {
+            assert!(keeps_its_place(&at(section, "Asks for something"), &receipt));
+            assert!(!keeps_its_place(&at(section, heuristic::UNREAD), &receipt));
+        }
     }
 
     #[test]

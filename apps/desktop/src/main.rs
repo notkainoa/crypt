@@ -11,6 +11,10 @@ fn main() {
     if std::env::args().skip(1).any(|a| a != "--serve" && !is_link(&a)) {
         inbox_platform::attach_parent_console();
     }
+    // `--code-card`: a login code card alone. It opens no mailbox, so none of what follows is for it.
+    if let Some(code) = inbox_desktop::code_card_alone() {
+        std::process::exit(code);
+    }
     // First: the options, and whether this binary may open the real profile (guard.rs). Before
     // any window, store or keychain call.
     inbox_desktop::guard::check();

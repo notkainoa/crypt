@@ -22,6 +22,29 @@ fn settings_page(s: &mut App, key: &'static str, search: &str) {
     s.settings_search = TextEdit::new(search);
 }
 
+/// Settings › Your iPhone on made-up devices (`Phone::sample`).
+fn phone(s: &mut App, state: &str) {
+    settings_page(s, if state == "front" { "settings-front" } else { "settings-phone" }, "");
+    s.phone = crate::phone::Phone::sample(if state == "front" || state == "phones-off" { "phones" } else { state });
+    if state == "phones-off" {
+        s.phone.now.tailscale = crate::phone::Tailscale::Off;
+        s.phone.now.phones[0].connected = false;
+    }
+    s.accounts.revision += 1;
+}
+
+/// An iPhone connected the new way, and the connection from before with those still on it.
+fn old_connection(s: &mut App, used: bool) {
+    phone(s, "phones");
+    let now = &mut s.phone.now;
+    now.phones.truncate(1);
+    if used {
+        let one = |id: &str, name: &str, days: i64| crate::phone::Device { id: id.to_owned(), name: name.to_owned(), model: None, connected: false, seen_ms: inbox_core::time::now_ms() - days * 86_400_000, added_ms: inbox_core::time::now_ms() - 60 * 86_400_000, old_way: true, here: false };
+        now.phones.extend([one("sample-4", "iPhone", 0), one("sample-5", "Safari on Mac", 12)]);
+    }
+    now.old_way = Some(crate::phone::OldWay { devices: now.phones.iter().filter(|d| d.old_way).map(|d| d.id.clone()).collect(), ready: true });
+}
+
 /// As it is once an AI is set up, sorting by itself or not. (The engine's answer is the demo's.)
 fn settings_ai(s: &mut App, key: &'static str, by_itself: bool) {
     settings_page(s, key, "");
@@ -386,6 +409,21 @@ pub fn all() -> &'static [Scene] {
     Box::leak(list.into_boxed_slice())
 }
 
+/// The newest fresh code of the demo mail on a card, then `presses` on it; `n` 2: another beside it.
+fn login_card(s: &mut App, presses: &[crate::mail::login_card::Press], n: usize) {
+    preset(s, PresetId::Column);
+    let cards: Vec<_> = s.mail.signins().iter().filter_map(crate::mail::signin::Found::card).collect();
+    let now = rune::time::Instant::now();
+    s.mail.show_login_codes(|d| {
+        for card in cards.into_iter().take(n).rev() {
+            d.arrive(card, now);
+        }
+    });
+    for p in presses {
+        s.step(Event::Glance(crate::mail::smart::Act::Card(*p)));
+    }
+}
+
 pub const SCENES: &[Scene] = &[
     // Column, as the app opens: the cursor on the first conversation.
     ("zen", |s| preset(s, PresetId::Column)),
@@ -745,6 +783,13 @@ pub const SCENES: &[Scene] = &[
         let away: Vec<Key> = all.iter().map(|f| f.key.clone()).filter(|k| Some(k) != keep.as_ref()).collect();
         s.step(Event::Glance(crate::mail::smart::Act::PutAway(away)));
     }),
+    // The login code card in the app's window (parts/code_card.rs): as it comes, once its code is
+    // copied, its menu, its warning, and two at once.
+    ("login-card", |s| login_card(s, &[], 1)),
+    ("login-card-copied", |s| login_card(s, &[crate::mail::login_card::Press::Copy(0)], 1)),
+    ("login-card-menu", |s| login_card(s, &[crate::mail::login_card::Press::Menu], 1)),
+    ("login-card-warning", |s| login_card(s, &[crate::mail::login_card::Press::DidntAsk], 1)),
+    ("login-card-two", |s| login_card(s, &[], 2)),
     // The add account form, empty and with each thing it can say.
     ("add-account", |s| {
         preset(s, PresetId::Column);
@@ -1389,6 +1434,124 @@ pub const SCENES: &[Scene] = &[
     ("settings-page-ai-more", |s| settings_ai(s, "ai-models", true)),
     ("settings-page-ai-about", |s| settings_ai(s, "ai-personal-context-row", true)),
     ("settings-page-ai-accounts", |s| settings_ai(s, "ai-accounts", true)),
+    // Settings › Your iPhone: every state.
+    ("phone-start", |s| phone(s, "start")),
+    ("phone-missing", |s| phone(s, "missing")),
+    ("phone-off", |s| phone(s, "off")),
+    ("phone-signed-out", |s| phone(s, "signed-out")),
+    ("phone-code", |s| phone(s, "code")),
+    ("phone-quiet", |s| phone(s, "quiet")),
+    ("phone-offline", |s| phone(s, "offline")),
+    ("phone-asking", |s| phone(s, "asking")),
+    ("phone-connected", |s| phone(s, "connected")),
+    ("phone-sleep", |s| phone(s, "sleep")),
+    ("phone-phones", |s| phone(s, "phones")),
+    ("phone-phones-off", |s| phone(s, "phones-off")),
+    ("phone-sure", |s| phone(s, "sure")),
+    // The connection from before: offered, asked about, and with nobody left on it.
+    ("phone-old-offer", |s| old_connection(s, true)),
+    ("phone-old", |s| {
+        old_connection(s, true);
+        s.phone.act(crate::phone::Act::AskRemoveOld);
+    }),
+    ("phone-old-nobody", |s| {
+        old_connection(s, false);
+        s.phone.act(crate::phone::Act::AskRemoveOld);
+    }),
+    // Not only phones read the mail, and one that may come hasn't been here yet.
+    ("phone-mixed", |s| {
+        phone(s, "phones");
+        let mut more = s.phone.now.phones.clone();
+        (more[1].id, more[1].name, more[1].model, more[1].seen_ms) = ("sample-3".to_owned(), "Safari on iPhone".to_owned(), None, 0);
+        s.phone.now.phones.truncate(1);
+        s.phone.now.phones.push(more.remove(1));
+    }),
+    // Something on this Mac itself that reads the mail.
+    ("phone-here", |s| {
+        phone(s, "phones");
+        let d = &mut s.phone.now.phones[1];
+        (d.name, d.model, d.here, d.connected) = ("Aplos Mail".to_owned(), None, true, true);
+    }),
+    ("phone-browser", |s| {
+        phone(s, "phones");
+        let d = &mut s.phone.now.phones[0];
+        (d.name, d.model) = ("Chrome on Windows".to_owned(), None);
+        s.phone.now.phones.truncate(1);
+    }),
+    // Answered and not carried out yet; and a yes over the mail that came to nothing.
+    ("phone-answered", |s| {
+        phone(s, "asking");
+        s.phone.act(crate::phone::Act::Answer(true));
+    }),
+    ("phone-unsaid", |s| {
+        preset(s, PresetId::Column);
+        s.phone = crate::phone::Phone::sample("start");
+        s.phone.problem = Some(crate::phone::Problem::NotConnected);
+    }),
+    // The same, and why: on the page, where the next code is up already (or the list, where none helps),
+    // and over the mail.
+    ("phone-full", |s| {
+        phone(s, "code");
+        s.phone.problem = Some(crate::phone::Problem::Full);
+    }),
+    ("phone-full-here", |s| {
+        phone(s, "code");
+        s.phone.problem = Some(crate::phone::Problem::FullHere);
+    }),
+    ("phone-marks", |s| {
+        phone(s, "phones");
+        s.phone.problem = Some(crate::phone::Problem::Marks);
+    }),
+    ("phone-no-room", |s| {
+        phone(s, "phones");
+        s.phone.problem = Some(crate::phone::Problem::NoRoom);
+    }),
+    ("phone-full-mail", |s| {
+        preset(s, PresetId::Column);
+        s.phone = crate::phone::Phone::sample("start");
+        s.phone.problem = Some(crate::phone::Problem::Full);
+    }),
+    ("phone-full-here-mail", |s| {
+        preset(s, PresetId::Column);
+        s.phone = crate::phone::Phone::sample("start");
+        s.phone.problem = Some(crate::phone::Problem::FullHere);
+    }),
+    ("phone-marks-mail", |s| {
+        preset(s, PresetId::Column);
+        s.phone = crate::phone::Phone::sample("start");
+        s.phone.problem = Some(crate::phone::Problem::Marks);
+    }),
+    ("phone-unsure", |s| phone(s, "unsure")),
+    ("phone-unsure-mail", |s| {
+        preset(s, PresetId::Column);
+        s.phone = crate::phone::Phone::sample("unsure");
+    }),
+    ("phone-problem", |s| {
+        phone(s, "sure");
+        s.phone.problem = Some(crate::phone::Problem::NotDisconnected);
+    }),
+    ("phone-no-app", |s| {
+        phone(s, "off");
+        s.phone.tailscale_app = false;
+    }),
+    // The question with Settings closed, and of a device that shows no number.
+    ("phone-question", |s| {
+        preset(s, PresetId::Column);
+        s.phone = crate::phone::Phone::sample("asking");
+    }),
+    ("phone-question-old", |s| {
+        preset(s, PresetId::Column);
+        s.phone = crate::phone::Phone::sample("asking-old");
+    }),
+    ("phone-offer", |s| {
+        preset(s, PresetId::Column);
+        s.coach = Some(crate::coach::Coach { lesson: crate::coach::LESSONS.len(), offering: Some(crate::coach::Offer::Phone), ..crate::coach::Coach::new() });
+    }),
+    ("phone-front", |s| phone(s, "front")),
+    ("phone-find", |s| {
+        phone(s, "front");
+        s.settings_search = TextEdit::new("get mail on my phone");
+    }),
     ("settings-find-night", |s| settings_page(s, "settings-front", "stop buzzing me at night")),
     ("settings-find-small", |s| settings_page(s, "settings-front", "text too small")),
     ("settings-find-gone", |s| settings_page(s, "settings-front", "why is my mail disappearing")),
