@@ -228,12 +228,25 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
     }
 }
 
-/// Marks a local copy of an email attachment as downloaded from the Internet
-/// (Windows NTFS Zone.Identifier ZoneId=3 ADS).
+/// Marks a local copy of an email attachment or exported message as downloaded from the Internet
+/// (`com.apple.quarantine` on macOS, NTFS `Zone.Identifier` ZoneId=3 ADS on Windows).
 pub fn mark_downloaded(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _marked = std::process::Command::new("/usr/bin/xattr")
+            .arg("-w")
+            .arg("com.apple.quarantine")
+            .arg(format!("0081;{stamp:x};Aplos Mail;"))
+            .arg(path)
+            .status();
+    }
     #[cfg(target_os = "windows")]
     win_fs::mark_downloaded(path);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = path;
 }
 

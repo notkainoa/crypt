@@ -69,6 +69,7 @@ fn save_copy(from: &Path, to: &Path, overwrite: bool) -> Result<()> {
         // Without it the file keeps the folder's own permissions: still readable by its owner.
         let _kept = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
     }
+    inbox_platform::mark_downloaded(&tmp);
     if !overwrite {
         // Publish the completed sibling only if the name is still free. A prior
         // exists check followed by rename could replace another caller's export.
@@ -82,7 +83,11 @@ fn save_copy(from: &Path, to: &Path, overwrite: bool) -> Result<()> {
             let mut output = std::fs::File::create_new(to)?;
             let copy = std::io::copy(&mut input, &mut output).map(|_| ());
             drop(output);
-            if copy.is_err() { let _gone = std::fs::remove_file(to); }
+            if copy.is_err() {
+                let _gone = std::fs::remove_file(to);
+            } else {
+                inbox_platform::mark_downloaded(to);
+            }
             copy
         });
         let _gone = std::fs::remove_file(&tmp);
@@ -232,5 +237,43 @@ impl Worker {
         };
         self.progress(id, bytes, Some(bytes), TransferStage::Done);
         Ok(Answer::Attachment(AttachmentFile { name: job.name, mime: job.mime, detected, bytes, path, saved_to }))
+    }
+}
+
+#[cfg(test)]
+mod save_copy_tests {
+    use super::*;
+
+    #[test]
+    fn save_copy_marks_saved_files_as_downloaded() {
+        let dir = std::env::temp_dir().join(format!("aplos-save-copy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let src = dir.join("cached.bin");
+        std::fs::write(&src, b"payload").expect("write src");
+
+        for (name, overwrite) in [("first.dmg", false), ("second.dmg", true)] {
+            let dest = dir.join(name);
+            save_copy(&src, &dest, overwrite).expect("save_copy");
+            assert_eq!(std::fs::read(&dest).expect("read dest"), b"payload");
+            #[cfg(target_os = "windows")]
+            {
+                let mut ads = dest.as_os_str().to_os_string();
+                ads.push(":Zone.Identifier");
+                let text = std::fs::read_to_string(PathBuf::from(ads)).expect("Zone.Identifier");
+                assert!(text.contains("ZoneId=3"), "{text}");
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let out = std::process::Command::new("/usr/bin/xattr")
+                    .arg("-p")
+                    .arg("com.apple.quarantine")
+                    .arg(&dest)
+                    .output()
+                    .expect("xattr");
+                assert!(out.status.success(), "missing com.apple.quarantine");
+                assert!(String::from_utf8_lossy(&out.stdout).contains("Aplos Mail"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
