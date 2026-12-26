@@ -7,7 +7,6 @@ use rune_kit::Kit;
 use super::settings::{heading, setting};
 use crate::host::Host;
 use crate::mail::Mail;
-use crate::native::{MacChange, MacState};
 use crate::remote::{Act, Copied, Remote, State};
 use crate::servers::Servers;
 use crate::theme::{self, ty};
@@ -111,14 +110,12 @@ fn device_page<S: Host>(k: &Kit, mail: &Mail, remote: &Remote) -> El {
     c
 }
 
-pub fn page<S: Host>(k: &Kit, mail: &Mail, remote: &Remote, servers: &Servers, mac: &MacState) -> El {
+pub fn page<S: Host>(k: &Kit, mail: &Mail, remote: &Remote, servers: &Servers) -> El {
     if cfg!(target_arch = "wasm32") {
         return device_page::<S>(k, mail, remote);
     }
     let i = theme::ink(k.dark);
     let mut c = col().key("remote-body").w_full().pt(8.0).pb(16.0);
-    c = c.child(setting(k, "keep-running", w::KEEP_RUNNING, on_off::<S>(k, w::KEEP_RUNNING, mac.prefs.keep_running, |s, on, tx| s.set_mac(MacChange::KeepRunning(on), tx))));
-
     // No service this run: why, and nothing of it to set.
     if let Some(why) = &remote.failed {
         return c.child(line("remote-no-service").child(text(w::service_failed(why)).font(ty::UI).color(i.muted).wrap().shrink().role("status")));

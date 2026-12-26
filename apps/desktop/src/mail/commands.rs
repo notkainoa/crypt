@@ -976,7 +976,7 @@ pub fn build_for(s: &Mail, typed: Typed) -> Vec<Command> {
         out.push(cmd(Group::Settings, "Open settings", Event::OpenSettings, SETTINGS));
     }
     // Each section of Settings by name (round 17): the sheet opens scrolled to it.
-    for (words, heading) in [("Settings: Accounts", "accounts-heading"), ("Settings: Addresses you send from", "signatures"), (w::SETTINGS_SNIPPETS, SNIPPETS_SECTION), ("Settings: General", "mac-heading"), (w::SETTINGS_QUIET_HOURS, "quiet-hours"), ("Settings: Appearance", "appearance-heading"), ("Settings: AI", "ai-heading"), ("Settings: Inbox", "inbox-heading"), ("Settings: Privacy", "images"), ("Settings: Rules", super::rules::SECTION), ("Settings: Keyboard", "keyboard-heading"), (w::SETTINGS_ADVANCED, "advanced")] {
+    for (words, heading) in [("Settings: Accounts", "accounts-heading"), ("Settings: Addresses you send from", "signatures"), (w::SETTINGS_SNIPPETS, SNIPPETS_SECTION), ("Settings: Notifications", "mac-heading"), (w::SETTINGS_QUIET_HOURS, "quiet-hours"), ("Settings: Look", "appearance-heading"), ("Settings: Sorting and AI", "ai-heading"), ("Settings: Inbox", "inbox-heading"), ("Settings: Pictures and privacy", "images"), ("Settings: Your own rules", super::rules::SECTION), ("Settings: Keyboard shortcuts", "keyboard-heading"), (w::SETTINGS_ADVANCED, "advanced")] {
         let chord = (heading == SNIPPETS_SECTION).then_some(place_chord(';'));
         out.push(Command { chord, ..cmd(Group::Settings, words, Event::OpenSettingsAt(heading), NO_KEYS) });
     }

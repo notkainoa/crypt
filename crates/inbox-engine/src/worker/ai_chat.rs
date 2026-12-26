@@ -115,7 +115,7 @@ impl Worker {
                 event: AiChatEvent::Error {
                     seq: 0,
                     code: "budget".into(),
-                    message: "Daily AI token limit reached. Raise the limit in Settings → AI."
+                    message: "Daily AI token limit reached. Raise the limit in Settings › Sorting and AI."
                         .into(),
                 },
             });

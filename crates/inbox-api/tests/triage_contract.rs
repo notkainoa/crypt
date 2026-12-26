@@ -1599,3 +1599,24 @@ fn pass3_catchup_scope_rules_draft_tone_recent_search_and_waiting_overdue() {
     let moved_json = serde_json::to_string(&moved).unwrap();
     assert!(!moved_json.contains("waiting_overdue"));
 }
+
+/// What is said before sorting by itself is turned on names all that goes, and who gets it.
+#[test]
+fn what_sorting_sends_is_said_whole() {
+    let with = |provider, custom_base_url: Option<&str>, catchup_scope| AiConfigView { provider, custom_base_url: custom_base_url.map(str::to_owned), catchup_scope, chat_model: String::new(), ..AiConfigView::default() };
+    let (near, all) = (TriageCatchupScope::ActiveAnd14Days, TriageCatchupScope::Everything);
+    let says = |c: &AiConfigView, arrivals_only| c.sorting_sends(arrivals_only, "this Mac");
+    assert_eq!(says(&with(AiProviderId::Anthropic, None, near), false), "New mail, mail from the last 14 days (30 in the inbox) and older mail you scroll to are sent to Anthropic for sorting.");
+    assert_eq!(says(&with(AiProviderId::Gemini, None, TriageCatchupScope::Last90Days), false), "New mail, mail from the last 90 days and older mail you scroll to are sent to Google for sorting.");
+    assert_eq!(says(&with(AiProviderId::Ollama, None, all), false), "New mail and all the mail already here are read for sorting on this Mac, and nowhere else.");
+    // An address of the person's own gets it, not the company.
+    assert_eq!(with(AiProviderId::OpenAi, Some("https://me:x@proxy.example.com:8443/v1"), near).sent_to().as_deref(), Some("proxy.example.com"));
+    assert_eq!(with(AiProviderId::Ollama, Some("http://192.168.1.4:11434"), near).sent_to().as_deref(), Some("192.168.1.4"));
+    for here in ["http://localhost:11434", "http://127.0.0.1:11434/", "http://[::1]:11434"] {
+        assert_eq!(with(AiProviderId::Ollama, Some(here), near).sent_to(), None, "{here}");
+    }
+    // OpenCode's free models read mail as it comes in; one that writes suggests replies as well.
+    let open = with(AiProviderId::OpenCode, None, near);
+    assert_eq!(says(&open, true), "New mail is sent to OpenCode for sorting.");
+    assert!(says(&AiConfigView { chat_model: "mine/plain-1".into(), ..open }, true).ends_with("Opening a mail that asks you something sends it too, to suggest replies."));
+}

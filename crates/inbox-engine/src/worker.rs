@@ -602,6 +602,8 @@ enum Done {
         a: String,
         message: String,
         run: unsub_agent::Run,
+        /// The connection it was handed over.
+        generation: u64,
         result: Result<unsub_agent::Outcome>,
     },
     /// Aplos provider connectivity test completed off-actor.
@@ -5613,7 +5615,7 @@ impl Worker {
                 }
             }
             Done::RuleRead { id, generation, local, merged } => self.finish_rule_read(id, generation, local, merged),
-            Done::UnsubscribedAgent { id, a, message, run, result } => self.unsub_agent_done(id, a, message, run, result),
+            Done::UnsubscribedAgent { id, a, message, run, generation, result } => self.unsub_agent_done(id, a, message, run, generation, result),
             Done::AiTested { id, result } => self.reply(id, Ok(Answer::AiTestResult(result))),
             Done::AiModelsFetched { id, provider, list } => {
                 self.finish_ai_models(id, provider, list);

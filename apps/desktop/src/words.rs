@@ -974,19 +974,19 @@ pub const CSV_SAVED: &str = "Receipts exported";
 pub const CSV_NOT_SAVED: &str = "Couldn't save the file: it may be open in another app";
 pub const CSV_COPIED: &str = "The save window couldn't open, so the receipts are on the clipboard as CSV.";
 /// Sorting by AI stopped for a while: several batches in a row got no answer in time.
-pub const AI_GAVE_UP: &str = "The AI took too long to answer, so mail is sorted without it for now. Try again in Settings › AI.";
-pub const ACCOUNT_OFF: &str = "AI is off for this account. You can turn it on in Settings › AI.";
+pub const AI_GAVE_UP: &str = "The AI took too long to answer, so mail is sorted without it for now. Try again in Settings › Sorting and AI.";
+pub const ACCOUNT_OFF: &str = "AI is off for this account. You can turn it on in Settings › Sorting and AI.";
 /// Why the AI wrote nothing, and what the person can do about it, from the engine's reason
 /// (`AiDraft::problem`). `offline`: this computer is, so it isn't the AI that can't be reached.
 pub fn draft_problem(reason: &str, offline: bool) -> &'static str {
     match reason {
-        "notConfigured" => "To draft with AI, set it up in Settings › AI.",
-        "openCodeAway" => "OpenCode isn't running. Start it in Settings › AI.",
-        "auth" => "The AI key was refused. Check it in Settings › AI.",
+        "notConfigured" => "To draft with AI, set it up in Settings › Sorting and AI.",
+        "openCodeAway" => "OpenCode isn't running. Start it in Settings › Sorting and AI.",
+        "auth" => "The AI key was refused. Check it in Settings › Sorting and AI.",
         "offline" if offline => "You're offline. Try again when you're connected.",
-        "offline" => "Couldn't reach the AI. Try again, or check its address in Settings › AI.",
+        "offline" => "Couldn't reach the AI. Try again, or check its address in Settings › Sorting and AI.",
         "rateLimited" => "The AI is busy. Try again in a minute.",
-        "budget" => "Today's AI limit is used up. You can raise it in Settings › AI.",
+        "budget" => "Today's AI limit is used up. You can raise it in Settings › Sorting and AI.",
         "noReply" => "This sender doesn't take replies, so there's no draft.",
         "safetyBlocked" => "No draft: this message looks unsafe.",
         "accountOff" => ACCOUNT_OFF,
@@ -1799,7 +1799,7 @@ pub const SERVERS: &str = "Servers";
 pub const ADD_A_MAC: &str = "Add a Mac…";
 pub const MAKING_INVITATION: &str = "Making invitation…";
 pub const NEW_INVITATION: &str = "New invitation";
-pub const ADD_A_MAC_HOW: &str = "On the other Mac, open Settings › Servers › Join another Mac and paste it.";
+pub const ADD_A_MAC_HOW: &str = "On the other Mac, open Settings › More › Your other devices › Join another Mac and paste it.";
 pub const INVITATION_EXPIRED: &str = "This invitation has expired.";
 pub const JOIN_A_MAC: &str = "Join another Mac";
 pub const INVITATION_FIELD: &str = "Invitation from your other Mac";
@@ -1968,11 +1968,11 @@ pub const OPENCODE_INSTALL: &str = "Install version 2.2 or later, then check aga
 pub const OPENCODE_OLD: &str = "This OpenCode is too old";
 /// (A newer one leaves the old server running, and restarting it ends what it is doing.)
 pub const OPENCODE_UPDATE: &str = "Aplos Mail needs 2.2 or later. Update OpenCode, run \"opencode service restart\" in a terminal, then check again.";
+pub const OPENCODE_KEPT: &str = concat!("This server's address and password are kept on ", mac!(), ".");
 pub const OPENCODE_SENDS_NOTHING: &str = "Starting or connecting it sends none of your mail.";
-pub const OPENCODE_SENDS_ASKED: &str = "Nothing is sent until you ask, or turn on Sort new mail with AI below.";
-pub const OPENCODE_SENDS_NEW: &str = "New mail goes to the model for sorting. Opening a mail that asks you something sends it to the model for questions and drafts, to suggest replies.";
+pub const OPENCODE_SENDS_ASKED: &str = "Nothing is sent until you ask, or let it sort new mail.";
 /// Sorting by itself went off as OpenCode was chosen or connected, said there and then.
-pub const SORTING_WENT_OFF: &str = "Sort new mail with AI is off now, because you chose OpenCode. To have new mail sorted by your AI provider, turn it on below.";
+pub const SORTING_WENT_OFF: &str = "The AI doesn't sort new mail by itself now, because you chose another one. To have it do that, turn it on here.";
 pub const OPENCODE_SENDS_BESIDE: &str = "Only used when you ask for it, such as to draft with OpenCode.";
 /// Under the model for questions and drafts, while OpenCode has only its free ones.
 pub const OPENCODE_FREE_ONLY: &str = "OpenCode's free models only answer inside OpenCode. To ask, sum up and draft here, connect a provider in OpenCode, then refresh.";
@@ -2079,8 +2079,8 @@ pub fn write_problem(problem: inbox_api::WriteProblem, until: Option<&str>) -> S
         (inbox_api::WriteProblem::Limit, Some(time)) => fill("OpenCode's model is at its limit until {time}.", &[("time", time)]),
         (inbox_api::WriteProblem::Limit, None) => "OpenCode's model is at its limit for now.".to_owned(),
         (inbox_api::WriteProblem::AccountOff, _) => ACCOUNT_OFF.to_owned(),
-        (inbox_api::WriteProblem::NoModel, _) => "No OpenCode model is chosen for drafts. Choose OpenCode in Settings › AI, then a model.".to_owned(),
-        (inbox_api::WriteProblem::FreeModel, _) => "OpenCode's free models only answer inside OpenCode. Choose another model in Settings › AI.".to_owned(),
+        (inbox_api::WriteProblem::NoModel, _) => "No OpenCode model is chosen for drafts. Choose OpenCode in Settings › Sorting and AI, then a model.".to_owned(),
+        (inbox_api::WriteProblem::FreeModel, _) => "OpenCode's free models only answer inside OpenCode. Choose another model in Settings › Sorting and AI.".to_owned(),
         (inbox_api::WriteProblem::Empty, _) => "OpenCode didn't write anything.".to_owned(),
     }
 }
@@ -2110,7 +2110,7 @@ pub fn insert_snippet(name: &str) -> String {
 pub const AGENTS: &str = "Agents";
 /// Settings' last part, closed until asked for: OpenCode, agents, servers, Google clients.
 pub const ADVANCED: &str = "Advanced";
-pub const SETTINGS_ADVANCED: &str = "Settings: Advanced";
+pub const SETTINGS_ADVANCED: &str = "Settings: More";
 pub const SETTINGS_SNIPPETS: &str = "Settings: Snippets";
 /// Settings › General: this Mac's notifications, badge, login and email links.
 pub const GENERAL: &str = "General";

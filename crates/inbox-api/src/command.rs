@@ -115,7 +115,8 @@ pub enum Command {
     /// the connected OpenCode server's agent, which opens the page in a browser and finishes it;
     /// it needs OpenCode connected (Permission "openCodeOff"), and answers
     /// `Configured` once the agent says it is done, else Provider Refused "unsubscribeSignIn",
-    /// "unsubscribeNoBrowser" or "unsubscribeAgentFailed", or Unavailable "openCodeAway".
+    /// "unsubscribeNoBrowser" or "unsubscribeAgentFailed", or, the AI turned off meanwhile,
+    /// "unsubscribeOff" (nothing was done) or "unsubscribeStopped"; or Unavailable "openCodeAway".
     /// One run a page at a time (another while it runs: Busy).
     Unsubscribe {
         key: Key,

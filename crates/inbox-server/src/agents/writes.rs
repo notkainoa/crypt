@@ -426,7 +426,7 @@ pub(super) async fn write_draft(served: &Served, arguments: &Value) -> Result<Va
 /// once and never again: a send that fails may still have frozen the message.
 async fn send_draft(served: &Served, agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
     if !agents.clients.allows(&caller.client, Tier::Send) {
-        return Ok(refusal(format!("Sending is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › Agents. The draft is saved in Drafts.", caller.name)));
+        return Ok(refusal(format!("Sending is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › More › AI tools that use your mail. The draft is saved in Drafts.", caller.name)));
     }
     let args = object(arguments)?;
     let id = text(args, "draft")?.ok_or_else(|| CallError::Invalid("draft is needed.".into()))?;

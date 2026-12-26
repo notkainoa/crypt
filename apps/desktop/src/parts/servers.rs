@@ -264,6 +264,7 @@ pub fn joining<S: Host>(k: &Kit, mail: &Mail, servers: &Servers, j: &Joining) ->
             .invalid(j.problem.is_some())
             .disabled(j.busy)
             .on_edit(|s: &mut S| s.invite_edit())
+            .on_key(super::settings::field_escape::<S>)
             .on_submit(|s: &mut S, tx: &mut Tx| s.servers_act(Act::Continue, tx))
             .build(k)
             .key("invite-field")

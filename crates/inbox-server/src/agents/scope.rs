@@ -35,12 +35,12 @@ use crate::http::Served;
 const OWNED: usize = 512;
 /// What a limited client is told of a conversation it may not see, and of one that isn't there.
 fn none(caller: &Caller) -> Value {
-    refusal(format!("No conversation with that id is available to {}. Its access to mail is limited in Aplos Mail › Settings › Agents.", caller.name))
+    refusal(format!("No conversation with that id is available to {}. Its access to mail is limited in Aplos Mail › Settings › More › AI tools that use your mail.", caller.name))
 }
 
 /// What a limited client is told of a tool it may not use.
 fn limited(caller: &Caller, name: &str) -> Value {
-    refusal(format!("{name} isn't available to {} while its access to mail is limited. The person can change that in Aplos Mail › Settings › Agents.", caller.name))
+    refusal(format!("{name} isn't available to {} while its access to mail is limited. The person can change that in Aplos Mail › Settings › More › AI tools that use your mail.", caller.name))
 }
 
 /// How a tool is held to a scope.
@@ -305,7 +305,7 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
         }
         Policy::Rows => {
             if !account_ok(&arguments) {
-                return Ok(refusal(format!("That account isn't available to {}. Its access to mail is limited in Aplos Mail › Settings › Agents.", caller.name)));
+                return Ok(refusal(format!("That account isn't available to {}. Its access to mail is limited in Aplos Mail › Settings › More › AI tools that use your mail.", caller.name)));
             }
             // A provider search names every account it asked: a limited client searches here.
             if matches!(name, "search_mail" | "search_messages") {
@@ -353,7 +353,7 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
                 return Ok(refusal(format!("Name one of the accounts {} may use (see list_mailboxes).", caller.name)));
             }
             if !account_ok(&arguments) {
-                return Ok(refusal(format!("That account isn't available to {}. Its access to mail is limited in Aplos Mail › Settings › Agents.", caller.name)));
+                return Ok(refusal(format!("That account isn't available to {}. Its access to mail is limited in Aplos Mail › Settings › More › AI tools that use your mail.", caller.name)));
             }
             let mut result = tools::dispatch(served, agents, caller, name, arguments).await?;
             if name == "account_state" {
@@ -385,7 +385,7 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
                 return Ok(refusal(format!("Name the account to write in: one {} may use (see list_mailboxes).", caller.name)));
             }
             if !account_ok(&arguments) {
-                return Ok(refusal(format!("That account isn't available to {}. Its access to mail is limited in Aplos Mail › Settings › Agents.", caller.name)));
+                return Ok(refusal(format!("That account isn't available to {}. Its access to mail is limited in Aplos Mail › Settings › More › AI tools that use your mail.", caller.name)));
             }
             let result = tools::dispatch(served, agents, caller, name, arguments).await?;
             remember(agents, caller, &result);
@@ -567,7 +567,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         json!({
             "name": "set_agent_scope",
             "title": "Limit an agent's access",
-            "description": "Limits what mail an agent may see and change. A field left out stays as it is. Through this tool access can only be narrowed (fewer accounts or splits, more hidden senders or searches): widening it is the person's, in Aplos Mail › Settings › Agents or with inboxctl agents scope at a terminal.",
+            "description": "Limits what mail an agent may see and change. A field left out stays as it is. Through this tool access can only be narrowed (fewer accounts or splits, more hidden senders or searches): widening it is the person's, in Aplos Mail › Settings › More › AI tools that use your mail or with inboxctl agents scope at a terminal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -665,7 +665,7 @@ async fn set(served: &Served, agents: &Agents, caller: &Caller, arguments: &Valu
     };
     // No agent widens access, its own or another's: that is the person's alone.
     if !wanted.narrows(&client.scope) {
-        return Ok(refusal("That would widen this agent's access. An agent can only narrow access; the person widens it in Aplos Mail › Settings › Agents, or with inboxctl agents scope at a terminal. Nothing was changed."));
+        return Ok(refusal("That would widen this agent's access. An agent can only narrow access; the person widens it in Aplos Mail › Settings › More › AI tools that use your mail, or with inboxctl agents scope at a terminal. Nothing was changed."));
     }
     if let Err(why) = known(served, agents, &wanted).await {
         return Ok(refusal(why));

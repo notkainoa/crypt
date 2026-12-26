@@ -991,12 +991,29 @@ impl Worker {
             self.reply(id, Ok(Answer::OpenCode(status)));
             return;
         }
+        // (Before the kept password is read: under "No AI" nothing is.)
+        if self.refuses_a_connection(id) {
+            return;
+        }
+        // The server it was connected to before, with nothing typed: its password is still kept.
+        let typed = password.filter(|p| !p.is_empty());
+        let password = typed.or_else(|| {
+            let a = address.as_deref().filter(|a| self.open.link.address.as_deref() == Some(a.trim_end_matches('/')))?;
+            let host = reqwest::Url::parse(a).ok()?.host_str()?.to_owned();
+            read_password(&self.dir, &host, self.fixture)
+        });
         self.open_reach(id, address, password, false);
     }
-    fn open_reach(&mut self, id: u64, address: Option<String>, password: Option<Zeroizing<String>>, start: bool) {
-        // Under "No AI" nothing is connected, whoever asks: choosing one again is the person's.
-        if self.no_ai() {
+    /// Under "No AI" nothing is connected, whoever asks: choosing one again is the person's.
+    fn refuses_a_connection(&mut self, id: u64) -> bool {
+        let none = self.no_ai();
+        if none {
             self.reply(id, Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::InvalidRequest, "noAi"))));
+        }
+        none
+    }
+    fn open_reach(&mut self, id: u64, address: Option<String>, password: Option<Zeroizing<String>>, start: bool) {
+        if self.refuses_a_connection(id) {
             return;
         }
         let generation = self.open.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1081,6 +1098,11 @@ impl Worker {
                             .any(|o| o.provider == m.provider && o.id == m.id)
                     });
                 let model = kept.or(first);
+                // Another server than the one kept until now: that one's password goes.
+                let host = |a: &str| reqwest::Url::parse(a).ok().and_then(|u| u.host_str().map(str::to_owned));
+                if let Some(old) = self.open.link.address.as_deref().and_then(host).filter(|old| !typed || host(&client.base).as_ref() != Some(old)) {
+                    forget_password(&self.dir, &old, self.fixture);
+                }
                 self.open.link = Link {
                     on: true,
                     address: if typed {
@@ -1135,7 +1157,7 @@ impl Worker {
     /// connected in it: it goes, before anything uses it.
     pub(super) fn open_keeps_to_no_ai(&mut self) {
         if self.open.link.on && self.store.ai_config().is_ok_and(|c| c.off) {
-            crate::log::ok_or_note("OpenCode not disconnected", self.open_disconnect());
+            crate::log::ok_or_note("OpenCode not disconnected", self.open_ends_with_no_ai());
         }
     }
     /// Whether it was on.
@@ -1216,6 +1238,10 @@ impl Worker {
     fn decides(&self, chosen: &str) -> Option<OpenCodeModel> {
         self.open.models().into_iter().find(|m| chosen.split_once('/') == Some((m.provider.as_str(), m.id.as_str())))
     }
+    /// Whether a model that only answers set questions takes the place of one that writes.
+    pub(super) fn open_only_sorts_now(&self, before: &str, now: &str) -> bool {
+        !before.is_empty() && self.decides(before).is_none() && self.decides(now).is_some()
+    }
     /// Mail that came between connecting and this isn't new: only what arrives from here on is read.
     pub(super) fn open_from_now(&mut self) {
         if self.open.link.on {
@@ -1262,6 +1288,19 @@ impl Worker {
 
     /// Stop at once: no call is made from now on, and every verdict kept here goes, so today's
     /// rules are back the next time the list is read.
+    /// "No AI": disconnected as by `open_disconnect`, but the address and password of a server on another
+    /// computer stay, as the other providers' keys do, for when it is chosen again.
+    pub(super) fn open_ends_with_no_ai(&mut self) -> Result<()> {
+        self.open.line.fetch_add(1, Ordering::SeqCst);
+        self.open.generation.fetch_add(1, Ordering::SeqCst);
+        self.open.client = None;
+        self.open.problem = None;
+        self.open.link = Link { address: self.open.link.address.take(), ..Link::default() };
+        self.triage.model_cache.remove(&AiProviderId::OpenCode);
+        self.store.save_opencode(&self.open.link)?;
+        self.store.forget_verdicts()?;
+        self.changed(vec![], vec![], false, true, false, false)
+    }
     pub(super) fn open_disconnect(&mut self) -> Result<Answer> {
         self.open.line.fetch_add(1, Ordering::SeqCst);
         self.open.generation.fetch_add(1, Ordering::SeqCst);
@@ -1297,8 +1336,12 @@ impl Worker {
         self.open.link.model = Some(model_line(&model));
         self.store.save_opencode(&self.open.link)?;
         let chosen = AiConfigPatch { triage_model: Some(format!("{provider}/{id}")), ..AiConfigPatch::default() };
-        if self.store.ai_config()?.provider == AiProviderId::OpenCode {
-            self.store.patch_ai_config(&chosen, submission::now())?;
+        let before = self.store.ai_config()?;
+        if before.provider == AiProviderId::OpenCode {
+            let saved = self.store.patch_ai_config(&chosen, submission::now())?;
+            if saved.auto_triage && self.open_only_sorts_now(&before.triage_model, &saved.triage_model) {
+                self.open_from_now();
+            }
         }
         Ok(Answer::OpenCode(self.open_status()))
     }

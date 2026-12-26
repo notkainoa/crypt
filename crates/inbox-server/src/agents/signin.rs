@@ -119,7 +119,7 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
 /// Starts one account's sign-in, and answers its link at once.
 async fn add_account(served: &Served, agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
     if !agents.clients.allows(&caller.client, Tier::Manage) {
-        return Ok(refusal(format!("Changing the setup is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › Agents.", caller.name)));
+        return Ok(refusal(format!("Changing the setup is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › More › AI tools that use your mail.", caller.name)));
     }
     let args = object(arguments)?;
     // The kind's word in answers, and the account's name when the caller gives none.

@@ -138,6 +138,9 @@ pub struct AiState {
     pub taken_back: VecDeque<(u64, Result<Vec<Key>, Fault>)>,
     /// Requests views asked, not yet handed to the engine (`take_asks`).
     asks: Vec<AiReq>,
+    /// All that was handed to the engine, for tests of what a press asks.
+    #[cfg(test)]
+    pub sent: Vec<AiReq>,
     /// The latest answers, as the engine gave them (None before any).
     pub config: Option<AiConfigView>,
     pub status: Option<TriageStatus>,
@@ -502,6 +505,8 @@ impl AiState {
 
     /// The requests to send now.
     pub fn take_asks(&mut self) -> Vec<AiReq> {
+        #[cfg(test)]
+        self.sent.extend(self.asks.iter().cloned());
         std::mem::take(&mut self.asks)
     }
 

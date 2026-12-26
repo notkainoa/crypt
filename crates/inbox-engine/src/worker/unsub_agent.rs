@@ -54,18 +54,27 @@ impl Worker {
                 source_gmail::one_click_gate(&url, test).await.map_err(Fault::from)?;
                 // Disconnected, or no AI chosen, since it was asked: it goes no further.
                 let connected = || generation.load(Ordering::SeqCst) == mine;
-                if !connected() || !client.answers().await {
+                if !connected() {
+                    return Ok(Outcome::Off);
+                }
+                if !client.answers().await {
                     return Ok(Outcome::Away);
                 }
                 Ok(session::unsubscribe(&client.base, &client.password, &url, &address, &title, connected).await)
             })
             .await;
-            Done::UnsubscribedAgent { id, a, message, run: Run(place), result }
+            Done::UnsubscribedAgent { id, a, message, run: Run(place), generation: mine, result }
         });
         Ok(())
     }
-    pub(super) fn unsub_agent_done(&mut self, id: u64, a: String, message: String, run: Run, result: Result<Outcome>) {
+    pub(super) fn unsub_agent_done(&mut self, id: u64, a: String, message: String, run: Run, generation: u64, result: Result<Outcome>) {
         RUNNING.lock().unwrap_or_else(|p| p.into_inner()).remove(&run.0);
+        // Turned off in the very moment it ended: what it said doesn't count.
+        let result = match result {
+            Ok(Outcome::Away) if generation != self.open.generation.load(Ordering::SeqCst) => Ok(Outcome::Off),
+            Ok(said) if said != Outcome::Off && generation != self.open.generation.load(Ordering::SeqCst) => Ok(Outcome::Stopped),
+            said => said,
+        };
         let answer = match result {
             Ok(Outcome::Done) => match self.store.unsubscribed(&a, &message, "agent", submission::now()) {
                 Ok(()) => {
@@ -78,6 +87,8 @@ impl Worker {
             Ok(Outcome::SignIn) => Err(refused("unsubscribeSignIn")),
             Ok(Outcome::NoBrowser) => Err(refused("unsubscribeNoBrowser")),
             Ok(Outcome::Failed) => Err(refused("unsubscribeAgentFailed")),
+            Ok(Outcome::Off) => Err(refused("unsubscribeOff")),
+            Ok(Outcome::Stopped) => Err(refused("unsubscribeStopped")),
             Ok(Outcome::Away) => Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Unavailable, "openCodeAway"))),
             Err(f) => Err(f),
         };

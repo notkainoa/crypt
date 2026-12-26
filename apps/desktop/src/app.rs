@@ -84,6 +84,8 @@ mod refused;
 #[cfg(test)]
 mod own_addresses;
 #[cfg(test)]
+mod settings_pages;
+#[cfg(test)]
 mod asked;
 // Snippets: the message's offer and Settings › Snippets (parts/snippets.rs).
 mod snippets;
@@ -2982,7 +2984,7 @@ impl App {
         self.composer.outbox.ask_sent_counts(own.into_iter());
     }
 
-    /// Settings › OpenCode: how it stands, asked as the sheet opens.
+    /// Settings › AI: how it stands, asked as the sheet opens.
     fn ask_opencode(&mut self) {
         let _sent = self.submit(Command::OpenCodeStatus, Pending::OpenCodeStatus);
     }
@@ -2995,17 +2997,13 @@ impl App {
         }
         self.settings_search = TextEdit::new("");
         self.settings_section = crate::parts::settings::section_for_key(&key);
-        if self.settings_section == crate::parts::settings::Section::Ai {
+        if self.settings_section.is_ai() {
             self.enter_ai_settings();
         }
         self.remote.leave();
         let wake = self.wake_up();
         self.servers.leave(&self.profile.path, &wake);
-        if crate::parts::settings::in_advanced(&key) {
-            self.accounts.advanced = true;
-            self.accounts.detail = None;
-            self.accounts.revision += 1;
-        } else if key == "signatures" {
+        if key == "signatures" {
             let dir = self.mail.directory();
             let used = |a: &inbox_api::Account| a.identities.iter().map(|x| self.composer.outbox.sent_counts.get(&x.address.to_lowercase()).copied().unwrap_or(0)).sum::<usize>();
             // The most sent from; on a tie, the first in the list.
@@ -3035,9 +3033,8 @@ impl App {
             self.fill_signatures();
             self.ask_opencode();
             self.mail.rules_mut().want_list(inbox_core::time::now_ms());
-            if self.settings_section == crate::parts::settings::Section::Ai {
-                self.enter_ai_settings();
-            }
+            // The first page says who sorts the mail, and how many rules there are.
+            self.enter_ai_settings();
         } else if *before == Overlay::Settings && now != Overlay::Settings {
             self.mail.ai.fault = None;
         }
@@ -3096,10 +3093,10 @@ impl App {
             if *before == Overlay::Settings {
                 self.accounts.detail = None;
                 self.accounts.not_done = None;
-                self.accounts.advanced = false;
                 if !matches!(now, Overlay::AddAccount { from_settings: true } | Overlay::Rule { from_settings: true }) {
                     self.settings_search = TextEdit::new("");
                     self.settings_section = crate::parts::settings::Section::default();
+                    crate::parts::settings::settings_closed();
                 }
             }
         }
@@ -6131,7 +6128,7 @@ impl Host for App {
         {
             crate::parts::thread::summary::ensure_full(&key);
         }
-        // Settings › OpenCode: the engine has it (a connect, a model, how it stands), never the
+        // Settings › AI: the engine has it (a connect, a model, how it stands), never the
         // mail model; "Use another server…" is this sheet's own.
         match &event {
             Event::OpenCodeRemote => {
@@ -6482,8 +6479,16 @@ impl Host for App {
         }
         if left {
             self.accounts.revision += 1;
+            return true;
         }
-        left
+        // One page back, onto the line that opened it.
+        if let Some(up) = self.settings_section.parent().filter(|_| *self.mail.overlay() == Overlay::Settings) {
+            self.focus_next = Some(self.settings_section.line_key());
+            self.set_settings_section(up);
+            crate::parts::settings::mark_section(None);
+            return true;
+        }
+        false
     }
     fn rename_edit(&mut self) -> &mut TextEdit {
         &mut self.accounts.renaming.get_or_insert_with(|| (String::new(), TextEdit::new(""))).1
@@ -6987,12 +6992,6 @@ impl Host for App {
                     tx.focus_when_shown(format!("account-row-{account}"), true);
                 }
             }
-            Action::ToggleAdvanced => {
-                self.accounts.advanced = !self.accounts.advanced;
-                if self.accounts.advanced {
-                    tx.scroll_into_view("advanced");
-                }
-            }
             // Confirmed: it happens in 8 s, and Undo on the row takes it back until then.
             Action::Remove(account) => {
                 self.accounts.confirm = None;
@@ -7031,10 +7030,7 @@ impl Host for App {
         self.remote.leave();
         let wake = self.wake_up();
         self.servers.leave(&self.profile.path, &wake);
-        if section == crate::parts::settings::Section::Advanced {
-            self.accounts.advanced = true;
-        }
-        if section == crate::parts::settings::Section::Ai {
+        if section.is_ai() {
             self.enter_ai_settings();
         }
         self.accounts.revision += 1;
@@ -7059,19 +7055,18 @@ impl App {
         self.mail.ai.ask(AiReq::RecentSearches);
     }
 
-    /// Hydrates AI config, live triage status, learned rules, and provider models on entering `Section::Ai`.
+    /// Hydrates AI config, live triage status, learned rules, and provider models on entering a page about AI.
     fn enter_ai_settings(&mut self) {
         use crate::mail::ai_state::AiReq;
-        let provider = self
-            .mail
-            .ai
-            .config
-            .as_ref()
-            .map_or(inbox_api::AiProviderId::default(), |c| c.provider);
+        let chosen = self.mail.ai.config.as_ref().filter(|c| !c.off).map(|c| c.provider);
         self.mail.ai.ask(AiReq::ConfigGet);
         self.mail.ai.ask(AiReq::Status);
         self.mail.ai.ask(AiReq::ListRules);
-        self.mail.ai.ask(AiReq::FetchModels { provider, force_refresh: false });
+        // Which models there are is asked of the provider itself, with the key: only for a page about AI,
+        // and not under "No AI".
+        if let Some(provider) = chosen.filter(|_| self.settings_section.is_ai()) {
+            self.mail.ai.ask(AiReq::FetchModels { provider, force_refresh: false });
+        }
         self.pump();
     }
 
@@ -7306,7 +7301,7 @@ impl App {
             self.run(fx, tx.as_deref_mut());
             // Keep `mail.ai.fault` visible inline when Settings › AI is open; clear elsewhere.
             if !(*self.mail.overlay() == Overlay::Settings
-                && self.settings_section == crate::parts::settings::Section::Ai)
+                && self.settings_section.is_ai())
             {
                 self.mail.ai.fault = None;
             }

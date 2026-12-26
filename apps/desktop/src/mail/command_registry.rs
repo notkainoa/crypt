@@ -2663,7 +2663,7 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         ),
         (
             "appearance",
-            "Settings: Appearance",
+            "Settings: Look",
             SettingsDestination::Appearance,
             vec!["appearance settings"],
             vec!["theme", "accent", "density"],
@@ -2677,14 +2677,14 @@ pub fn build_catalog(ctx: &CommandContext) -> Vec<CommandDef> {
         ),
         (
             "rules",
-            "Settings: Rules",
+            "Settings: Your own rules",
             SettingsDestination::Rules,
             vec!["rules settings"],
             vec!["autopilot", "filters"],
         ),
         (
             "keyboard",
-            "Settings: Keyboard",
+            "Settings: Keyboard shortcuts",
             SettingsDestination::Keyboard,
             vec!["keyboard settings", "keybindings"],
             vec!["keymap", "superhuman", "gmail"],
