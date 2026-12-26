@@ -41,14 +41,20 @@ wait_gone() {
 }
 # Swap the bundle at $1 in for the installed one, which becomes the rollback copy.
 swap_in() {
-    local new=$1 was_open=no aside="$previous.old"
+    local new=$1 was_open=no pids pid aside="$previous.old"
     if [ -n "$(running window)" ]; then
         was_open=yes
         osascript -e "tell application id \"$id\" to quit" >/dev/null 2>&1 || true
         wait_gone window || die "$name didn't quit, so nothing was changed. Close it, then run this again."
     fi
     # The background service would keep running the old build otherwise.
-    for pid in $(running service); do kill -TERM "$pid" 2>/dev/null || true; done
+    # (Asked again and again: its keeper may start one just then.)
+    for _ in $(seq 1 100); do
+        pids=$(running service)
+        [ -n "$pids" ] || break
+        for pid in $pids; do kill -TERM "$pid" 2>/dev/null || true; done
+        sleep 0.1
+    done
     wait_gone service || die "$name's background service didn't stop, so nothing was changed."
     mkdir -p "$(dirname "$previous")"
     rm -rf "$aside"

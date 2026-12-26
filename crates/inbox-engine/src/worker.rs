@@ -850,6 +850,8 @@ pub(super) fn run(
     read_flags: Arc<read::ReadFlags>,
 ) -> Result<()> {
     let runtime = io_runtime()?;
+    // Dropped before the runtime, which waits for every job that still runs.
+    let _said = crate::SaysItsEnd { ev: events.clone(), wake: wake.clone() };
     runtime.block_on(async move{
     let clock=LocalClock::now();
     inbox_api::state::on_damage(crate::api::write_check_marker);
@@ -991,10 +993,11 @@ attach::clean_partial(&o.profile);
     let ev_bg=w.events.clone();let cb_bg=w.wake.clone();let push_bg=w.push.clone();let meta_bg=w.meta.clone();
     *w.meta.failed_sign_in.lock().unwrap_or_else(|p|p.into_inner())=crate::api::read_failed_sign_in(&w.dir);
     let ((read_ui_stop,reads_ui),(read_bg_stop,reads_bg))=read_pipe;
-    let reader_ui=std::thread::Builder::new().name("inbox-queries-ui".into()).spawn(move||read::run(reads_ui,push_ui,ev_ui,cb_ui,meta_ui,clock,true)).map_err(|_|Fault::Closed)?;
-    let reader_bg=std::thread::Builder::new().name("inbox-queries-bg".into()).spawn(move||read::run(reads_bg,push_bg,ev_bg,cb_bg,meta_bg,clock,false)).map_err(|_|Fault::Closed)?;
+    let reader_ui=std::thread::Builder::new().name("inbox-queries-ui".into()).spawn(move||{let _said=crate::SaysItsEnd{ev:ev_ui.clone(),wake:cb_ui.clone()};read::run(reads_ui,push_ui,ev_ui,cb_ui,meta_ui,clock,true)}).map_err(|_|Fault::Closed)?;
+    let reader_bg=std::thread::Builder::new().name("inbox-queries-bg".into()).spawn(move||{let _said=crate::SaysItsEnd{ev:ev_bg.clone(),wake:cb_bg.clone()};read::run(reads_bg,push_bg,ev_bg,cb_bg,meta_bg,clock,false)}).map_err(|_|Fault::Closed)?;
     #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]if !w.accounts.is_empty(){w.start_network_monitor();}
     w.event(Event::Ready);
+    crate::ends_for_a_test();
     // A copy of a profile has no other servers: who asks for them is told so.
     if w.peers.is_some(){w.roles_tick();}else{asks.close();}
     w.launch_check();
@@ -1124,10 +1127,12 @@ attach::clean_partial(&o.profile);
     if w.peers.is_some(){w.leave_now();}
     w.flush_drafts_at_quit().await;
     w.withdraw_sends(None);
-    drop(incoming);w.jobs.shutdown().await;let _stopped_ui=read_ui_stop.send(None);let _stopped_bg=read_bg_stop.send(None);reader_ui.join().map_err(|_|Fault::Closed)?;reader_bg.join().map_err(|_|Fault::Closed)?;w.release_google_budgets().await?;
+    drop(incoming);w.jobs.shutdown().await;let _stopped_ui=read_ui_stop.send(None);let _stopped_bg=read_bg_stop.send(None);let readers=[reader_ui.join(),reader_bg.join()];w.release_google_budgets().await?;
     // Fold the write-ahead log back into the database so a quit leaves no large -wal file.
     #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]{w.monitor=None;}
-    w.store.checkpoint()?;Ok(())
+    w.store.checkpoint()?;
+    // (A reading thread that a fault ended keeps nothing above from being finished.)
+    if readers.iter().any(|ended|ended.is_err()){return Err(Fault::Closed);}Ok(())
  })
 }
 /// Whether it was said of each of `keys` what the person saw. Then a change is taken at any revision: what could

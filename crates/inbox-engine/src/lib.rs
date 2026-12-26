@@ -301,23 +301,19 @@ impl Engine {
     /// process is about to exit.
     pub fn stop_within(&mut self, limit: std::time::Duration) -> bool {
         self.shutdown();
-        if self.stopped || self.ending {
-            return self.join.as_ref().is_none_or(|t| t.is_finished());
-        }
         let end = std::time::Instant::now() + limit;
-        loop {
+        while !(self.stopped || self.ending) {
             match self.rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
-                Ok(Event::Stopped) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    self.ending = true;
-                    if let Some(t) = self.join.take() {
-                        let _result = t.join();
-                    }
-                    return true;
-                }
+                Ok(Event::Stopped) | Err(mpsc::RecvTimeoutError::Disconnected) => self.ending = true,
                 Ok(_) => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => return false,
             }
         }
+        // (After a fault it says so before its last jobs have ended: within the limit too.)
+        while self.join.as_ref().is_some_and(|t| !t.is_finished()) && std::time::Instant::now() < end {
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        self.join.as_ref().is_none_or(|t| t.is_finished())
     }
     /// Blocking join for CLI hosts, never for a Rune callback.
     pub fn join(mut self) {
@@ -330,6 +326,55 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+/// Held by a thread that the engine can't do without: when a fault ends it, the host is told that the engine
+/// has stopped. Nothing else would say so: the other threads live on, and requests would wait for ever.
+pub(crate) struct SaysItsEnd {
+    pub(crate) ev: mpsc::Sender<Event>,
+    pub(crate) wake: Arc<dyn Fn() + Send + Sync>,
+}
+impl Drop for SaysItsEnd {
+    fn drop(&mut self) {
+        if thread::panicking() && self.ev.send(Event::Stopped).is_ok() {
+            (self.wake)();
+        }
+    }
+}
+/// A test build's engine ends by a fault half a second after it is ready, as often as the file that
+/// INBOX_TEST_ENGINE_ENDS names says ("2"), or takes the whole program with it ("2 abort").
+pub(crate) fn ends_for_a_test() {
+    let Some(file) = inbox_source::lab_var_os!("INBOX_TEST_ENGINE_ENDS") else { return };
+    let said = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut words = said.split_whitespace();
+    let Some(left) = words.next().and_then(|n| n.parse::<u32>().ok()).filter(|n| *n > 0) else { return };
+    let whole = words.next();
+    let _written = std::fs::write(&file, format!("{} {}", left - 1, whole.unwrap_or("")));
+    thread::sleep(std::time::Duration::from_millis(500));
+    if whole.is_some() {
+        std::process::abort();
+    }
+    panic!("the engine ends, as a test asked");
+}
+#[cfg(test)]
+mod end_tests {
+    use super::*;
+
+    /// A thread that ends as it should says nothing here; one that a fault ends is heard.
+    #[test]
+    fn a_thread_that_a_fault_ends_is_heard() {
+        for fails in [false, true] {
+            let (ev, heard) = mpsc::channel();
+            let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let wakes = woken.clone();
+            let thread = thread::spawn(move || {
+                let _said = SaysItsEnd { ev, wake: Arc::new(move || drop(wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst))) };
+                assert!(!fails, "as the test asks");
+            });
+            assert_eq!(thread.join().is_err(), fails);
+            assert_eq!(matches!(heard.try_recv(), Ok(Event::Stopped)), fails);
+            assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), usize::from(fails));
+        }
     }
 }
 /// Where repair progress goes (round 11): the broadcast, and the repair under way kept for a

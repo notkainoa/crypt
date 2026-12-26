@@ -76,6 +76,9 @@ impl Way {
                 eprintln!("inbox: {e}");
                 Err(match &e {
                     EnsureError::Busy => Fault::Busy,
+                    // A fault ended it, and would end the app too if the app had the mail itself: it's
+                    // started again, with the client's waits.
+                    EnsureError::Ended(code) if ends_the_app_too(*code) => Fault::Closed,
                     // It can't be started and nothing holds the profile: the app has the mail
                     // itself for this run (App::take_over). A service that is there and can't be
                     // stopped or reached is waited for.
@@ -399,11 +402,33 @@ impl ServiceFailure {
     }
 }
 
+/// Whether what ended the service would end the app as well, if it took over the mail. Not a panic of the
+/// service's main thread (101): the engine doesn't run on that one.
+#[cfg(not(target_arch = "wasm32"))]
+fn ends_the_app_too(code: Option<i32>) -> bool {
+    code != Some(101) && inbox_server::service::ended_by_a_fault(code)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod takes_over_tests {
+    use super::ends_the_app_too;
+
+    #[test]
+    fn the_app_takes_over_only_from_a_service_that_couldnt_start() {
+        for code in [Some(1), Some(73), Some(101), Some(inbox_server::service::HELD), Some(0)] {
+            assert!(!ends_the_app_too(code), "{code:?}");
+        }
+        for code in [None, Some(inbox_server::service::FAULT), Some(0xC000_00FD_u32 as i32), Some(0xC000_0409_u32 as i32)] {
+            assert!(ends_the_app_too(code), "{code:?}");
+        }
+    }
+}
+
 /// Whether no service and no engine holds a profile (their locks are free just now). Asked with
 /// shared locks, so another program asking meanwhile isn't told that a service has it.
 #[cfg(not(target_arch = "wasm32"))]
 fn free(profile: &std::path::Path) -> bool {
-    ["service.lock", "owner.lock"].iter().all(|name| match std::fs::OpenOptions::new().read(true).write(true).open(profile.join(name)) {
+    ["service.lock", "owner.lock", inbox_server::keeper::LOCK].iter().all(|name| match std::fs::OpenOptions::new().read(true).write(true).open(profile.join(name)) {
         Ok(f) => f.try_lock_shared().is_ok(),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     })
@@ -450,7 +475,11 @@ fn ensure(profile: &std::path::Path) -> Result<inbox_server::registration::Regis
 /// it was asked, and goes on stopping.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn stop_service(profile: &std::path::Path, limit: Duration) -> bool {
-    let Some(r) = inbox_server::registration::read(profile) else { return true };
+    let Some(r) = inbox_server::registration::read(profile) else {
+        // One that a fault has ended would be started again in a while.
+        inbox_server::keeper::let_go(profile, None);
+        return true;
+    };
     let (done, stopped) = std::sync::mpsc::channel();
     let profile = profile.to_path_buf();
     let asking = std::thread::Builder::new().name("inbox-stop".into()).spawn(move || {

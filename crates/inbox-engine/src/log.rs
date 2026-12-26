@@ -35,6 +35,12 @@ pub fn mirrored() -> bool {
     MIRROR.load(Ordering::Relaxed)
 }
 
+/// (`eprintln!` ends the thread when a line can't be written, as on a full disk.)
+fn say(line: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let _full = writeln!(std::io::stderr(), "{line}");
+}
+
 pub(crate) fn note(what: &'static str, detail: impl std::fmt::Display) {
     let line = LogLine { at_ms: jiff::Timestamp::now().as_millisecond(), what, detail: detail.to_string().chars().take(200).collect() };
     if MIRROR.load(Ordering::Relaxed) || std::env::var_os("INBOX_LOG").is_some_and(|v| v == "1") {
@@ -43,9 +49,9 @@ pub(crate) fn note(what: &'static str, detail: impl std::fmt::Display) {
             Some((what, detail, again)) if *what == line.what && *detail == line.detail => *again += 1,
             _ => {
                 if let Some((what, _, again)) = last.take().filter(|(_, _, again)| *again > 0) {
-                    eprintln!("inbox-engine: {what}: repeated {again} more times");
+                    say(format_args!("inbox-engine: {what}: repeated {again} more times"));
                 }
-                eprintln!("inbox-engine: {}: {}", line.what, line.detail);
+                say(format_args!("inbox-engine: {}: {}", line.what, line.detail));
                 *last = Some((line.what, line.detail.clone(), 0));
             }
         }

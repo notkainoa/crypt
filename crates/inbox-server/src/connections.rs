@@ -261,7 +261,7 @@ pub fn raise_files() -> u64 {
         if now.current.is_some_and(|current| current < wanted)
             && let Err(error) = setrlimit(Resource::Nofile, Rlimit { current: Some(wanted), maximum: now.maximum })
         {
-            eprintln!("inbox: the open files limit could not be raised: {error}");
+            crate::say!("inbox: the open files limit could not be raised: {error}");
         }
         getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX)
     }

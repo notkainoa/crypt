@@ -764,6 +764,22 @@ pub(crate) fn log_panics() {
     crash::install_quiet(format!("{} service", version()));
 }
 
+/// Shows the folder that reports of what failed are in.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn show_reports() {
+    let Some(folder) = crash::folder().filter(|_| rune::tooling::headless_run().is_none()) else { return };
+    #[cfg(target_os = "macos")]
+    let _shown = std::process::Command::new("/usr/bin/open").arg(&folder).status();
+    #[cfg(not(target_os = "macos"))]
+    inbox_platform::open_file(&folder);
+}
+
+/// For the service's keeper: writes down that a fault ended the service.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn service_ended(version: &str, profile: &std::path::Path, ends: &inbox_server::keeper::Ends) {
+    crash::service_ended(version, profile, ends);
+}
+
 pub(crate) fn version() -> String {
     inbox_platform::build_version(env!("CARGO_PKG_VERSION"), env!("INBOX_STAMP_BUILD"), env!("INBOX_STAMP_COMMIT"))
 }

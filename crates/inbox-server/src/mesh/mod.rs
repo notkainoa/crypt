@@ -199,7 +199,7 @@ impl Core {
         if let State::Off(off) = &state
             && *off != Off::Unsupported
         {
-            eprintln!("inbox: no other servers here ({})", off.word());
+            crate::say!("inbox: no other servers here ({})", off.word());
         }
         Arc::new(Core {
             profile: profile.to_owned(),
@@ -522,7 +522,7 @@ impl Core {
         let changed = merged.is_some();
         if let Some((gone, restored)) = merged {
             if restored && let Some(engine) = self.engine() {
-                eprintln!("inbox: this profile is older than the other Macs know it: nothing that was due goes out by itself");
+                crate::say!("inbox: this profile is older than the other Macs know it: nothing that was due goes out by itself");
                 engine.restored();
             }
             self.after_change(gone);

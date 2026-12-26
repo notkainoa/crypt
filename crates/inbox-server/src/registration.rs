@@ -40,6 +40,9 @@ pub struct Registration {
     pub pid: u32,
     /// A local client's bearer secret: 43 base64url characters of 32 random bytes.
     pub secret: String,
+    /// The process that started it and starts it again after a fault (`keeper`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeper: Option<u32>,
 }
 
 impl std::fmt::Debug for Registration {
@@ -90,6 +93,7 @@ pub fn register(profile: &Path, version: &str, url: &str) -> io::Result<Registra
         url: url.to_owned(),
         pid: std::process::id(),
         secret: URL_SAFE_NO_PAD.encode(secret),
+        keeper: std::env::var(crate::keeper::KEPT_BY).ok().and_then(|pid| pid.parse().ok()),
     };
     let json = serde_json::to_vec(&registration).map_err(io::Error::other)?;
     let path = profile.join(FILE);
@@ -174,6 +178,11 @@ fn process(registration: &Registration) -> Option<rustix::process::Pid> {
 #[cfg(windows)]
 fn process(registration: &Registration) -> Option<u32> {
     inbox_platform::process_alive(registration.pid).then_some(registration.pid)
+}
+
+/// Whether the service with this process id got as far as to register, whether or not it still runs.
+pub(crate) fn is_of(profile: &Path, pid: u32) -> bool {
+    matches!(read_file(profile), Ok(Some(registration)) if registration.pid == pid)
 }
 
 /// What the registration file says, None when there is none or it is not one (or others could read
@@ -275,6 +284,15 @@ pub fn find(profile: &Path, version: &str, protocol: u32) -> Found {
 /// accepting; a service that is already gone counts as stopped. One that is hung, and so doesn't
 /// hear that it should, is ended when it runs `exe` (the program whose service it is).
 pub fn stop(profile: &Path, registration: &Registration, exe: Option<&Path>) -> io::Result<()> {
+    crate::keeper::let_go(profile, Some(registration.pid));
+    let stopped = stop_service(profile, registration, exe);
+    if stopped.is_err() {
+        crate::keeper::keep_on(profile);
+    }
+    stopped
+}
+
+fn stop_service(profile: &Path, registration: &Registration, exe: Option<&Path>) -> io::Result<()> {
     let address = address(&registration.url).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the registration's URL is not loopback"))?;
     let asked = request(address, &registration.secret, "POST", "/api/service/stop");
     let sent = !matches!(&asked, Sent::Unsent);
@@ -326,7 +344,7 @@ fn end(profile: &Path, registration: &Registration, exe: &Path) -> bool {
             // One that heard the first may have taken its registration away already.
             let its_own = read_file(profile).is_ok_and(|current| current.is_none_or(|current| current.id == registration.id));
             let Some(pid) = process(registration).filter(|_| its_own && runs(registration.pid, exe)) else { return false };
-            eprintln!("inbox: the service (process {}) is hung: {}", registration.pid, if signal == Signal::TERM { "told to end" } else { "ended" });
+            crate::say!("inbox: the service (process {}) is hung: {}", registration.pid, if signal == Signal::TERM { "told to end" } else { "ended" });
             if kill_process(pid, signal).is_err() {
                 return false;
             }
@@ -353,7 +371,7 @@ fn end(profile: &Path, registration: &Registration, exe: &Path) -> bool {
         if !(its_own && runs(registration.pid, exe)) {
             return false;
         }
-        eprintln!("inbox: the service (process {}) is hung: ended", registration.pid);
+        crate::say!("inbox: the service (process {}) is hung: ended", registration.pid);
         if !inbox_platform::terminate_process(registration.pid) {
             return false;
         }
@@ -436,6 +454,8 @@ fn spawn(exe: &Path, profile: &Path, args: &[OsString]) -> io::Result<std::proce
     let stderr = file;
     let mut command = std::process::Command::new(exe);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
+    // (The app may itself have been opened by a service that has a keeper.)
+    command.env_remove(crate::keeper::KEPT_BY);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -450,7 +470,7 @@ fn spawn(exe: &Path, profile: &Path, args: &[OsString]) -> io::Result<std::proce
 /// another version is stopped first, as is one that holds the profile and hasn't answered for a
 /// while, and `limit` bounds the whole wait but for that. A service that says it can't open the
 /// profile ends the wait at once; one that found the last service still letting the profile go is
-/// started again.
+/// started again. Where a keeper waits to start one, it's asked to do so now.
 pub fn ensure(exe: &Path, profile: &Path, version: &str, protocol: u32, args: &[OsString], limit: Duration) -> Result<Registration, EnsureError> {
     let mut deadline = Instant::now() + limit;
     let mut child: Option<std::process::Child> = None;
@@ -462,7 +482,7 @@ pub fn ensure(exe: &Path, profile: &Path, version: &str, protocol: u32, args: &[
             Found::Running(registration) => {
                 // One started while that one was slow to answer waits for the profile: it would take
                 // it once that one is stopped.
-                if let Some(child) = child.as_mut().filter(|child| child.id() != registration.pid) {
+                if let Some(child) = child.as_mut().filter(|child| child.id() != registration.pid && Some(child.id()) != registration.keeper) {
                     let _ended = child.kill();
                 }
                 reap(child);
@@ -494,6 +514,13 @@ pub fn ensure(exe: &Path, profile: &Path, version: &str, protocol: u32, args: &[
             }
             Some(Ok(None)) => {}
             Some(Err(error)) => return Err(EnsureError::Spawn(error)),
+            None if Instant::now() >= again && crate::keeper::is_there(profile) => {
+                // (After many ends in a row it isn't to be hurried.)
+                if crate::keeper::ends(profile).is_none_or(|ends| ends.count < crate::keeper::MANY || ends.version != version) {
+                    crate::keeper::hurry(profile, version, exe);
+                }
+                again = Instant::now() + Duration::from_secs(1);
+            }
             None if Instant::now() >= again => child = Some(spawn(exe, profile, args).map_err(EnsureError::Spawn)?),
             None => {}
         }
@@ -501,7 +528,8 @@ pub fn ensure(exe: &Path, profile: &Path, version: &str, protocol: u32, args: &[
             reap(child);
             return Err(EnsureError::Timeout);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        // (A keeper that waits starts its service in its own time.)
+        std::thread::sleep(Duration::from_millis(if child.is_none() && crate::keeper::is_there(profile) { 250 } else { 20 }));
     }
 }
 

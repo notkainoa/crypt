@@ -483,7 +483,7 @@ pub async fn join(core: &Arc<Core>, served: &Served, request: &JoinRequest) -> R
         if !unsent(served, account).await
             && let Err(fault) = local(served, inbox_api::Command::Remove(account.clone())).await
         {
-            eprintln!("inbox: an account that was to be the other Mac's stays: {fault}");
+            crate::say!("inbox: an account that was to be the other Mac's stays: {fault}");
         }
     }
     core.say_facts();
