@@ -555,6 +555,14 @@ struct LlmTriageItem {
     reader_actions: Vec<LlmReaderActionSpec>,
 }
 
+impl LlmTriageItem {
+    /// All of it that a person may read.
+    fn sentences(&self) -> impl Iterator<Item = &str> {
+        let some = [&self.why, &self.short].into_iter().flatten().chain(self.reader_actions.iter().filter_map(|a| a.label.as_ref()));
+        some.chain(&self.bullets).chain(self.facts.values()).chain(&self.open_questions).chain(&self.settled).map(String::as_str)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct LlmActionSpec {
     kind: String,
@@ -985,7 +993,9 @@ fn run_recursive<'a>(
             let one_based = idx + 1;
             let matched = parsed
                 .iter()
-                .find(|r| item_id_index(&r.id) == Some(one_based));
+                .find(|r| item_id_index(&r.id) == Some(one_based))
+                // One that repeats what went along with the mail is no answer: the rules' stays.
+                .filter(|r| !r.sentences().any(|s| super::clean::is_ours(s, &nonce)));
             let record = match matched {
                 Some(llm) => verify_llm_item(item, llm, &resp.model, now_ms),
                 None => item.heuristic.record.clone(),

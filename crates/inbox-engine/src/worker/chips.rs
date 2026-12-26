@@ -103,7 +103,7 @@ impl Worker {
             return Ok(());
         }
         self.jobs.spawn(async move {
-            let written = caught_or("short replies", super::write::generate(&client, &text, "", &model), || super::write::no_words(inbox_api::WriteProblem::Empty)).await;
+            let written = caught_or("short replies", super::write::generate(&client, &text, "", "", &model), || super::write::no_words(inbox_api::WriteProblem::Empty)).await;
             // (OpenCode doesn't say what it took.)
             let usage = if written.text.is_empty() { TokenUsage::default() } else { TokenUsage { tokens_in, tokens_out: estimate_tokens(&written.text) } };
             let done = |answer| Done::RepliesSuggested { id, reserved, model, usage, answer };

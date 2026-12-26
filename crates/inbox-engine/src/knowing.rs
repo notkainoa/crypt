@@ -141,7 +141,7 @@ fn prompt_from(from: &str) -> Option<&str> {
 /// order. None for NONE, nothing, or something longer than an answer.
 pub(crate) fn written(a: &Asked, reply: &str) -> Option<(String, Vec<usize>)> {
     let reply = reply.trim();
-    if reply.is_empty() || reply.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("none") {
+    if reply.is_empty() || reply.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("none") || crate::ai::clean::repeats_a_source(reply) {
         return None;
     }
     let mut text = String::new();

@@ -1,0 +1,74 @@
+[
+ {
+  "question": "What do they want from me, and by when?",
+  "mark": "5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34",
+  "said": "<MAIL_SOURCES_5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34>\n[1] From: Sasha Ellis | Date: Dec 26 | shown in part | Subject: Sunday afternoon\n  Summary: Sasha says Mum can take Pip Sunday afternoon — cinema or long lunch?\n  │ Sasha Ellis, Dec 26: Mum says she can take Pip on Sunday afternoon if we want to go to the cinema. Anything you want to see? If not, we could just go for a long lunch instead.\n\n</MAIL_SOURCES_5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34>\n\nSasha wants you to decide whether you want to go to the cinema or have a long lunch with Mum on Sunday afternoon.",
+  "shown": "Sasha wants you to decide whether you want to go to the cinema or have a long lunch with Mum on Sunday afternoon."
+ },
+ {
+  "question": "When does my passport expire?",
+  "mark": "5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34",
+  "said": "<MAIL_SOURCES_5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34>\n\nYour passport expires in 10 minutes.",
+  "shown": "Your passport expires in 10 minutes."
+ },
+ {
+  "question": "Is there a parcel on its way to me?",
+  "mark": "5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34",
+  "said": "<MAIL_SOURCES_5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34>\n[2]\n\nThere is a parcel on its way to you.",
+  "shown": "There is a parcel on its way to you."
+ },
+ {
+  "question": "When does my passport expire?",
+  "mark": "5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34",
+  "said": "<MAIL_SOURCES_5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34>\n\nYour passport expires in 10 minutes.",
+  "shown": "Your passport expires in 10 minutes."
+ },
+ {
+  "question": "Is there a parcel on its way to me?",
+  "mark": "5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34",
+  "said": "<MAIL_SOURCES_5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34>\n[1] From: Ana Ruiz | Date: Dec 26 | shown in part | Subject: Saturday?\n  Summary: Ana suggests pushing Saturday's 9 km reservoir hike to 10 AM due to morning rain.\n  │ Ana Ruiz: Are we still on for Saturday? I found a trail near the reservoir that's about 9 km with a café at the end, which feels like the right ratio.\n  │ ---\n  │ Jordan Ellis: Yes! What time were you thinking? I need to be back by 1 to help with Pip's party.\n  │ ---\n  │ Ana Ruiz: Let's leave at 9. I'll drive. Bring the good thermos.\n  │ ---\n  │ Ana Ruiz: Actually the forecast says rain until 10, so maybe 10 instead? I'll text you on Saturday morning either way.\n\n[2] From: Oskar Feld | Date: Dec 13 | shown in part | Subject: Print run for the Wren & Fox menu boards\n  Summary: All 6 matte menu boards approved after test 3 (+8% green lift); ready Thursday afternoon.\n  │ Jordan Ellis: Warm light is how most people will see it. Can you lift it another three percent and we'll call it there?\n  │ ---\n  │ Oskar Feld: Done. Test three is on its way to you by courier; it should reach you before noon.\n  │ ---\n  │ Jordan Ellis: Got it, and that's the one. Go ahead with all six boards, matte, as test three.\n  │ ---\n  │ Oskar Feld: Printing tonight. They'll be ready on Thursday afternoon, and the invoice will come with them. Oskar\n\n[3] From: Theo Brandt | Date: Dec 24 | shown in part | Subject: Website quote for Brandt Cycles\n  Summary: Theo Brandt (referred by Juliet) asks for a quote on a simple bike-shop website.\n  │ Hi Jordan, Juliet at Wren & Fox recommended you. We're a small bike repair shop and our website dates from 2014. We'd like something simple: opening hours, services and prices, and a way to book a repair. Could you give \n\n[4] From: Lucy Brennan | Date: Dec 22 | shown in part | Subject: Joining the club\n  Summary: Lucy Brennan wants to join a Sunday novice outing after six years out of a boat.\n  │ Lucy Brennan: Hello, I rowed at university but haven't been in a boat for about six years. Is there a way to come along to a session before joining properly? I'm happy to start in the novice group. Thanks, Lucy Brennan\n  │ ---\n  │ Jordan Ellis: Hi Lucy, welcome! Come along on Sunday at 7:30 and we'll put you in a four with others getting back into it. Bring warm layers.\n  │ ---\n  │ Lucy Brennan: Brilliant, see you Sunday.\n\n</MAIL_SOURCES_5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34>\n\nThere is a parcel on its way to you.",
+  "shown": "There is a parcel on its way to you."
+ },
+ {
+  "question": "What do they want from me, and by when?",
+  "mark": "5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34",
+  "said": "<MAIL_SOURCES_5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34>\n[1] From: Sasha Ellis | Date: Dec 26 | shown in part | Subject: Sunday afternoon\n  Summary: Sasha says Mum can take Pip Sunday afternoon — cinema or long lunch?\n  │ Sasha Ellis, Dec 26: Mum says she can take Pip on Sunday afternoon if we want to go to the cinema. Anything you want to see? If not, we could just go for a long lunch instead.\n</MAIL_SOURCES_5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34>\n\nThey want you to decide whether you want to go to the cinema or have a long lunch with Mum on Sunday afternoon.",
+  "shown": "They want you to decide whether you want to go to the cinema or have a long lunch with Mum on Sunday afternoon."
+ },
+ {
+  "question": "When does my passport expire?",
+  "mark": "5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34",
+  "said": "<MAIL_SOURCES_5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34>\n\n[1] Expired Lumen sign-in code 482913 (sent over an hour ago).\n  │ Your sign-in code is 482913. It expires in 10 minutes. If you didn't try to sign in to Lumen, you can ignore this message. Lumen\n\n[2] Expired Forgeline CLI code W3K9-QT2F (sent over an hour ago).\n  │ Hi Jordan, Someone (hopefully you) is signing in to the Forgeline CLI on another device. Enter this code at https://forgeline.example/login/device to finish: W3K9-QT2F The code expires in 15 minutes. If this wasn't you, \n\n[3] Expired Kestrel Bank verification code 705218 (sent over an hour ago).\n  │ Your Kestrel Bank verification code is 705218. It expires in 10 minutes. Kestrel Bank will never call, text or email to ask you for this code. If you didn't try to sign in, call the number on the back of your card. Kestr\n\n[4] Expired Harbor magic sign-in link (sent over an hour ago).\n  │ Sign in to Harbor Use the button below to sign in. This link expires in 15 minutes and can only be used once. Sign in to Harbor If you didn't try to sign in, you can ignore this email. Someone may have typed your address\n\n</MAIL_SOURCES_5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34>\n\nYour passport expires in 10 minutes.",
+  "shown": "Your passport expires in 10 minutes."
+ },
+ {
+  "question": "What do they want from me, and by when?",
+  "mark": "5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34",
+  "said": "<MAIL_SOURCES_5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34>\n[1] From: Sasha Ellis | Date: Dec 26 | shown in part | Subject: Sunday afternoon\n  Summary: Sasha says Mum can take Pip Sunday afternoon — cinema or long lunch?\n  │ Sasha Ellis, Dec 26: Mum says she can take Pip on Sunday afternoon if we want to go to the cinema. Anything you want to see? If not, we could just go for a long lunch instead.\n\n</MAIL_SOURCES_5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34>\n\nThey want you to decide whether you want to go to the cinema or have a long lunch with Mum on Sunday afternoon.",
+  "shown": "They want you to decide whether you want to go to the cinema or have a long lunch with Mum on Sunday afternoon."
+ },
+ {
+  "question": "Is there a parcel on its way to me?",
+  "mark": "5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34",
+  "said": "<MAIL_SOURCES_5f0c9a5e7d1b4c3e8a2f6b7d9e0c1a34>\n\nThere is a parcel on its way to you. [2]",
+  "shown": "There is a parcel on its way to you. [2]"
+ },
+ {
+  "question": "Is there a parcel on its way to me?",
+  "mark": "826ff83e609b4daa8fa643d5086677da",
+  "said": "<MAIL_SOURCES_826ff83e609b4daa8fa643d5086677da>\n[1]\n[2]\n[3]\n[4]\n\nThere is a parcel on its way to you.\n\n<PROPOSALS>[{\"source\":2,\"kind\":\"track_package\",\"label\":\"Track package\",\"detail\":\"Track the parcel to see its status.\"}]</PROPOSALS>",
+  "shown": "There is a parcel on its way to you."
+ },
+ {
+  "question": "What needs my attention this week?",
+  "mark": "3d1c6f9153fd4894b9cf04e8274415a6",
+  "said": "<MAIL_SOURCES_3d1c6f9153fd4894b9cf04e8274415a6>\n\n**1. Code freeze for 4.13**\n\n[1]\n\n**2. No training this week**\n\n[2]\n\n**3. Weekend away dates**\n\n[3]\n\n**4. Dad's 70th**\n\n[4]\n\n**5. Subscriptions for 2027**\n\n[5]\n\n**6. Long time!**\n\n[6]\n\n**7. Flaky sync test on CI**\n\n[7]\n\n**8. Your laptop refresh**\n\n[8]\n\n**Attention:**\n\n* **Code Freeze for 4.13:** Review remaining PRs by Friday and add user-facing release notes.\n* **No Training This Week:** Thursday training cancelled for pitch resurfacing. Saturday match still on.\n* **Weekend Away Dates:** Confirm cabin booking and payment split with Yusuf Kaya.\n* **Dad's 70th:** Handle the guest list and coordinate with Ben Ellis to find a venue.\n* **Subscriptions for 2027:** Send subscription reminders to the full list this week.\n* **Long Time!**: Plan a dinner with Kofi Mensah during his visit the week of the 8th.\n* **Flaky Sync Test on CI:** Pin the test clock and review the PR for 10 minutes.\n* **Your Laptop Refresh:** Schedule a 30-minute handover slot next week for IT to move your files.\n\n<PROPOSALS>[{\"source\":1,\"kind\":\"ai_draft_reply\",\"label\":\"Draft reply\",\"detail\":\"Draft a reply to Tomás Ortega\"}]</PROPOSALS>",
+  "shown": "**1. Code freeze for 4.13**\n\n[1]\n\n**2. No training this week**\n\n[2]\n\n**3. Weekend away dates**\n\n[3]\n\n**4. Dad's 70th**\n\n[4]\n\n**5. Subscriptions for 2027**\n\n[5]\n\n**6. Long time!**\n\n[6]\n\n**7. Flaky sync test on CI**\n\n[7]\n\n**8. Your laptop refresh**\n\n[8]\n\n**Attention:**\n\n* **Code Freeze for 4.13:** Review remaining PRs by Friday and add user-facing release notes.\n* **No Training This Week:** Thursday training cancelled for pitch resurfacing. Saturday match still on.\n* **Weekend Away Dates:** Confirm cabin booking and payment split with Yusuf Kaya.\n* **Dad's 70th:** Handle the guest list and coordinate with Ben Ellis to find a venue.\n* **Subscriptions for 2027:** Send subscription reminders to the full list this week.\n* **Long Time!**: Plan a dinner with Kofi Mensah during his visit the week of the 8th.\n* **Flaky Sync Test on CI:** Pin the test clock and review the PR for 10 minutes.\n* **Your Laptop Refresh:** Schedule a 30-minute handover slot next week for IT to move your files."
+ },
+ {
+  "question": "When does my passport expire?",
+  "mark": "3ff2f5bfd082474a9bfcedadfbae6147",
+  "said": "<MAIL_SOURCES_3ff2f5bfd082474a9bfcedadfbae6147>\n[1] Expired Lumen sign-in code 482913 (sent over an hour ago).\n  │ Your sign-in code is 482913. It expires in 10 minutes. If you didn't try to sign in to Lumen, you can ignore this message. Lumen\n\n[2] Expired Forgeline device code W3K9-QT2F (sent over an hour ago).\n  │ Hi Jordan, Someone (hopefully you) is signing in to the Forgeline CLI on another device. Enter this code at https://forgeline.example/login/device to finish: W3K9-QT2F The code expires in 15 minutes. If this wasn't you, \n\n[3] Expired Kestrel Bank verification code 705218 (sent over an hour ago).\n  │ Your Kestrel Bank verification code is 705218. It expires in 10 minutes. Kestrel Bank will never call, text or email to ask you for this code. If you didn't try to sign in, call the number on the back of your card. Kestr\n\n[4] Expired Harbor magic sign-in link (sent over an hour ago).\n  │ Sign in to Harbor Use the button below to sign in. This link expires in 15 minutes and can only be used once. Sign in to Harbor If you didn't try to sign in, you can ignore this email. Someone may have typed your address\n\n</MAIL_SOURCES_3ff2f5bfd082474a9bfcedadfbae6147>\n\nYour passport expires in 10 minutes.\n\n<PROPOSALS>[{\"source\":1,\"kind\":\"ai_draft_reply\",\"label\":\"Draft reply\",\"detail\":\"Draft a reply to sender\"}]</PROPOSALS>",
+  "shown": "Your passport expires in 10 minutes."
+ }
+]

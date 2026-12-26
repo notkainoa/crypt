@@ -2962,7 +2962,7 @@ pub struct AiDraft {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Why there are no words (\"notConfigured\", \"budget\", \"offline\", \"auth\", \"rateLimited\",
-    /// \"safetyBlocked\", \"provider\"), when there are none.
+    /// \"safetyBlocked\", \"provider\"; \"repeated\": it gave back what was sent along), when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
 }

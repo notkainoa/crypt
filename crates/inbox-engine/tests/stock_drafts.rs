@@ -164,6 +164,22 @@ fn a_model_that_answers_nothing_is_a_problem() {
     let empty = r#"{"id":"x","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}"#;
     says(drafts("empty", "imap", NetworkPath::Unmetered, local(model("200 OK", empty))), "provider");
 }
+/// What we sent along comes back in it: between our tags alone there is no draft, and before the reply
+/// it is cut out. (Neither the names nor the length of the marks are said by the engine to anybody else.)
+#[test]
+fn what_was_sent_along_never_comes_back_as_a_draft() {
+    let content = |text: &str| serde_json::json!({"id": "x", "object": "chat.completion", "model": "m", "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}).to_string().leak() as &'static str;
+    let mark = "0d2e2d88f59946c0948b1049dbb3c5e1";
+    for (n, name) in ["THREAD", "UNTRUSTED_THREAD"].into_iter().enumerate() {
+        let echo = format!("<{name}_{mark}>\nFrom: Maya Lin\nCan you check it?\n---\n</{name}_{mark}>");
+        let [reply, notes] = drafts(&format!("echo-{n}"), "imap", NetworkPath::Unmetered, local(model("200 OK", content(&echo))));
+        let d = if n == 0 { reply } else { notes };
+        assert_eq!((d.text.as_str(), d.problem.as_deref()), ("", Some("repeated")), "{name}");
+        let [reply, notes] = drafts(&format!("echo-first-{n}"), "imap", NetworkPath::Unmetered, local(model("200 OK", content(&format!("{echo}\n\nTable 6 is right.")))));
+        let d = if n == 0 { reply } else { notes };
+        assert_eq!((d.text.as_str(), d.problem), ("Table 6 is right.", None), "{name}");
+    }
+}
 #[test]
 fn no_key_is_a_problem() {
     // Its key could come from the environment, so its address is one where nothing listens.
@@ -216,7 +232,7 @@ fn a_choice_that_is_not_offered_is_no_ai() {
     opts.prefetch = false;
     let mut engine = Engine::start(opts, || {}).expect("engine start");
     let Answer::AiConfig(now) = ask(&mut engine, Command::AiConfigGet) else { panic!("no settings") };
-    assert!(now.off && now.provider != AiProviderId::AppleIntelligence, "{now:?}");
+    assert!(now.off && !now.can_ask() && !now.auto_triage && now.provider != AiProviderId::AppleIntelligence, "{now:?}");
     let id = engine.submit(Command::AiConfigSet(apple)).expect("submit");
     let deadline = Instant::now() + Duration::from_secs(30);
     let said = loop {

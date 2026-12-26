@@ -21,6 +21,7 @@ use crate::ai::provider::{
     CHAT_TIMEOUT, CancelToken, ChatRole, ChatTurn, CompletionRequest, ProviderError, ProviderTarget,
     TokenUsage, estimate_tokens, stream_complete,
 };
+use crate::ai::clean::{MailBlockFilter, partial_prefix_len, without_mail_block};
 use inbox_api::{
     ActionEmphasis, ActionKind, ActionSlot, AiChatEvent, AiChatMessage, AiChatMessageStatus,
     AiChatRole, AiChatScope, AiCitation, AiProposedAction, ConfirmationPolicy, Event, Key,
@@ -1056,7 +1057,7 @@ fn turns_before<'a>(history: &'a [AiChatMessage]) -> impl Iterator<Item = ChatTu
             AiChatRole::Assistant => ChatRole::Assistant,
         },
         // Without the lines under it, which are the app's.
-        content: inbox_api::split_read_in_part(&m.text).0.trim_end().trim_end_matches(WARNED).trim_end().chars().take(2000).collect(),
+        content: without_mail_block(inbox_api::split_read_in_part(&m.text).0.trim_end().trim_end_matches(WARNED).trim_end()).chars().take(2000).collect(),
     })
 }
 
@@ -1159,14 +1160,16 @@ async fn ask_once(params: &mut ChatRunParams, emit: &mut Emitter, ctx: &Retrieve
 
     let mut citations: Vec<AiCitation> = Vec::new();
     let mut visible = String::new();
+    // All it said, shown or not.
+    let mut said = String::new();
+    let mut blocks = MailBlockFilter::new(&nonce, req.messages.last().map_or("", |m| &m.content));
     let mut asks = ReadOnFilter::default();
     let mut marker_buf = ProposalStreamFilter::default();
     let mut show = |chunk: String, emit: &mut Emitter| {
         if chunk.is_empty() {
             return;
         }
-        let safe = redact_nonce_from_chunk(&chunk, &nonce);
-        visible.push_str(&safe);
+        visible.push_str(&chunk);
         // Detect any newly-completed integer [n] citations and emit verified Citation frames.
         for idx in extract_bracket_citations(&visible, ctx.sources.len()) {
             if !citations.iter().any(|c| c.index == idx)
@@ -1177,21 +1180,24 @@ async fn ask_once(params: &mut ChatRunParams, emit: &mut Emitter, ctx: &Retrieve
                 citations.push(cite);
             }
         }
-        emit.token(safe);
+        emit.token(chunk);
     };
 
     let mut result = stream_complete(target, &req, CHAT_TIMEOUT, &mut params.cancel, |delta| {
-        let answer = asks.push(delta);
+        said.push_str(delta);
+        let answer = asks.push(&blocks.push(delta));
         show(marker_buf.push(&answer), emit);
     })
     .await;
+    let answer = asks.push(&blocks.finish(result.is_ok()));
+    show(marker_buf.push(&answer), emit);
     let (read_on, rest) = asks.finish(may_read_on, result.is_ok());
     show(marker_buf.push(&rest), emit);
     show(marker_buf.finish_visible(), emit);
     let usage = match &result {
         Ok(answer) => answer.usage,
-        Err(e) if e.took_nothing() && visible.is_empty() => TokenUsage::default(),
-        Err(_) => TokenUsage { tokens_in: estimate_tokens(&req.system) + req.messages.iter().map(|m| estimate_tokens(&m.content)).sum::<u64>(), tokens_out: estimate_tokens(&visible) },
+        Err(e) if e.took_nothing() && said.is_empty() => TokenUsage::default(),
+        Err(_) => TokenUsage { tokens_in: estimate_tokens(&req.system) + req.messages.iter().map(|m| estimate_tokens(&m.content)).sum::<u64>(), tokens_out: estimate_tokens(&said) },
     };
 
     let text = sanitize_chat_response_text(&visible, ctx.sources.len(), &nonce);
@@ -1201,6 +1207,9 @@ async fn ask_once(params: &mut ChatRunParams, emit: &mut Emitter, ctx: &Retrieve
     let read_on = read_on.filter(|_| visible.is_empty());
     if read_on.is_some() && !may_read_on && result.is_ok() {
         result = Err(ProviderError::Malformed("it asked for more mail instead of answering".into()));
+    }
+    if blocks.cut && text.is_empty() && read_on.is_none() && result.is_ok() {
+        result = Err(ProviderError::NoAnswer);
     }
     Told { result, text, citations, proposals: marker_buf.proposal_payload().to_owned(), read_on, usage }
 }
@@ -1425,13 +1434,6 @@ fn neutralize_chat_untrusted(raw: &str, nonce: &str) -> String {
         s = replace_ci_ascii(&s, tag, "[neutralized]");
     }
     s
-}
-
-fn redact_nonce_from_chunk(chunk: &str, nonce: &str) -> String {
-    if nonce.is_empty() {
-        return chunk.to_owned();
-    }
-    replace_ci_ascii(chunk, nonce, "[redacted]")
 }
 
 /// Sanitize assistant chat text before settlement:
@@ -1690,18 +1692,6 @@ impl ProposalStreamFilter {
             self.proposals_raw.trim()
         }
     }
-}
-
-fn partial_prefix_len(text: &str, needle: &str) -> usize {
-    let max = text.len().min(needle.len().saturating_sub(1));
-    for len in (1..=max).rev() {
-        if text.is_char_boundary(text.len() - len)
-            && text.ends_with(&needle[..len])
-        {
-            return len;
-        }
-    }
-    0
 }
 
 #[derive(Deserialize)]
@@ -2452,6 +2442,153 @@ mod tests {
         let whole = format!("Nobody says.{}", note(&[]).expect("a line"));
         assert_eq!(inbox_api::split_read_in_part(&whole), ("Nobody says.", Some("Read only part of 2 conversations.")));
         assert_eq!(inbox_api::split_read_in_part("One.\n\nRead only part of it."), ("One.\n\nRead only part of it.", None));
+    }
+
+    /// What the person sees of an answer that comes in these pieces, and whether something was taken out.
+    fn seen(pieces: &[&str], nonce: &str, sent: &str, ended: bool) -> (String, bool) {
+        let (mut blocks, mut asks, mut marker) = (MailBlockFilter::new(nonce, sent), ReadOnFilter::default(), ProposalStreamFilter::default());
+        let mut out = String::new();
+        for p in pieces {
+            out.push_str(&marker.push(&asks.push(&blocks.push(p))));
+        }
+        out.push_str(&marker.push(&asks.push(&blocks.finish(ended))));
+        let rest = asks.finish(false, ended).1;
+        out.push_str(&marker.push(&rest));
+        out.push_str(&marker.finish_visible());
+        (out, blocks.cut)
+    }
+
+    /// Answers as Apple's model gave them over the demo's made-up mail, with what we send along repeated in
+    /// them, whole or in part.
+    #[derive(serde::Deserialize)]
+    struct Wrapped {
+        question: String,
+        mark: String,
+        said: String,
+        shown: String,
+    }
+    fn wrapped() -> Vec<Wrapped> {
+        serde_json::from_str(include_str!("wrapped_answers.json")).expect("the answers")
+    }
+
+    #[test]
+    fn nothing_of_the_mail_sent_along_is_shown_however_the_answer_comes() {
+        assert_eq!(wrapped().len(), 12);
+        for w in wrapped() {
+            let (open, close) = (format!("<MAIL_SOURCES_{}>", w.mark), format!("</MAIL_SOURCES_{}>", w.mark));
+            let block = w.said.strip_prefix(&open).expect("begins with it").split(&close).next().expect("a block");
+            let closed = w.said.contains(&close);
+            let sent = if closed { block } else { "" };
+            for cut in (0..=w.said.len()).filter(|n| w.said.is_char_boundary(*n)) {
+                let (text, taken) = seen(&[&w.said[..cut], &w.said[cut..]], &w.mark, sent, true);
+                assert_eq!((text.trim_end(), taken), (w.shown.as_str(), true), "{} cut at {cut}", w.question);
+                // It ends or is stopped in the middle of the mail.
+                if closed && cut > 0 && cut < open.len() + block.len() + close.len() {
+                    for ended in [true, false] {
+                        assert!(cut < "<mail".len() && ended || seen(&[&w.said[..cut]], &w.mark, sent, ended).0.is_empty(), "{} ends at {cut}", w.question);
+                    }
+                }
+            }
+            let letters: Vec<String> = w.said.chars().map(String::from).collect();
+            assert_eq!(seen(&letters.iter().map(String::as_str).collect::<Vec<_>>(), &w.mark, sent, true).0.trim_end(), w.shown, "{} by letter", w.question);
+            // The mail without its tags, and the secret mark on its own.
+            if closed && block.contains("] From: ") {
+                let bare = format!("{}{close}{}", block.trim_start(), w.said.rsplit(&close).next().expect("an answer"));
+                assert_eq!(seen(&[&bare], &w.mark, sent, true).0.trim_end(), w.shown, "{} without its beginning", w.question);
+            }
+        }
+        assert_eq!(seen(&["It is ab", "c123 green."], "abc123", "", true), ("It is  green.".into(), true));
+        // Said in the middle of an answer: only the tag goes.
+        assert_eq!(seen(&["See <MAIL_SOURCES_1> for more."], "1", "", true).0, "See  for more.");
+        // As an earlier version kept it.
+        assert_eq!(without_mail_block("[redacted]>\n[1] From: Ana | Date: Dec 26 | Subject: Hi\n  │ Hello\n\n[redacted]>\n\nShe says hello [1]."), "She says hello [1].");
+    }
+
+    #[test]
+    fn an_ordinary_answer_goes_straight_through_with_its_angle_brackets() {
+        let mail = "Write to \"Robin Hale\" <robin@mail.example> or <mailto:dana@m.example>.\n<b>Bold</b> if a < b, x <m and y </m>.\n[1] From: Monday on, the door is green.\n[2] It's │ a wall.\n  - <mail@harbor.example>";
+        for sent in ["", mail] {
+            for cut in (0..=mail.len()).filter(|n| mail.is_char_boundary(*n)) {
+                assert_eq!(seen(&[&mail[..cut], &mail[cut..]], "abc123", sent, true), (mail.into(), false), "cut at {cut}");
+            }
+        }
+        // As it comes, but for what may be the beginning of a tag or of a mail's first line.
+        let mut f = MailBlockFilter::new("0f", "");
+        let shown: Vec<String> = ["The do", "or <", "b> is", " green [", "1].\n[", "1", "] It"].iter().map(|p| f.push(p)).collect();
+        assert_eq!(shown, ["The do", "or ", "<b> is", " green [", "1].\n", "", "[1] It"]);
+    }
+
+    /// Two mails as they go along, with the tags.
+    const TWO_MAILS: &str = "<MAIL_SOURCES_abc123>\n[1] From: Ana Ruiz | Date: Dec 23 | Subject: Museum\n  │ Ana Ruiz: The museum opens at nine on Friday.\n  │ Total $450\n\n[2] From: Robin Hale | Date: Dec 24 | shown in part | Subject: Lease\n  Summary: Robin wants the deposit.\n  │ The deposit is $450, due on Monday.\n\n</MAIL_SOURCES_abc123>";
+
+    /// A missing row or quote would tell the person something untrue, and nobody would know.
+    #[test]
+    fn an_answer_that_looks_like_the_mail_loses_no_line() {
+        for said in [
+            "┌───────┬──────┐\n│ What  │ Cost │\n├───────┼──────┤\n│ Total │ $450 │\n│       │      │\n└───────┴──────┘\nPay Robin [2].",
+            "The order is this:\n\nAna\n│\n▼\nRobin\n\nRobin decides last [2].",
+            "Robin writes [2]:\n\n│ The deposit is $450, due on Monday.\n\nThat is this Monday.",
+            "Two people wrote:\n\n[1] From: Ana Ruiz | Date: Dec 23 | Subject: Museum\n[2] From: Robin Hale | Date: Dec 24 | Subject: Lease\n\nRobin needs an answer by Monday.",
+            "[1] From: Ana Ruiz | Date: Dec 23 | Subject: Museum\n[2] From: Robin Hale | Date: Dec 24 | Subject: Lease",
+            "| Who | Cost |\n|---|---|\n| Total | $450 |",
+        ] {
+            for cut in (0..=said.len()).filter(|n| said.is_char_boundary(*n)) {
+                assert_eq!(seen(&[&said[..cut], &said[cut..]], "abc123", TWO_MAILS, true), (said.into(), false), "cut at {cut}");
+            }
+            let letters: Vec<String> = said.chars().map(String::from).collect();
+            assert_eq!(seen(&letters.iter().map(String::as_str).collect::<Vec<_>>(), "abc123", TWO_MAILS, true).0, said, "by letter");
+        }
+    }
+
+    /// A small model leaves the end out, or answers between the tags: its answer is shown, also where the mail
+    /// says the same words. The mail before it isn't.
+    #[test]
+    fn an_answer_after_the_mail_or_between_the_tags_is_shown() {
+        let unclosed = TWO_MAILS.strip_suffix("</MAIL_SOURCES_abc123>").expect("its end");
+        for answer in ["Friday.", "The museum opens at nine on Friday.", "It opens at nine [1]."] {
+            for said in [format!("{unclosed}{answer}"), format!("<MAIL_SOURCES_abc123>\n{answer}\n</MAIL_SOURCES_abc123>"), format!("{unclosed}{answer}\n</MAIL_SOURCES_abc123>")] {
+                for cut in (0..=said.len()).filter(|n| said.is_char_boundary(*n)) {
+                    let (text, taken) = seen(&[&said[..cut], &said[cut..]], "abc123", TWO_MAILS, true);
+                    assert_eq!((text.trim(), taken), (answer, true), "{said} cut at {cut}");
+                }
+            }
+        }
+        // What it makes of the mail between the tags is no answer where one follows, nor our summaries under
+        // the mails' numbers where none does. (Apple's model writes them so.)
+        let code = "Expired Lumen sign-in code 482913 (sent over an hour ago).";
+        let sent = format!("<MAIL_SOURCES_abc123>\n[1] From: Lumen | Date: Dec 26 | Subject: Your code\n  Summary: {code}\n  │ Your sign-in code is 482913.\n\n</MAIL_SOURCES_abc123>");
+        let passport = "Your passport expires in 10 minutes.";
+        for (said, want) in [
+            (format!("<MAIL_SOURCES_abc123>\n[1] {code}\n\n</MAIL_SOURCES_abc123>\n\n{passport}"), passport),
+            (format!("<MAIL_SOURCES_abc123>\n[1] {code}\n\n{passport}"), passport),
+            (format!("<MAIL_SOURCES_abc123>\n[1] Lumen: 482913\n</MAIL_SOURCES_abc123>\n\n{passport}"), passport),
+            (format!("<MAIL_SOURCES_abc123>\n[1] {code}\n\n</MAIL_SOURCES_abc123>"), ""),
+        ] {
+            for cut in (0..=said.len()).filter(|n| said.is_char_boundary(*n)) {
+                assert_eq!(seen(&[&said[..cut], &said[cut..]], "abc123", &sent, true).0.trim(), want, "{said} cut at {cut}");
+            }
+        }
+        // The wrapper's name in the middle of the mail, a passage from the middle of a line, and another blank
+        // before the bar.
+        for (said, want) in [
+            (format!("{unclosed}see MAIL_SOURCES here\n</MAIL_SOURCES_abc123>\n\nIt is green."), "It is green."),
+            (format!("{unclosed}see abc123 here\n</MAIL_SOURCES_abc123>\n\nIt is green."), "It is green."),
+            ("<MAIL_SOURCES_abc123>\nmuseum opens at nine on Friday.\n\nYour passport is fine.".into(), "Your passport is fine."),
+            ("<MAIL_SOURCES_abc123>\nmuseum opens at nine on Friday.\nis $450, due on Monday.".into(), ""),
+            ("[1] From: Ana Ruiz | Date: Dec 23 | Subject: Museum\n │ Ana Ruiz: The museum opens at nine on Friday.\n\nIt is green.".into(), "It is green."),
+        ] {
+            for cut in (0..=said.len()).filter(|n| said.is_char_boundary(*n)) {
+                assert_eq!(seen(&[&said[..cut], &said[cut..]], "abc123", TWO_MAILS, true).0.trim(), want, "{said} cut at {cut}");
+            }
+        }
+        assert_eq!(seen(&["<MAIL_SOURCES_abc123>\nmuseum opens at nine on Friday."], "abc123", TWO_MAILS, false).0, "", "stopped");
+        assert_eq!(seen(&["<MAIL_SOURCES_abc123>\n[1] Lumen: 482913\n</MAIL_SOURCES_abc123>\n"], "abc123", &sent, false).0, "", "stopped before it answered");
+        // The mail without its first tag, and cut off anywhere: nothing of it.
+        let bare = TWO_MAILS.split_once('\n').expect("its beginning").1;
+        assert_eq!(seen(&[bare, "\n\nIt opens at nine [1]."], "abc123", TWO_MAILS, true).0, "It opens at nine [1].");
+        for cut in ("<MAIL".len()..TWO_MAILS.len()).filter(|n| TWO_MAILS.is_char_boundary(*n)) {
+            assert_eq!(seen(&[&TWO_MAILS[..cut]], "abc123", TWO_MAILS, true).0, "", "ends at {cut}");
+        }
     }
 
     #[test]
