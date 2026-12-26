@@ -345,6 +345,12 @@ pub struct Form {
     /// "Other ways to connect" was pressed on the address step: the next step opens with its ways
     /// shown, and Google's or Microsoft's sign-in isn't opened by itself.
     pub ways_first: bool,
+    /// The address's domain is one letter from a provider's own (this one): nothing goes on, and no
+    /// password is asked for, until the person takes that or says the address is right. A domain
+    /// like that may be anybody's.
+    pub typo: Option<&'static str>,
+    /// The address (lower case) the person said is right as it is.
+    pub meant: Option<String>,
     /// A Microsoft address's registration step shows the registration form: the person chose to
     /// use their own app registration (before that, one sentence and the link).
     pub ms_own: bool,
@@ -380,6 +386,8 @@ pub struct Lookup {
     /// typing has paused.
     pub due: f64,
     pub request: Option<u64>,
+    /// Its time came, but the address looks like a slip: nobody is asked about it before the person was.
+    pub held: bool,
     /// It has run long enough to say so ("Looking up example.com…").
     pub said: bool,
 }
@@ -475,6 +483,8 @@ impl Default for Form {
             app_page_opened: false,
             ways_open: false,
             ways_first: false,
+            typo: None,
+            meant: None,
             ms_own: false,
             look: None,
             lookup: None,
@@ -510,6 +520,7 @@ impl Form {
     pub fn edited(&mut self, field: Field) {
         match field {
             Field::Address => {
+                self.typo = None;
                 let address = self.address.text.trim().to_owned();
                 if !self.username_set {
                     self.username.replace_text(address.clone());
@@ -569,6 +580,22 @@ impl Form {
         if !self.busy() {
             self.status = Status::Editing;
         }
+    }
+
+    /// Whether the address has to be asked about before anything goes on from it (`typo`).
+    pub fn ask_typo(&mut self) -> bool {
+        let address = self.address.text.trim();
+        self.typo = near_miss(address).filter(|_| self.slips(address));
+        self.typo.is_some()
+    }
+    /// Whether the address looks like a slip and the person hasn't said that it's right.
+    pub fn slips(&self, address: &str) -> bool {
+        near_miss(address).is_some() && self.meant.as_deref() != Some(address.to_ascii_lowercase().as_str())
+    }
+
+    /// The person says so: it isn't asked about again.
+    pub fn address_is_right(&mut self) {
+        (self.typo, self.meant) = (None, Some(self.address.text.trim().to_ascii_lowercase()));
     }
 
     pub fn busy(&self) -> bool {
@@ -864,11 +891,7 @@ pub fn address_problem(a: &str) -> Option<&'static str> {
     None
 }
 
-/// A provider's own domain the address's domain is one edit away from ("outlok.com" for
-/// "outlook.com", "gmial.com" for "gmail.com"): a typo, and the domain to offer instead. Only an
-/// address with one "@" and a domain with a dot in it, five letters or more, that is no
-/// provider's own; and only a provider's domain of seven letters or more, so short ones never
-/// match by accident.
+pub use inbox_api::providers::near_miss;
 /// A personal Microsoft address this build has no registration for: no step after the address
 /// can add it (only a developer's own app registration).
 pub fn ms_blocked(f: &Form) -> bool {
@@ -880,40 +903,6 @@ pub fn ms_blocked(f: &Form) -> bool {
 /// Microsoft address this build can't sign in.
 pub fn no_way_in(f: &Form) -> bool {
     ms_blocked(f) || f.look.as_ref().and_then(|l| inbox_api::providers::by_id(&l.id)).is_some_and(|p| p.kind == inbox_api::providers::Kind::Unsupported)
-}
-
-pub fn near_miss(address: &str) -> Option<&'static str> {
-    let (_, domain) = address.split_once('@')?;
-    if address.matches('@').count() != 1 || domain.len() < 5 || !domain.contains('.') {
-        return None;
-    }
-    let domain = domain.to_ascii_lowercase();
-    if inbox_api::providers::by_domain(&domain).is_some() {
-        return None;
-    }
-    inbox_api::providers::PROVIDERS.iter().find_map(|p| p.domains.iter().copied().find(|&d| d.len() >= 7 && one_edit_away(&domain, d)))
-}
-
-/// Two domains one edit apart: a letter added, taken out or changed, or two side by side
-/// swapped. A domain is ASCII, so a byte is a letter.
-fn one_edit_away(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    match a.len().abs_diff(b.len()) {
-        0 => {
-            let mut off = (0..a.len()).filter(|&i| a[i] != b[i]);
-            match (off.next(), off.next(), off.next()) {
-                (Some(_), None, _) => true,
-                (Some(i), Some(j), None) if j == i + 1 => a[i] == b[j] && a[j] == b[i],
-                _ => false,
-            }
-        }
-        1 => {
-            let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
-            let skip = (0..short.len()).find(|&i| short[i] != long[i]).unwrap_or(short.len());
-            short[skip..] == long[skip + 1..]
-        }
-        _ => false,
-    }
 }
 
 /// The IMAP server for an address: the big providers' own, else imap. and the domain (the
@@ -1061,6 +1050,8 @@ pub enum Action {
     Continue,
     /// The address step's suggestion: the address's domain becomes this one.
     FixDomain(String),
+    /// The address is right though its domain looks like a slip (`Form::typo`): on with it.
+    AddressIsRight,
     /// The address step for one this build can't add (a personal Microsoft address with no
     /// registration): the field cleared for another.
     OtherAddress,

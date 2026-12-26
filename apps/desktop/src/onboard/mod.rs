@@ -172,6 +172,10 @@ pub enum Act {
     /// The welcome's Continue: the engine says what the address is (`Action::WaysFirst`: nothing
     /// opens in the browser by itself), and its answer picks the next page (`route`).
     Continue,
+    /// "Did you mean gmail.com?": the address with that domain, back in the field.
+    FixDomain(&'static str),
+    /// The address is right as it is: on with it.
+    AddressIsRight,
     /// Back to the welcome with the address kept, to edit it (Change).
     Change,
     /// Back to the welcome with the field emptied (Use another address).
@@ -538,6 +542,14 @@ impl App {
                 if self.accounts.form.status != Status::Looking {
                     self.onboard_route(tx);
                 }
+            }
+            Act::FixDomain(domain) => {
+                self.account(Action::FixDomain(domain.to_owned()), tx);
+                focus_page(&self.onboard, &self.accounts.form, &self.accounts, tx);
+            }
+            Act::AddressIsRight => {
+                self.accounts.form.address_is_right();
+                self.onboard_act(Act::Continue, tx);
             }
             Act::Change => self.onboard_change(tx),
             Act::UseAnother => {
@@ -928,8 +940,8 @@ impl App {
         let form = &self.accounts.form;
         // Only an answer the form went on from: a failed or incomplete address stays on the
         // welcome, where its sentence shows, and a discovery from an address since edited isn't
-        // this address's.
-        if form.discovery.is_none() || form.status != Status::Editing {
+        // this address's. (Nor one that is asked about first: what is known is of the address before.)
+        if form.discovery.is_none() || form.status != Status::Editing || form.typo.is_some() {
             return false;
         }
         let stage = route(form, ms_ready(&self.onboard));

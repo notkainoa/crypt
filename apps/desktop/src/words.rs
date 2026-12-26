@@ -1462,6 +1462,8 @@ pub fn did_you_mean(domain: &str) -> String {
 pub fn use_domain(domain: &str) -> String {
     fill("Use {domain}", &[("domain", domain)])
 }
+/// The same question's other answer.
+pub const ADDRESS_IS_RIGHT: &str = "My address is right";
 /// The note when a domain's lookup ran out of time: discovery gives up after about two seconds.
 pub const NO_SERVER_TIMEOUT: &str = "{domain} took too long to answer: try again, or fill in its server below.";
 /// The password step's way on after a lookup that ran out of time: look the address up again.

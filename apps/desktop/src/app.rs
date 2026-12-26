@@ -82,6 +82,8 @@ mod no_nudges;
 #[cfg(test)]
 mod refused;
 #[cfg(test)]
+mod did_you_mean;
+#[cfg(test)]
 mod own_addresses;
 #[cfg(test)]
 mod settings_pages;
@@ -2911,7 +2913,7 @@ impl App {
         if crate::accounts::looks_complete(&address) && f.peeked.is_none() && f.lookup.is_none() {
             let known = inbox_api::providers::of_address(&address).is_some();
             let due = tx.clock() + if known { 0.0 } else { crate::accounts::LOOKUP_PAUSE };
-            f.lookup = Some(crate::accounts::Lookup { address, due, request: None, said: false });
+            f.lookup = Some(crate::accounts::Lookup { address, due, request: None, held: false, said: false });
             tx.wake_at(due);
         }
         tx.wake_after(Duration::ZERO);
@@ -3024,9 +3026,15 @@ impl App {
             let until = if waited < crate::accounts::SENDS_WITHIN { crate::accounts::SENDS_WITHIN } else { crate::accounts::LISTED_WITHIN };
             tx.wake_after(until.saturating_sub(waited) + Duration::from_millis(20));
         }
-        let due = self.accounts.form.lookup.as_ref().filter(|l| l.request.is_none()).map(|l| (l.address.clone(), l.due));
+        let due = self.accounts.form.lookup.as_ref().filter(|l| l.request.is_none() && !l.held).map(|l| (l.address.clone(), l.due));
         if let Some((address, at)) = due {
-            if now >= at {
+            if now >= at && self.accounts.form.slips(&address) {
+                if let Some(l) = self.accounts.form.lookup.as_mut() {
+                    l.held = true;
+                }
+                self.accounts.animate = true;
+                self.accounts.revision += 1;
+            } else if now >= at {
                 let sent = self.submit(Command::DiscoverAccount { address }, Pending::Peek);
                 let f = &mut self.accounts.form;
                 match sent {
@@ -3118,6 +3126,11 @@ impl App {
         let f = &mut self.accounts.form;
         if let Some(why) = crate::accounts::address_problem(&address) {
             f.status = Status::Incomplete(Field::Address, why);
+            return;
+        }
+        if f.ask_typo() {
+            f.status = Status::Editing;
+            self.accounts.revision += 1;
             return;
         }
         // Looked up already as it was typed: on at once.
@@ -6976,6 +6989,10 @@ impl Host for App {
                     self.run(vec![crate::mail::Effect::FocusKey("account-field-address".to_owned())], Some(tx));
                 }
             }
+            Action::AddressIsRight => {
+                self.accounts.form.address_is_right();
+                self.account(Action::Continue, tx);
+            }
             // The password step after a lookup that ran out of time: looked up again, none of
             // the old answer kept.
             Action::LookAgain => {
@@ -7250,8 +7267,9 @@ impl Host for App {
                 if self.accounts.form.signing_in() {
                     self.cancel_sign_in();
                 }
-                if !self.accounts.form.busy() {
-                    self.accounts.form.use_password();
+                let f = &mut self.accounts.form;
+                if !f.busy() && !(f.step == crate::accounts::Step::Address && f.ask_typo()) {
+                    f.use_password();
                 }
             }
             Action::NewClient => {

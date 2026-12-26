@@ -152,6 +152,44 @@ pub fn by_domain(domain: &str) -> Option<&'static Provider> {
     DOMAINS.get(i).and_then(|(_, n)| PROVIDERS.get(usize::from(*n)))
 }
 
+/// A provider's own domain the address's domain is one edit away from ("outlok.com" for
+/// "outlook.com", "gmial.com" for "gmail.com"): a typo, and the domain to offer instead. Only an
+/// address with one "@" and a domain with a dot in it, five letters or more, that is no
+/// provider's own; and only a provider's domain of seven letters or more, so short ones never
+/// match by accident.
+pub fn near_miss(address: &str) -> Option<&'static str> {
+    let (_, domain) = address.split_once('@')?;
+    if address.matches('@').count() != 1 || domain.len() < 5 || !domain.contains('.') {
+        return None;
+    }
+    let domain = domain.to_ascii_lowercase();
+    if by_domain(&domain).is_some() {
+        return None;
+    }
+    PROVIDERS.iter().find_map(|p| p.domains.iter().copied().find(|&d| d.len() >= 7 && one_edit_away(&domain, d)))
+}
+/// Two domains one edit apart: a letter added, taken out or changed, or two side by side
+/// swapped. A domain is ASCII, so a byte is a letter.
+fn one_edit_away(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    match a.len().abs_diff(b.len()) {
+        0 => {
+            let mut off = (0..a.len()).filter(|&i| a[i] != b[i]);
+            match (off.next(), off.next(), off.next()) {
+                (Some(_), None, _) => true,
+                (Some(i), Some(j), None) if j == i + 1 => a[i] == b[j] && a[j] == b[i],
+                _ => false,
+            }
+        }
+        1 => {
+            let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+            let skip = (0..short.len()).find(|&i| short[i] != long[i]).unwrap_or(short.len());
+            short[skip..] == long[skip + 1..]
+        }
+        _ => false,
+    }
+}
+
 /// The provider of an address's own domain, as it's typed.
 pub fn of_address(address: &str) -> Option<&'static Provider> {
     by_domain(address.trim().rsplit_once('@')?.1)

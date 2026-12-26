@@ -751,6 +751,12 @@ pub const SCENES: &[Scene] = &[
         s.step(Event::OpenSettings);
         s.step(Event::AddAccount);
     }),
+    ("add-account-typo", |s| {
+        s.step(Event::OpenSettings);
+        s.step(Event::AddAccount);
+        s.accounts.form.address = TextEdit::new("nora@gmial.com");
+        s.accounts.form.typo = Some("gmail.com");
+    }),
     ("add-account-testing", |s| form(s, Status::Testing)),
     ("add-account-missing", |s| {
         form(s, Status::Incomplete(Field::Server, "Fill in the server."));
