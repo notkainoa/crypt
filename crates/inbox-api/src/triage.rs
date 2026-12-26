@@ -2326,6 +2326,9 @@ pub struct AiConfigPatch {
     pub clear_custom_base_url: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_triage: Option<bool>,
+    /// With `auto_triage` on, for OpenCode: new mail is what arrives from now, not since it was connected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_now: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_token_cap: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

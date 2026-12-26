@@ -642,6 +642,37 @@ fn new_mail_waits_for_the_switch() {
     assert!(it.asked().iter().any(|(path, _)| path.ends_with("/generate/text")), "no replies asked for with it on");
 }
 
+/// The setup says that only new mail goes, before "Turn on AI" is pressed there: what came between
+/// connecting and that press isn't new.
+#[test]
+fn turned_on_from_now_what_came_before_stays() {
+    if !alone("turned_on_from_now_what_came_before_stays") {
+        return;
+    }
+    let it = StandIn::default().start();
+    register(&registration(), it.port, me());
+    let mut app = App::open();
+    app.choose();
+    assert!(app.opencode(CONNECT).on);
+    app.ask(Command::AiFetchModels { provider: AiProviderId::OpenCode, force_refresh: true });
+    drop(app);
+    deliver();
+    let mut app = App::open();
+    app.set(AiConfigPatch { provider: Some(AiProviderId::OpenCode), auto_triage: Some(true), from_now: true, ..AiConfigPatch::default() });
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(it.asked(), [], "mail from before it was turned on went out");
+    drop(app);
+    // What comes from then on does, after a restart as well.
+    deliver_some(2);
+    let _app = App::open();
+    let end = Instant::now() + Duration::from_secs(8);
+    while it.asked().is_empty() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let asked = it.asked();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+}
+
 /// What isn't asked for by a press waits for the switch, or stays within the day's limit.
 #[test]
 fn a_typed_rule_waits_and_suggested_replies_count() {

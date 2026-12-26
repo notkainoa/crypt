@@ -19,6 +19,8 @@ pub enum ClientAsk {
 
 pub enum Pending {
     Mail(Box<Req>),
+    /// What's in one of the app's places, for the first run's setup (`onboard::setup`).
+    Setup(usize),
     /// What an address is (Discover), for the add steps.
     Discover,
     /// What an address is, asked as it's typed (the same Discover), for the sheet to show whose

@@ -16,10 +16,12 @@
 //!
 //! Files: this one (state, routing, the pages' actions and the tick), `words.rs` (all copy),
 //! `kit.rs` (the parts every page is made of), `shared.rs` (the welcome and the other providers'
-//! page), `gmail.rs`, `outlook.rs`, and `scenes.rs` (named stills for headless checks).
+//! page), `gmail.rs`, `outlook.rs`, `scenes.rs` (named stills for headless checks), and `setup/`
+//! (what comes between Connected and the inbox).
 
 pub mod kit;
 pub mod scenes;
+pub mod setup;
 pub mod words;
 
 mod gmail;
@@ -228,6 +230,13 @@ pub struct Onboard {
     /// A scene's still: the tick leaves everything as the scene set it (no routing, no mirroring
     /// of the form, no fill, no hand-off).
     pub scene: bool,
+    /// The account is in, and its setup is on screen (`setup/`), until the inbox is opened from it.
+    pub setup: Option<setup::Setup>,
+    /// That setup was begun and not finished: kept with the frame, so closing the app halfway
+    /// brings it back (`resume_setup`).
+    pub unfinished: bool,
+    /// A try-out (`app/trying.rs`): the pages stand over the demo's mail, until the inbox is opened.
+    pub trying: bool,
     pub stage: Stage,
     /// The address on its way in, and whose mail it is (any provider's look, for the logo; ours,
     /// for the pages), as the steps show them: mirrored from the form by the tick while it has
@@ -293,6 +302,9 @@ impl Default for Onboard {
             shown: false,
             expected: false,
             scene: false,
+            setup: None,
+            unfinished: false,
+            trying: false,
             stage: Stage::Welcome,
             address: String::new(),
             look: None,
@@ -319,6 +331,14 @@ impl Default for Onboard {
 }
 
 impl Onboard {
+    /// The app was closed before its setup was finished: it's up again, before any mail shows.
+    pub fn resume_setup(&mut self) {
+        self.setup = Some(setup::Setup::new(0.0));
+        self.unfinished = true;
+        self.shown = true;
+        self.intro = Intro::Done;
+    }
+
     /// The keys' coach may come: no page shown, and COACH_AFTER past the inbox's arrival (or no
     /// arrival at all: an account added another way). W1.
     pub fn coach_may(&self, now: f64) -> bool {
@@ -515,6 +535,8 @@ impl App {
                 focus_page(&self.onboard, &self.accounts.form, &self.accounts, tx);
             }
             Act::DemoMail => {}
+            // A try-out opens nobody's sign-in pages.
+            Act::Open(_) if self.onboard.trying => {}
             Act::Open(url) => {
                 let _refused = tx.open_url(url);
             }
@@ -617,8 +639,8 @@ impl App {
     ///     (1 - (1 - t)^3) its share (FILL_TESTING, FILL_ADDING) on from where the last left off,
     ///     never back; connected: 1.0; neither: 0 (and `phase` None). Animating: wake every frame
     ///     (1/120 s) and bump the revision.
-    /// 11. Connected: after CONNECTED_SECS on the make step (at once on any other), the inbox
-    ///     arrives (`onboard_arrive`).
+    /// 11. Connected: after CONNECTED_SECS on the make step (at once on any other), the setup
+    ///     takes the page (`setup/`); "Open inbox" there brings the inbox (`onboard_arrive`).
     ///
     /// Every change the frame must draw bumps `self.accounts.revision` and calls `tx.animated()`.
     pub(crate) fn onboard_tick(&mut self, now: f64, tx: &mut Tx) {
@@ -648,6 +670,22 @@ impl App {
                 tx.wake_after(std::time::Duration::from_secs_f64(next - dt));
             }
         }
+        // The account is in and its setup is up: it has the page until the inbox is opened from it.
+        if self.onboard.setup.is_some() {
+            // Its account went, while the app was closed or in Settings over the setup: there's nothing to
+            // set up, only one to add. The first page shows as if for the first time (3 below).
+            if self.onboard.unfinished && !self.onboard.scene && self.mail.directory().none() && self.accounts.added.is_none() {
+                self.onboard.setup = None;
+                self.onboard.unfinished = false;
+                self.onboard.connected_at = None;
+                self.onboard.shown = false;
+                self.mail.ai_key_input = rune::TextEdit::new("").secure();
+                self.save_panes();
+            } else {
+                self.setup_tick(now, tx);
+                return;
+            }
+        }
         // 2. A scene's still: everything stays where the scene put it.
         if self.onboard.scene {
             return;
@@ -658,7 +696,7 @@ impl App {
         // the first run back.
         let ready = self.mail.directory().ready || self.fault.is_some();
         let settled = ready && std::mem::take(&mut self.onboard.expected);
-        let shown = self.onboard.arrived_at.is_none() && (self.onboard.expected || self.mail.directory().none() || (self.onboard.shown && (self.accounts.added.is_some() || self.onboard.connected_at.is_some())));
+        let shown = self.onboard.arrived_at.is_none() && (self.onboard.expected || self.onboard.trying || self.mail.directory().none() || (self.onboard.shown && (self.accounts.added.is_some() || self.onboard.connected_at.is_some())));
         // `settled`: the page a launch expected is confirmed; the keys go to its field now.
         if shown != self.onboard.shown || settled {
             self.onboard.shown = shown;
@@ -786,17 +824,34 @@ impl App {
             self.onboard.fill = 0.0;
             self.onboard.phase = None;
         }
-        // 11. Connected: the inbox arrives, after CONNECTED_SECS on the make step.
+        // 11. Connected: the setup takes the page, after CONNECTED_SECS on the make step.
         if let Some(at) = self.onboard.connected_at {
             if self.onboard.stage == Stage::GmailMake && now - at < CONNECTED_SECS {
                 tx.wake_after(std::time::Duration::from_secs_f64(CONNECTED_SECS - (now - at)));
             } else {
-                self.onboard_arrive(now, tx);
+                let mut x = setup::Setup::new(now);
+                if self.onboard.trying {
+                    // The account that was added is played too: there is none to wait for.
+                    x.rehearse(now);
+                    self.accounts.added = None;
+                    self.accounts.form = crate::accounts::Form::default();
+                    self.close_form();
+                }
+                self.onboard.setup = Some(x);
+                self.onboard.unfinished = true;
+                // The form it came from is done with, and hears no more keys.
+                self.close_form();
+                // Connected has been shown: it doesn't begin a second setup.
+                self.onboard.connected_at = None;
+                self.save_panes();
+                self.setup_focus(tx);
+                self.accounts.revision += 1;
+                tx.animated();
             }
         }
     }
 
-    /// Connected: the page gives way to the inbox, which arrives with the download's own line in
+    /// The setup is done: the page gives way to the inbox, which arrives with the download's own line in
     /// its band (the engine's) and the keys' coach after it.
     fn onboard_arrive(&mut self, now: f64, tx: &mut Tx) {
         let o = &mut self.onboard;
@@ -921,6 +976,9 @@ fn focus_page(o: &Onboard, form: &Form, accounts: &crate::accounts::Accounts, tx
 pub fn view(s: &App, k: &Kit, chrome: Chrome) -> Option<El> {
     if !s.onboard.shown {
         return None;
+    }
+    if let Some(page) = setup::page(s, k, chrome) {
+        return Some(page);
     }
     let v = View::of(s);
     let card = match v.o.stage {

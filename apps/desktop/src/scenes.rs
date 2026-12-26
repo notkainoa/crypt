@@ -357,6 +357,7 @@ type Scene = (&'static str, fn(&mut App));
 pub fn all() -> &'static [Scene] {
     let mut list = SCENES.to_vec();
     list.extend_from_slice(crate::onboard::scenes::SCENES);
+    list.extend_from_slice(crate::onboard::setup::scenes::SCENES);
     Box::leak(list.into_boxed_slice())
 }
 
@@ -409,6 +410,13 @@ pub const SCENES: &[Scene] = &[
         let at_ms = s.mail.clock().now_ms;
         let moved = inbox_api::SortedAgain { at_ms, came: 2, left: 18, came_keys: s.mail.list().held().iter().filter_map(|r| if let Row::Thread(t) = r { Some(t.key.clone()) } else { None }).skip(1).collect(), to_updates: 16, done: true };
         s.mail.ai.status = Some(inbox_api::TriageStatus { sorted_again: Some(moved), ..Default::default() });
+    }),
+    // The first inbox after "Not now" about AI: who sorted it, and the way to add one.
+    ("needs-sorted-here", |s| {
+        needs(s, USUAL);
+        s.mail.ai.config = Some(inbox_api::AiConfigView::default());
+        s.onboard.arrived_at = Some(0.0);
+        s.onboard.dock_in = true;
     }),
     // Its worst case: names, summaries and reasons far too long, and one with none of them.
     ("needs-long", |s| {

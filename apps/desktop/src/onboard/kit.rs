@@ -614,7 +614,7 @@ pub fn drop_zone(k: &Kit, key: &str, client: Option<&str>) -> El {
 /// mail streaming up past the column on both sides, as rows of the list do, in the hairline's
 /// colour, flat and slow; the nearer streams a little faster and stronger. Each stream is one
 /// looping slide of two copies of its rows, so it never jumps. Reduce Motion holds it still.
-fn drift(k: &Kit, chrome: Chrome, column: f32) -> Vec<El> {
+pub(super) fn drift(k: &Kit, chrome: Chrome, column: f32) -> Vec<El> {
     let i = theme::ink(k.dark);
     let side = ((chrome.width - column) / 2.0 - 48.0).max(0.0);
     if side < 120.0 {
