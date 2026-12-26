@@ -230,8 +230,8 @@ fn run(s: &mut App, name: &str, arguments: &Value, tx: &mut rune::Tx) -> Result<
         "current_mailbox" => Ok(json!({ "mailbox": s.mail.place().mailbox })),
         "sign_in_again" => {
             let account = arguments.get("account").and_then(Value::as_str).ok_or_else(|| "The request named no account.".to_owned())?;
-            if !s.mail.directory().accounts.iter().any(|a| a.info.name == account || a.info.id == account) {
-                return Err("No account with that id.".to_owned());
+            if s.mail.directory().called(account).is_none() {
+                return Err("No account with that id, and no single one of that name.".to_owned());
             }
             if s.accounts.form.busy() {
                 return Err("The account sheet is already open.".to_owned());

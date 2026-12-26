@@ -5490,7 +5490,7 @@ impl Mail {
     /// invitation, or its file isn't read yet).
     pub fn invitation_wants_answer(&self, page: &ReaderPage) -> Option<bool> {
         let mine = |a: &str| self.is_own_address(a, &page.key.account);
-        page.messages.iter().rev().find_map(|m| self.invitation(m)).filter(|f| f.whole()).map(|f| f.answerable(&mine) && !f.over(self.clock()))
+        page.messages.iter().rev().find_map(|m| self.invitation(m)).filter(|f| f.whole()).map(|f| f.answerable(&mine) && !f.replaced && !f.over(self.clock()))
     }
     /// The invitation message m carries, as far as it's known (mail/invite.rs): the engine's
     /// facts for a debug build's samples, else main's few (a title, a time, a place).
@@ -5503,7 +5503,9 @@ impl Mail {
     }
     /// The invitations for the same event in the open conversation's other messages, with
     /// whether each comes after m: the same UID, and the same occurrence (RECURRENCE-ID) or the
-    /// whole series (a series-wide cancellation covers every occurrence).
+    /// whole series (a series-wide cancellation covers every occurrence). One that changes it or
+    /// calls it off counts only from who sent m, or who organises it: anybody who knows the event
+    /// can write such a file.
     fn same_event(&self, m: &ReaderMessage, f: &invite::Facts) -> Vec<(bool, invite::Facts, bool)> {
         let Some(page) = self.reader.page.as_ref() else { return Vec::new() };
         if f.uid.is_empty() {
@@ -5517,6 +5519,7 @@ impl Mail {
             .filter(|(i, _)| *i != at)
             .filter_map(|(i, x)| {
                 self.invitation(x)
+                    .filter(|g| g.kind == invite::Kind::Reply || same_word(x, g, m, f))
                     .filter(|g| g.uid == f.uid && (occurrence(&g.recurrence_id) == occurrence(&f.recurrence_id) || (g.recurrence_id.is_none() && g.kind == invite::Kind::Cancellation)))
                     .map(|g| (i > at, g, x.from_me))
             })
@@ -5646,6 +5649,16 @@ impl Mail {
     pub fn is_invitation_original_open(&self, id: &str) -> bool {
         self.invite_original.iter().any(|x| x == id)
     }
+    /// Whether an event still asks the person, one of whose accounts this is.
+    fn invitation_open(&self, f: &invite::Facts, account: &str) -> bool {
+        f.answerable(&|a: &str| self.is_own_address(a, account)) && !f.replaced && !f.over(self.clock())
+    }
+    /// Whether message `id` asks about more than one event. (The same one is often in a mail twice, in
+    /// its text and as a file.)
+    fn invites_to_several(&self, id: &str, account: &str) -> bool {
+        let mut open = self.invite_facts.get(id).into_iter().flatten().filter(|f| self.invitation_open(f, account)).map(|f| (&f.uid, f.instance()));
+        open.next().is_some_and(|first| open.any(|other| other != first))
+    }
     /// The message Y, M and D answer: the open conversation's newest invitation the person can
     /// answer.
     pub fn invitation_target(&self) -> Option<String> {
@@ -5654,7 +5667,7 @@ impl Mail {
         let mine = |a: &str| self.is_own_address(a, &account);
         // Answers on show: answerable, and not answered (here or in the file) unless being
         // changed. An answered invitation takes Change answer first, never a stray key.
-        let open = |m: &ReaderMessage| self.invitation(m).is_some_and(|f| f.answerable(&mine) && !f.over(self.clock()) && self.invitation_since(m, &f).is_none() && self.my_invitation_answer(m, &f, &mine).is_none());
+        let open = |m: &ReaderMessage| self.invitation(m).is_some_and(|f| f.answerable(&mine) && !f.replaced && !f.over(self.clock()) && self.invitation_since(m, &f).is_none() && self.my_invitation_answer(m, &f, &mine).is_none());
         // The invitation under the cursor, only it (an answered one takes Change answer); else the
         // newest with answers on show among the messages shown in full (a folded one's block
         // isn't drawn, so an answer there would go unseen).
@@ -8604,13 +8617,15 @@ impl Mail {
                 }
             }
             Req::CloseReader | Req::VisibleScope { .. } | Req::RowsInView { .. } | Req::CancelAttachment(_) => {}
-            Req::Invitation { message, .. } => {
+            Req::Invitation { key, message } => {
                 // Read once: none it could read is remembered as none (the file row stays).
                 // A failed read (offline, the bytes not to be had yet) is asked again later, up to
                 // three times in all.
                 match result {
                     Ok(Answer::Invitations(v)) => {
-                        let facts = v.iter().filter_map(|f| serde_json::to_value(&f.invitation).ok().and_then(|j| serde_json::from_value::<invite::Facts>(j).ok())).collect();
+                        let mut facts: Vec<invite::Facts> = v.iter().filter_map(|f| serde_json::to_value(&f.invitation).ok().and_then(|j| serde_json::from_value::<invite::Facts>(j).ok()).map(|x| invite::Facts { replaced: f.replaced, ..x })).collect();
+                        // The first is the one shown and answered: one still open, where there is one.
+                        facts.sort_by_key(|f| !self.invitation_open(f, &key.account));
                         self.invite_facts.insert(message, facts);
                         self.revs.reader += 1;
                     }
@@ -12797,7 +12812,13 @@ impl Mail {
                     self.invite_taken_back.retain(|x| *x != id);
                     self.revs.reader += 1;
                 } else if let Some(id) = target {
-                    fx.extend(self.step_inner(Event::AnswerInvitation(id, answer), now));
+                    if self.reader.key.as_ref().is_some_and(|k| self.invites_to_several(&id, &k.account)) {
+                        // Pressed where it doesn't say which: the mail shows one, with its own buttons.
+                        self.show_notice(NoticeKind::Failed, crate::words::SEVERAL_EVENTS.to_owned(), None, UndoRef::None, now, &mut fx);
+                        fx.push(Effect::FocusKey(format!("invite-accept-{id}")));
+                    } else {
+                        fx.extend(self.step_inner(Event::AnswerInvitation(id, answer), now));
+                    }
                 } else if !self.invitation_answered() {
                     let why = if self.dir.demo() { crate::words::DEMO_ANSWER } else if self.reader.page.is_some() { "This invitation can't be answered from here." } else { "Your answer wasn't sent, because the mail couldn't be opened. Try again in a moment." };
                     self.show_notice(NoticeKind::Failed, why.to_owned(), None, UndoRef::None, now, &mut fx);
@@ -16953,6 +16974,14 @@ fn category(c: &str) -> m::Category {
         "Social" => Social,
         _ => People,
     }
+}
+/// Whether the invitation `g` of message `x` is from the same people as `f` of message `m`: the same
+/// organiser, sent by them or by who sent `m`.
+fn same_word(x: &ReaderMessage, g: &invite::Facts, m: &ReaderMessage, f: &invite::Facts) -> bool {
+    let low = |a: Option<&str>| a.map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty());
+    let organizer = |f: &invite::Facts| low(f.organizer.as_ref().map(|o| o.address.as_str()));
+    let from = |m: &ReaderMessage| low(m.header.from.address.as_deref());
+    organizer(g) == organizer(f) && (from(x) == from(m) || from(x).is_some() && from(x) == organizer(f))
 }
 
 /// A message with a calendar part or an .ics file, whose invitation the engine can read.

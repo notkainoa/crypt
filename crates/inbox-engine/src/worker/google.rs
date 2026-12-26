@@ -302,12 +302,10 @@ impl Remote {
     }
 }
 impl Worker {
+    /// By its id or name, as `config`.
     pub(super) fn google_config(&self, a: &str) -> Result<Option<GoogleAccount>> {
-        Ok(self
-            .store
-            .google_accounts()?
-            .into_iter()
-            .find(|c| c.id == a || c.name == a))
+        let Some(id) = self.store.find_account(a)? else { return Ok(None) };
+        Ok(self.store.google_accounts()?.into_iter().find(|c| c.id == id))
     }
     pub(super) fn account_id(&self, a: &str) -> Result<String> {
         if let Some(c) = self.google_config(a)? {
@@ -442,7 +440,7 @@ impl Worker {
         let flows = self
             .flows
             .iter()
-            .filter(|(_, f)| f.name == c.name)
+            .filter(|(_, f)| f.name == c.id)
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
         for id in flows {
@@ -492,18 +490,18 @@ impl Worker {
                 .map_err(|_| Fault::Invalid)?;
         }
         let client = self.client_config(input.oauth_config.to_str().ok_or(Fault::Invalid)?)?;
+        // The account first: one signed in again may have a name another has too. From here on it
+        // goes by its id.
+        let existing = self.google_config(&input.name)?;
+        if let Some(c) = &existing {
+            input.name.clone_from(&c.id);
+        }
         if self.flows.values().any(|f| f.name == input.name) {
             return Err(Fault::Full);
         }
-        if self
-            .store
-            .imap_accounts()?
-            .iter()
-            .any(|c| c.display == input.name || c.name == input.name)
-        {
+        if existing.is_none() && self.name_taken(&input.name)? {
             return Err(Fault::Invalid);
         }
-        let existing = self.google_config(&input.name)?;
         if modify && existing.is_none() && !add {
             return Err(Fault::Invalid);
         }
@@ -635,15 +633,10 @@ impl Worker {
         token: &str,
         modify: bool,
     ) -> Result<()> {
-        if self
-            .store
-            .imap_accounts()?
-            .iter()
-            .any(|c| c.display == i.name || c.name == i.name)
-        {
+        let old = self.google_config(&i.name)?;
+        if old.is_none() && self.name_taken(&i.name)? {
             return Err(Fault::Invalid);
         }
-        let old = self.google_config(&i.name)?;
         let email = d
             .identity
             .endpoint
@@ -669,7 +662,8 @@ impl Worker {
             modify,
             writes_enabled: modify,
             id: a.clone(),
-            name: i.name,
+            // (Signed in again by its id, it keeps its name.)
+            name: old.as_ref().map_or(i.name, |o| o.name.clone()),
             email,
             base: i.api_base,
             config: i.oauth_config.to_str().ok_or(Fault::Invalid)?.into(),

@@ -36,7 +36,7 @@ pub(super) fn app_password_instead(cl: &mut Client, args: &[&str]) -> Result<()>
     }
     let name = args.iter().position(|a| *a == "--name").and_then(|i| args.get(i + 1)).copied();
     let e::Answer::Directory(d) = cl.ask(e::Command::Directory)? else { return Err("invalid directory reply".into()) };
-    if name.is_some_and(|n| d.accounts.iter().any(|a| a.info.kind == "google" && (a.info.name == n || a.info.id == n))) {
+    if name.and_then(|n| e::account_called(&d.accounts, n)).is_some_and(|a| a.info.kind == "google") {
         return Ok(());
     }
     Err(format!(

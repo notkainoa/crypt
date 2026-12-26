@@ -130,11 +130,13 @@ impl Store {
         }
         Ok((about, next))
     }
-    /// An account by its key, or by the name it goes by when no other has it.
+    /// An account by its key, or by the name it goes by when no other has it. (The demo's own, which
+    /// nobody sees any more beside a real account, are none of them.)
     pub fn find_account(&self, name: &str) -> Result<Option<String>> {
         Ok(self
             .db
-            .prepare_cached("SELECT id FROM accounts WHERE id=?1 OR (name=?1 AND (SELECT count(*) FROM accounts WHERE name=?1)=1) ORDER BY id=?1 DESC LIMIT 1")?
+            .prepare_cached("WITH here AS (SELECT id,name FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
+                SELECT id FROM here WHERE id=?1 OR (name=?1 AND (SELECT count(*) FROM here WHERE name=?1)=1) ORDER BY id=?1 DESC LIMIT 1")?
             .query_row([name], |r| r.get(0))
             .optional()?)
     }
@@ -320,6 +322,17 @@ mod tests {
         assert_eq!(st.copied_mailbox("imap.other.example", 993, ME).expect("asked"), None);
         // By another way in, or in capitals: its address is known all the same.
         assert!(st.copied_address("Jordan@iCloud.example").expect("asked") && !st.copied_address("someone@icloud.example").expect("asked"));
+    }
+    /// The demo's accounts stay in a mailbox that began as one, unseen: a name they have is still free.
+    #[test]
+    fn an_account_nobody_sees_takes_no_name() {
+        let (_dir, st) = setup("unseen");
+        st.db.execute_batch("INSERT INTO accounts VALUES('work','Work','synthetic','Work','demo@example.com',220,'labels',0),('b','Work','synthetic','Work','demo@example.org',220,'labels',0); UPDATE accounts SET name='Work' WHERE id='a'").expect("the demo's");
+        assert_eq!(st.find_account("Work").expect("asked").as_deref(), Some("a"));
+        st.db.execute("UPDATE accounts SET name='work' WHERE id='a'", []).expect("renamed");
+        assert_eq!(st.find_account("work").expect("asked").as_deref(), Some("a"));
+        st.db.execute_batch("PRAGMA foreign_keys=OFF; DELETE FROM accounts WHERE id='a'").expect("gone");
+        assert_eq!(st.find_account("work").expect("asked").as_deref(), Some("work"), "alone they are what there is");
     }
     fn mail(st: &mut Store, id: &str, folder: &str, from: (&str, &str), to: &[&str], list: bool) {
         let who = |v: &str| s::Actor { name: v.into(), endpoint: Some(v.into()) };

@@ -300,6 +300,7 @@ fn random_run(seed: u64, rounds: usize, caps: Option<&str>) {
     let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut last_op = None;
     let mut done = (0, 0);
+    let mut twice = String::new();
     for round in 0..rounds {
         let chance = |d: &mut Dice| if d.roll(3) == 0 { d.roll(12) as f64 / 100.0 } else { 0.0 };
         let faults = json!({
@@ -355,10 +356,13 @@ fn random_run(seed: u64, rounds: usize, caps: Option<&str>) {
             let _checked = app.ask(Command::CheckNow(None));
             app.in_step(&mut server, Duration::from_secs(60), &format!("seed {seed}, round {round}"));
             let dump = server.ask(json!({"do": "dump", "user": USER}));
-            assert_eq!((&dump["lost"], &dump["doubled"]), (&json!([]), &json!([])), "seed {seed}, round {round}: mail lost or doubled on the server");
+            // (`cut_and_changed`: twice for the one reason that is known. chaos.py, class Cut.)
+            assert_eq!((&dump["lost"], &dump["doubled"]), (&json!([]), &json!([])), "seed {seed}, round {round}: mail lost or doubled on the server (known and allowed: {}, {})", dump["cut_and_changed"], dump["cuts"]);
+            let there = dump["cut_and_changed"].as_array().map_or(0, Vec::len);
+            twice = format!("moves cut off and not finished: {}, with a change there before the next look: {}, emails there twice for that: {there}", dump["cuts"][0], dump["cuts"][1]);
         }
     }
-    eprintln!("in step after {} rounds and {} changes made here; faults: {}", done.0, done.1, server.ask(json!({"do": "stats"}))["faults"]);
+    eprintln!("in step after {} rounds and {} changes made here; {twice}; faults: {}", done.0, done.1, server.ask(json!({"do": "stats"}))["faults"]);
 }
 fn seed() -> u64 {
     std::env::var("HOSTILE_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| u64::from(std::process::id()) ^ (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs()) % 100_000))
@@ -1615,13 +1619,26 @@ fn a_second_account_of_the_same_name_beside_one_with_several_addresses() {
     let (other, again) = (second("fox@mail.test"), second(USER));
     app.ask(other).expect("the second account");
     assert!(matches!(app.ask(again), Err(Fault::Provider(p)) if p.reason == "accountAlreadyHere"), "the first one again");
-    let until = Instant::now() + Duration::from_secs(30);
+    // (As long as it gets on. The test after this one starts ten apps at once, and on a small machine a page
+    // that takes a tenth of a second alone takes some. Only what isn't in step yet counts: the first account
+    // looks for new mail all the time, and would pass for progress.)
+    let began = Instant::now();
+    let (mut moved, mut last) = (began, vec![]);
     let accounts = loop {
         let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
-        if d.accounts.len() == 2 && d.accounts.iter().all(|a| a.last_synced_ms.is_some() && app.store().known(&a.info.id).expect("known").len() >= if a.info.id == first { 3 } else { 2 }) {
+        let here = |a: &inbox_api::Account| app.store().known(&a.info.id).expect("known").len();
+        let missing: Vec<_> = d.accounts.iter().filter(|a| a.last_synced_ms.is_none() || here(a) < if a.info.id == first { 3 } else { 2 }).map(|a| (a.info.id.clone(), a.sync.clone(), here(a))).collect();
+        if d.accounts.len() == 2 && missing.is_empty() {
             break d.accounts;
         }
-        assert!(Instant::now() < until, "both are in step: {:?}", d.accounts.iter().map(|a| (&a.info.name, &a.sync)).collect::<Vec<_>>());
+        if missing != last {
+            (moved, last) = (Instant::now(), missing);
+        }
+        if moved.elapsed() > Duration::from_secs(30) || began.elapsed() > Duration::from_secs(180) {
+            let each = d.accounts.iter().map(|a| format!("{}: {:?}, trouble {:?}, synced {:?}, {} mails here", a.info.name, a.sync, a.trouble, a.last_synced_ms, app.store().known(&a.info.id).expect("known").len())).collect::<Vec<_>>();
+            let stats = server.ask(json!({"do": "stats"}));
+            panic!("both are in step: never\n  {}\n  sign-ins at the server, each with what was asked last: {}\n  open: {}", each.join("\n  "), stats["signed_in"], stats["open"]);
+        }
         std::thread::sleep(Duration::from_millis(50));
     };
     let mut names: Vec<&str> = accounts.iter().map(|a| a.info.name.as_str()).collect();
@@ -1905,6 +1922,283 @@ fn a_press_on_a_linked_mac_tries_the_kept_password() {
         app.one_more(&mut server, "pressed");
         assert_eq!(app.state().1.map(|t| t.kind), None);
     }
+}
+
+impl App {
+    /// A linked Mac whose password was refused until the person is asked. They press Try again, and the
+    /// server takes four seconds to say no once more. Whatever comes after it is taken.
+    fn pressed_and_waiting(folder: &Folder, server: &mut Server) -> App {
+        let mut app = App::added(folder, server, Duration::from_secs(1));
+        app.in_step(server, Duration::from_secs(30), "the first sync");
+        app.linked(server);
+        server.ask(json!({"do": "login", "as": "wrong-password"}));
+        let until = Instant::now() + Duration::from_secs(30);
+        while app.state().0 != SyncState::SignInNeeded {
+            assert!(Instant::now() < until, "never asked: {:?}", app.state());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        server.ask(json!({"do": "login", "as": "wrong-password", "once_after_ms": 4_000}));
+        let tried = server.made("login:wrong-password");
+        let account = app.account.clone();
+        app.engine.as_mut().expect("running").submit(Command::Sync(account)).expect("pressed");
+        let until = Instant::now() + Duration::from_secs(10);
+        while server.made("login:wrong-password") == tried {
+            assert!(Instant::now() < until, "the press tried nothing");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        app
+    }
+}
+
+/// An account that is removed is signed out at once, not when its connections have waited long enough
+/// for work that never comes. Another at the same server goes on with those it has.
+#[test]
+fn a_removed_account_is_signed_out_at_once() {
+    const OTHER: &str = "fox@mail.test";
+    let folder = Folder::new("signed-out");
+    let Some(mut server) = Server::start(&folder, 1, Some("-IDLE")) else { return };
+    let mut app = App::added(&folder, &server, Duration::from_millis(500));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    let first = app.account.clone();
+    app.ask(Command::Add(AccountInput::Imap(ImapInput {
+        name: "fox".into(),
+        host: "127.0.0.1".into(),
+        user: OTHER.into(),
+        port: u16::try_from(server.ports["imap_tls"].as_u64().expect("port")).expect("port"),
+        tls: Tls::Implicit,
+        password: Zeroizing::new("app-pass-1234".into()),
+        test_ca: Some(server.ports["cert"].as_str().expect("cert").into()),
+        fixture_secret_file: true,
+        smtp: None,
+        receive_only: true,
+    })))
+    .expect("the second account");
+    let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
+    app.account = d.accounts.iter().find(|a| a.info.id != first).expect("the second").info.id.clone();
+    let until = Instant::now() + Duration::from_secs(30);
+    while app.state().0 != SyncState::Idle || app.rows().is_empty() {
+        assert!(Instant::now() < until, "the second account: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let open = |server: &mut Server, user: &str| server.ask(json!({"do": "stats"}))["open"][user].as_u64().unwrap_or(0);
+    assert!(open(&mut server, USER) > 0 && open(&mut server, OTHER) > 0, "both have connections that wait for more");
+    let signed_in = server.count("LOGIN");
+    app.ask(Command::Remove(first)).expect("removed");
+    let until = Instant::now() + Duration::from_secs(5);
+    while open(&mut server, USER) > 0 {
+        assert!(Instant::now() < until, "{} still signed in", open(&mut server, USER));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let before = app.rows().len();
+    server.ask(json!({"do": "deliver", "user": OTHER, "n": 1}));
+    let until = Instant::now() + Duration::from_secs(20);
+    while app.rows().len() <= before {
+        assert!(Instant::now() < until, "the other account: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(server.count("LOGIN"), signed_in, "the other account signed in anew");
+}
+
+/// Two accounts can have one name: a copy from a linked Mac keeps its own. The new password goes to the
+/// one it was given for, also where the other's name is that one's id.
+#[test]
+fn a_new_password_goes_to_the_account_it_was_given_for() {
+    const OTHER: &str = "fox@mail.test";
+    let folder = Folder::new("one-name");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::added(&folder, &server, Duration::from_secs(3_600));
+    let first = app.account.clone();
+    let port = u16::try_from(server.ports["imap_tls"].as_u64().expect("port")).expect("port");
+    let cert: PathBuf = server.ports["cert"].as_str().expect("cert").into();
+    // (Listed before the first one, by its id.)
+    app.ask(Command::Add(AccountInput::Imap(ImapInput { name: "ant".into(), host: "127.0.0.1".into(), user: OTHER.into(), port, tls: Tls::Implicit, password: Zeroizing::new("app-pass-1234".into()), test_ca: Some(cert), fixture_secret_file: true, smtp: None, receive_only: true }))).expect("the second account");
+    app.engine.take().expect("running").join();
+    // (As a linked Mac's copy brings its name along: no rename would give it.)
+    let mailbox = app.profile.join("inbox.sqlite").to_string_lossy().into_owned();
+    server.ask(json!({"do": "same_name", "mailbox": mailbox, "account": "ant", "name": first}));
+    app.start();
+    // (Not the one it has: a connection signed in with that may answer, and no sign-in is seen.)
+    let refused = app.ask(Command::SetImapPassword { account: first.clone(), password: Zeroizing::new("not-the-password".into()) });
+    assert!(refused.is_err(), "{refused:?}");
+    let tried = server.ask(json!({"do": "stats"}))["wrong"].clone();
+    assert!(tried.as_array().is_some_and(|t| !t.is_empty() && t.iter().all(|who| who == USER)), "it went to the other one's server: {tried}");
+    // By the name alone nobody can tell which: it is asked for by its id.
+    assert!(app.ask(Command::SetImapPassword { account: "ant".into(), password: Zeroizing::new("app-pass-1234".into()) }).is_ok());
+}
+
+/// Microsoft's token page: whoever comes with a code is this address.
+fn token_page(address: &'static str) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let page = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let base = format!("http://{}", page.local_addr().expect("its address"));
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let who = URL_SAFE_NO_PAD.encode(json!({"email": address}).to_string());
+        let body = json!({"access_token": "made-up", "refresh_token": "made-up-too", "expires_in": 3600, "id_token": format!("x.{who}.x")}).to_string();
+        for mut asked in page.incoming().flatten() {
+            let mut heard = vec![];
+            let mut some = [0; 4096];
+            // (To the end of what it sends: its length is in the headers.)
+            while let Ok(n @ 1..) = asked.read(&mut some) {
+                heard.extend_from_slice(&some[..n]);
+                let text = String::from_utf8_lossy(&heard).to_ascii_lowercase();
+                let long = text.split("content-length: ").nth(1).and_then(|l| l.split("\r\n").next()).and_then(|l| l.parse::<usize>().ok()).unwrap_or(0);
+                if text.split_once("\r\n\r\n").is_some_and(|(_, rest)| rest.len() >= long) {
+                    break;
+                }
+            }
+            let _heard = write!(asked, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    base
+}
+
+/// A Microsoft account is being signed in again, its page open in the browser, and is removed meanwhile.
+/// Then the page is finished: the account stays removed, and no other gets its sign-in.
+#[test]
+fn a_removed_account_is_not_brought_back_by_a_sign_in_still_open() {
+    let folder = Folder::new("ms-removed");
+    let Some(server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App { engine: None, profile: folder.0.join("profile"), account: String::new(), poll: Duration::from_secs(3_600), peers: None };
+    app.start();
+    let port = |name: &str| u16::try_from(server.ports[name].as_u64().expect("port")).expect("port");
+    let authority = token_page(USER);
+    let ask_in = |app: &mut App, name: &str| {
+        let input = inbox_api::MicrosoftInput {
+            name: name.into(),
+            client: inbox_api::MicrosoftClient::Own { app: "00000000-0000-4000-8000-000000000000".into(), tenant: "common".into() },
+            paste: true,
+            authority: Some(authority.clone()),
+            imap: Some(("127.0.0.1".into(), port("imap_tls"))),
+            smtp: Some(("127.0.0.1".into(), port("smtp_tls"))),
+            test_ca: Some(server.ports["cert"].as_str().expect("cert").into()),
+        };
+        let engine = app.engine.as_mut().expect("running");
+        let id = engine.submit(Command::Add(AccountInput::Microsoft(input))).expect("begun");
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(Instant::now() < until, "no page");
+            match engine.try_event() {
+                Some(Event::Authorization(page)) if page.request == id => {
+                    let part = |name: &str| page.url.split(['?', '&']).find_map(|p| p.strip_prefix(&format!("{name}="))).expect("in the page's address").replace("%3A", ":").replace("%2F", "/");
+                    return (id, format!("{}?code=made-up&state={}", part("redirect_uri"), part("state")));
+                }
+                Some(Event::Reply { id: got, result }) if got == id => panic!("{result:?}"),
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+    };
+    let finish = |app: &mut App, (id, url): (u64, String)| {
+        let engine = app.engine.as_mut().expect("running");
+        engine.submit(Command::GoogleRedirect { request: id, url: Zeroizing::new(url) }).expect("pasted");
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(Instant::now() < until, "no end");
+            match engine.try_event() {
+                Some(Event::Reply { id: got, result }) if got == id => return result,
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+    };
+    let accounts = |app: &mut App| {
+        let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
+        d.accounts.iter().filter(|a| a.info.kind != "synthetic").map(|a| (a.info.id.clone(), a.info.name.clone())).collect::<Vec<_>>()
+    };
+    let page = ask_in(&mut app, "Work");
+    assert!(matches!(finish(&mut app, page), Ok(Answer::Connected)));
+    let [(id, _)] = &accounts(&mut app)[..] else { panic!("one account") };
+    // Signed in again by its new name, as any other is: its name stays.
+    app.ask(Command::RenameAccount { account: id.clone(), name: "Office".into() }).expect("renamed");
+    let page = ask_in(&mut app, "Office");
+    assert!(matches!(finish(&mut app, page), Ok(Answer::Connected)));
+    assert_eq!(accounts(&mut app), [(id.clone(), "Office".to_owned())]);
+    // Removed with the page still open.
+    let page = ask_in(&mut app, "Office");
+    app.ask(Command::Remove(id.clone())).expect("removed");
+    let ended = finish(&mut app, page);
+    assert_eq!(accounts(&mut app), [], "it came back: {ended:?}");
+    assert!(matches!(ended, Err(Fault::Stale)), "{ended:?}");
+}
+
+/// An invitation comes while Aplos runs, and nobody opens it: it can be accepted from its row. Then a
+/// mail of its own calls the event off, not opened either: there's nothing to accept any more, and no
+/// answer goes out, however it is asked for. (A calendar part without a name, as Outlook sends it.)
+#[test]
+fn invitations_are_read_as_they_come() {
+    let folder = Folder::new("invited");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_millis(500), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    let now = i64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("time").as_millis()).expect("ms");
+    let mail = |kind: &str, sequence: u32| {
+        let ics = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nMETHOD:{kind}\r\nBEGIN:VEVENT\r\nUID:kick@work.example\r\nSEQUENCE:{sequence}\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20990110T100000Z\r\nDTEND:20990110T110000Z\r\nSUMMARY:Kick-off\r\nORGANIZER:mailto:ben@work.example\r\nATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{USER}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        format!("From: Ben <ben@work.example>\r\nTo: {USER}\r\nSubject: Kick-off {kind}\r\nMessage-ID: <{kind}@work.example>\r\nDate: {{now}}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nKick-off\r\n--b\r\nContent-Type: text/calendar; method={kind}; charset=utf-8\r\n\r\n{ics}--b--\r\n")
+    };
+    let known = |app: &App| app.store().known(&app.account).expect("known").into_iter().map(|k| k.1).collect::<BTreeSet<_>>();
+    let before = known(&app);
+    server.ask(json!({"do": "put", "user": USER, "in": "INBOX", "raw": mail("REQUEST", 0)}));
+    let until = Instant::now() + Duration::from_secs(20);
+    let invitation = loop {
+        if let Some(e) = known(&app).difference(&before).next().cloned() && app.store().invitation_open(&app.account, &e, now).expect("asked") == Some(true) {
+            break e;
+        }
+        assert!(Instant::now() < until, "it was never read: {:?}", known(&app).difference(&before).collect::<Vec<_>>());
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    server.ask(json!({"do": "put", "user": USER, "in": "INBOX", "raw": mail("CANCEL", 1)}));
+    let until = Instant::now() + Duration::from_secs(20);
+    while app.store().invitation_open(&app.account, &invitation, now).expect("asked") != Some(false) {
+        assert!(Instant::now() < until, "that it was called off was never read");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let key = Key::new(&app.account, app.store().conversation_for(&app.account, &invitation).expect("conversation").expect("has one"));
+    let answer = app.ask(Command::RespondInvitation { key, message: invitation, uid: String::new(), instance: None, answer: inbox_api::InvitationAnswer::Accepted });
+    assert!(matches!(&answer, Err(Fault::Provider(p)) if p.reason == "invitationOff"), "{answer:?}");
+}
+
+/// Try again was pressed, and then the new password given. The late no to the old one isn't held against
+/// the new.
+#[test]
+fn a_late_no_to_the_old_password_says_nothing_of_the_new_one() {
+    let folder = Folder::new("late-no");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::pressed_and_waiting(&folder, &mut server);
+    app.ask(Command::SetImapPassword { account: app.account.clone(), password: Zeroizing::new("app-pass-1234".into()) }).expect("the new password");
+    let until = Instant::now() + Duration::from_secs(7);
+    while Instant::now() < until {
+        let (state, trouble, _) = app.state();
+        assert!(trouble.is_none() && state != SyncState::SignInNeeded, "{state:?} {trouble:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    app.one_more(&mut server, "with the new password");
+}
+
+/// Try again was pressed, and the Mac sleeps before the answer. Awake, the next press goes through.
+#[test]
+fn a_press_a_sleep_cut_off_stands_in_no_others_way() {
+    let folder = Folder::new("press-slept");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::pressed_and_waiting(&folder, &mut server);
+    let mesh = app.engine.as_ref().expect("running").mesh();
+    let run = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    run.block_on(mesh.leaving(inbox_engine::mesh::Why::Sleep));
+    mesh.back();
+    std::thread::sleep(Duration::from_secs(1));
+    // (Both presses wait till it is settled who fetches the mail, some 15 s. Then the first one's round
+    // runs, and the other hears "already on it", which is an answer too: then once more.)
+    let until = Instant::now() + Duration::from_secs(45);
+    loop {
+        match app.ask(Command::Sync(app.account.clone())) {
+            Ok(_) => break,
+            Err(Fault::Full) if Instant::now() < until => std::thread::sleep(Duration::from_millis(200)),
+            other => panic!("{other:?}"),
+        }
+    }
+    app.one_more(&mut server, "pressed after the sleep");
 }
 
 /// The other Mac fetches the mail. This one hears a refusal as it looks whether it could: it waits,
@@ -2571,6 +2865,226 @@ fn changes_made_while_the_server_is_away_arrive() {
             }
             assert_eq!((server.has(place, &ids), server.has("INBOX", &ids)), (n, 0), "{action:?} on {n}");
         }
+    }
+}
+
+/// Five mails are archived together on a server that can't move. (Such a one copies them, and the originals are
+/// taken away after that.)
+fn five_archived(folder: &Folder, trouble: Value) -> Option<(Server, App, BTreeSet<String>)> {
+    let mut server = Server::start(folder, 1, Some("-MOVE"))?;
+    let mut app = App::added(folder, &server, Duration::from_millis(300));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    server.ask(json!({"do": "deliver", "user": USER, "n": 5}));
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    let (keys, ids) = app.newest_of(&mut server, 5);
+    server.ask(trouble);
+    app.change_all(&keys, &MailAction::Archive);
+    Some((server, app, ids))
+}
+
+/// The server says it copied five and names only four copies. The fifth is nowhere but in its old folder:
+/// that one stays, whatever becomes of the move.
+#[test]
+fn a_mail_the_server_only_says_it_copied_is_not_lost() {
+    let folder = Folder::new("one-less");
+    let Some((mut server, app, _)) = five_archived(&folder, json!({"do": "copy_one_less"})) else { return };
+    let until = Instant::now() + Duration::from_secs(20);
+    while server.made("copied one less") == 0 || app.store().pending_changes(&app.account).expect("pending") > 0 {
+        assert!(Instant::now() < until, "the move never ended");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(server.ask(json!({"do": "dump", "user": USER}))["lost"], json!([]));
+}
+
+/// The server makes the copies, marks the originals and won't take them away. They stay, so the mark comes
+/// off again: another program that tidies up would take them.
+#[test]
+fn originals_that_stay_are_not_left_marked_as_deleted() {
+    stay_unmarked("marked", json!({"do": "deny", "asked": "^UID EXPUNGE"}));
+}
+
+/// The same where the server says it has no more room: a refusal for good as well.
+#[test]
+fn originals_that_stay_for_want_of_room_are_not_left_marked_either() {
+    stay_unmarked("marked-full", json!({"do": "deny", "asked": "^UID EXPUNGE", "says": "[OVERQUOTA] The mailbox is full."}));
+}
+
+fn stay_unmarked(name: &str, trouble: Value) {
+    let folder = Folder::new(name);
+    let Some((mut server, app, ids)) = five_archived(&folder, trouble) else { return };
+    // (Refused together, each is looked at once more by itself: then too the mark comes off.)
+    let until = Instant::now() + Duration::from_secs(30);
+    while server.made("denied") == 0 || app.store().pending_changes(&app.account).expect("pending") > 0 {
+        assert!(Instant::now() < until, "the move never ended: {:?}", server.made("denied"));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    server.ask(json!({"do": "tidy", "user": USER, "in": "INBOX"}));
+    assert_eq!(server.has("INBOX", &ids), 5);
+}
+
+/// One mail is archived on a server that can't move: it is copied, and then the original is to go. That
+/// fails as `trouble` says, and it is in one place all the same, soon.
+fn archived_in_spite_of(name: &str, poll: Duration, trouble: Value) {
+    let folder = Folder::new(name);
+    let Some(mut server) = Server::start(&folder, 1, Some("-MOVE")) else { return };
+    let mut app = App::added(&folder, &server, poll);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    server.ask(json!({"do": "deliver", "user": USER, "n": 1}));
+    app.ask(Command::CheckNow(None)).expect("a round");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    let (keys, ids) = app.newest_of(&mut server, 1);
+    let times = trouble["times"].as_u64().expect("how often");
+    server.ask(trouble);
+    app.change_all(&keys, &MailAction::Archive);
+    let until = Instant::now() + Duration::from_secs(15);
+    while server.made("next") < times || app.store().pending_changes(&app.account).expect("pending") > 0 {
+        assert!(Instant::now() < until, "in the inbox {}, archived {}: {:?}", server.has("INBOX", &ids), server.has("Archive", &ids), app.state());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!((server.has("INBOX", &ids), server.has("Archive", &ids)), (0, 1));
+}
+
+/// One mail archived on a server that can't move, after `before` was done to it there, with this trouble.
+/// Then other programs tidy up in both folders. How many are left, there and here.
+fn archived_and_tidied(name: &str, before: Option<Value>, trouble: Option<Value>) -> Option<(usize, usize)> {
+    archived_there(name, Some("-MOVE"), json!({"do": "deliver", "user": USER, "n": 1}), before, trouble)
+}
+/// The same for the mail that `arrives`, on a server with these abilities.
+fn archived_there(name: &str, caps: Option<&str>, arrives: Value, before: Option<Value>, trouble: Option<Value>) -> Option<(usize, usize)> {
+    let folder = Folder::new(name);
+    let mut server = Server::start(&folder, 1, caps)?;
+    let mut app = App::added(&folder, &server, Duration::from_secs(2));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    server.ask(arrives);
+    app.ask(Command::CheckNow(None)).expect("a round");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    let (keys, ids) = app.newest_of(&mut server, 1);
+    // (How often it is to happen, or the test shows nothing.)
+    let troubles = trouble.as_ref().map_or(0, |t| t["times"].as_u64().unwrap_or(0) + t["then"][2].as_u64().unwrap_or(0));
+    for ask in before.into_iter().chain(trouble) {
+        server.ask(ask);
+    }
+    app.change_all(&keys, &MailAction::Archive);
+    let until = Instant::now() + Duration::from_secs(30);
+    while server.made("next") < troubles || app.store().pending_changes(&app.account).expect("pending") > 0 {
+        assert!(Instant::now() < until, "the move never ended: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for at in ["INBOX", "Archive"] {
+        server.ask(json!({"do": "tidy", "user": USER, "in": at}));
+    }
+    Some((server.has("INBOX", &ids), server.has("Archive", &ids)))
+}
+
+/// Cut off after the copy; and before the next try the copy is marked as deleted at another device. It
+/// goes as that one tidies up: the original stays, for there is no other.
+#[test]
+fn an_original_stays_whose_copy_is_marked_as_deleted() {
+    let trouble = json!({"do": "next", "asked": "^UID COPY", "how": "lose_marked", "times": 1});
+    let Some(left) = archived_and_tidied("copy-marked", None, Some(trouble)) else { return };
+    assert_eq!(left, (1, 0));
+}
+
+/// The same, cut off one step later: by then the original has a mark of its own, ours, and would go with it.
+#[test]
+fn an_original_that_stays_has_no_mark_left_of_ours() {
+    let trouble = json!({"do": "next", "asked": "^UID STORE .*\\+FLAGS.*Deleted", "how": "lose_marked", "times": 1});
+    let Some(left) = archived_and_tidied("both-marked", None, Some(trouble)) else { return };
+    assert_eq!(left, (1, 0));
+}
+
+/// And the connection goes again, as that mark is to come off: the next look finds things as they were,
+/// and takes it off then.
+#[test]
+fn a_mark_that_did_not_come_off_comes_off_at_the_next_look() {
+    let trouble = json!({"do": "next", "asked": "^UID STORE .*\\+FLAGS.*Deleted", "how": "lose_marked", "times": 1, "then": ["^UID STORE .*-FLAGS.*Deleted", "cut", 1]});
+    let Some(left) = archived_and_tidied("both-marked-cut", None, Some(trouble)) else { return };
+    assert_eq!(left, (1, 0));
+}
+
+/// A mail without a Message-ID.
+fn nameless() -> Value {
+    json!({"do": "put", "user": USER, "in": "INBOX", "raw": format!("From: Ana <ana@shop.example>\r\nTo: {USER}\r\nSubject: No name\r\nDate: {{now}}\r\n\r\nHello.\r\n")})
+}
+/// Our mark is on the original, and the connection goes.
+fn cut_after_our_mark(how: &str) -> Option<Value> {
+    Some(json!({"do": "next", "asked": "^UID STORE .*\\+FLAGS.*Deleted", "how": how, "times": 1}))
+}
+
+/// Without a Message-ID nobody can say which copy is its own, so both stay. The original had our mark, and
+/// went as another program tidied up; and the copy, as one of two, may be gone by then.
+#[test]
+fn an_original_without_a_message_id_stays_without_our_mark() {
+    let Some(left) = archived_there("nameless", Some("-MOVE"), nameless(), None, cut_after_our_mark("lose")) else { return };
+    assert_eq!(left, (1, 1));
+}
+
+/// The same where two there look like it.
+#[test]
+fn an_original_with_two_that_match_stays_without_our_mark() {
+    let Some(left) = archived_and_tidied("two-match", None, cut_after_our_mark("lose_twice")) else { return };
+    assert_eq!(left, (1, 2));
+}
+
+/// And where the folder it was to go to is deleted, with the copy in it: the original is all there is.
+#[test]
+fn an_original_whose_new_folder_is_deleted_stays_without_our_mark() {
+    let Some(left) = archived_and_tidied("no-archive", None, cut_after_our_mark("lose_dropped")) else { return };
+    assert_eq!(left, (1, 0));
+}
+
+/// A server that moves by itself is never asked to mark anything: a mark there is another program's, and
+/// stays, also where the move is given up.
+#[test]
+fn a_mark_that_cannot_be_ours_stays() {
+    let mark = json!({"do": "mark_deleted", "user": USER, "in": "INBOX", "n": 1});
+    let trouble = json!({"do": "next", "asked": "^UID MOVE", "how": "cut", "times": 1});
+    let Some(left) = archived_there("their-mark", None, nameless(), Some(mark), Some(trouble)) else { return };
+    assert_eq!(left, (0, 0));
+}
+
+/// Another program had marked the mail as deleted, which nobody sees here. Archived, it is kept: the copy
+/// doesn't have the mark.
+#[test]
+fn an_archived_mail_loses_a_mark_it_had() {
+    let mark = json!({"do": "mark_deleted", "user": USER, "in": "INBOX", "n": 1});
+    let Some(left) = archived_and_tidied("was-marked", Some(mark), None) else { return };
+    assert_eq!(left, (0, 1));
+}
+
+/// The server is too busy to take the original away. It was left for the next try, and in both places
+/// till then: for good, where the folder got new numbers meanwhile or another device moved the copy on.
+#[test]
+fn a_move_the_server_is_too_busy_to_finish_is_finished_at_once() {
+    // (The next try would come in five minutes.)
+    for (n, asked) in ["^UID STORE .*\\+FLAGS.*Deleted", "^UID EXPUNGE"].into_iter().enumerate() {
+        archived_in_spite_of(&format!("busy-move-{n}"), Duration::from_secs(3_600), json!({"do": "next", "asked": asked, "how": "busy", "times": 2}));
+    }
+}
+/// A warning in the middle of it ("* NO [UNAVAILABLE]") is not the answer, which is still to come. Taken
+/// for it and asked again, every command took the one before it's answer: a no to taking the original away
+/// went unnoticed, and the original stayed there marked as deleted.
+#[test]
+fn a_warning_is_not_taken_for_the_answer() {
+    let folder = Folder::new("warned-move");
+    let Some((mut server, app, ids)) = five_archived(&folder, json!({"do": "next", "asked": "^UID STORE .*\\+FLAGS.*Deleted", "how": "warn", "times": 1})) else { return };
+    server.ask(json!({"do": "deny", "asked": "^UID EXPUNGE"}));
+    let until = Instant::now() + Duration::from_secs(30);
+    while server.made("next") == 0 || server.made("denied") == 0 || app.store().pending_changes(&app.account).expect("pending") > 0 {
+        assert!(Instant::now() < until, "warned {}, refused {}: {:?}", server.made("next"), server.made("denied"), app.store().pending_changes(&app.account));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    server.ask(json!({"do": "tidy", "user": USER, "in": "INBOX"}));
+    assert_eq!(server.has("INBOX", &ids), 5, "marked as deleted, and nobody noticed that they stayed");
+}
+/// The connection goes between the two. The next try finds the copy, and takes the original away.
+#[test]
+fn a_move_cut_off_before_its_original_went_is_finished() {
+    for (n, asked) in ["^UID COPY", "^UID STORE .*\\+FLAGS.*Deleted", "^UID EXPUNGE"].into_iter().enumerate() {
+        archived_in_spite_of(&format!("cut-move-{n}"), Duration::from_secs(3), json!({"do": "next", "asked": asked, "how": "lose", "times": 1}));
     }
 }
 

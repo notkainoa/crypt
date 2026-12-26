@@ -19,6 +19,10 @@ tokio::task_local! { pub static HISTORY: std::sync::Arc<s::download::Progress>; 
 pub fn let_go() {
     wire::let_go();
 }
+/// Closes an account's, once it is removed.
+pub fn let_go_of(host: &str, port: u16, user: &str) {
+    wire::let_go_of(host, port, user);
+}
 fn stage(name: &'static str, position: Option<(usize, usize)>) {
     let _observed = HISTORY.try_with(|p| p.stage(name, position));
 }

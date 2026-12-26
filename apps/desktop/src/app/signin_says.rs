@@ -101,6 +101,13 @@ fn of_two_accounts_of_one_name_the_one_meant_is_signed_in() {
         assert_eq!(s.reauth_account().map(|a| &a.info.id), Some(id));
     }
     assert!(ran.rt.state.mail.directory().called("Work").is_none(), "nobody can tell which");
+    // Asked for by the name alone: no sheet of Google's, and nothing is signed in.
+    ran.rt.state.step(Event::CloseOverlay);
+    for ask in [Action::SignInAgain("Work".into()), Action::ChooseClientFor("Work".into())] {
+        ran.rt.update(|s, tx| s.account(ask, tx));
+        let s = &ran.rt.state;
+        assert!(s.accounts.form.reauth.is_none() && !s.accounts.form.busy() && *s.mail.overlay() == crate::mail::Overlay::None, "{:?}", s.accounts.form.reauth);
+    }
 }
 
 /// "Sign in again", closed, and then another account added: nothing of the first is left in the form, or

@@ -48,7 +48,7 @@ impl Worker {
     /// AccountInput::Microsoft: sign in with the person's own registration, then add the account
     /// (IMAP to read, SMTP to send). Test profiles name the stand-in (authority, IMAP, SMTP and
     /// the test CA), loopback only.
-    pub(super) fn ms_sign_in(&mut self, id: u64, input: MicrosoftInput) -> Result<()> {
+    pub(super) fn ms_sign_in(&mut self, id: u64, mut input: MicrosoftInput) -> Result<()> {
         Self::display_name(&input.name)?;
         let test = input.authority.is_some() || input.imap.is_some() || input.smtp.is_some() || input.test_ca.is_some();
         if test != self.fixture {
@@ -56,10 +56,13 @@ impl Worker {
         }
         let client = self.ms_client(&input)?;
         // Round 13: the name of a Microsoft account already here: sign it in again (as Google's).
-        let again = self.store.imap_accounts()?.into_iter().find(|c| c.oauth.is_some() && (c.display == input.name || c.name == input.name));
+        // From here on it goes by its id: its name can change, or be another's too.
+        let again = self.config(&input.name).ok().filter(|c| c.oauth.is_some());
+        if let Some(c) = &again {
+            input.name.clone_from(&c.name);
+        }
         if self.flows.values().any(|f| f.name == input.name)
-            || again.is_none() && self.store.imap_accounts()?.iter().any(|c| c.display == input.name || c.name == input.name)
-            || self.google_config(&input.name)?.is_some()
+            || again.is_none() && self.name_taken(&input.name)?
         {
             return Err(Fault::Invalid);
         }
@@ -121,7 +124,7 @@ impl Worker {
             .await;
             Done::Microsoft { id, input: input1, key: key1, result }
         });
-        self.flows.insert(id, google::Pending { asked: None, name, previous: None, tx: Some(tx), cancel: Some(cancel_tx), job });
+        self.flows.insert(id, google::Pending { asked: None, name, previous: again.map(|c| c.credential), tx: Some(tx), cancel: Some(cancel_tx), job });
         Ok(())
     }
     /// The registration an input names: the built-in one (refused while this build carries
@@ -140,9 +143,7 @@ impl Worker {
         Ok(c)
     }
     pub(super) fn finish_ms(&mut self, id: u64, input: MicrosoftInput, key: String, result: Result<MsSignedIn>) {
-        if self.flows.remove(&id).is_none() {
-            return;
-        }
+        let Some(flow) = self.flows.remove(&id) else { return };
         let r = result.and_then(|(refresh, address, d, caps)| {
             let client = self.ms_client(&input)?;
             // Round 13: the registration named in the one list of sign-in clients.
@@ -155,7 +156,12 @@ impl Worker {
             // Signed in again: the new refresh token in the account's own item, its registration
             // as given, and the account started afresh (as a new IMAP password does, but its
             // sending settings stay: they use the same token).
-            if let Some(c) = self.store.imap_accounts()?.into_iter().find(|c| c.name == key && c.oauth.is_some()) {
+            let here = self.store.imap_accounts()?.into_iter().find(|c| c.name == key && c.oauth.is_some());
+            // Removed since the page was opened, or another in its place: neither is what was signed in to.
+            if here.as_ref().map(|c| &c.credential) != flow.previous.as_ref() {
+                return Err(Fault::Stale);
+            }
+            if let Some(c) = here {
                 secrets::open(&self.dir, &c.credential, &c.host, self.fixture, c.file).and_then(|v| v.replace(&refresh)).map_err(secrets::account_fault)?;
                 let json = client.to_json();
                 if c.oauth.as_deref() != Some(json.as_str()) {
@@ -181,6 +187,13 @@ impl Worker {
                 return Ok(Answer::Connected);
             }
             let (imap_host, imap_port) = input.imap.clone().unwrap_or((ms::IMAP_HOST.to_owned(), 993));
+            // (Added meanwhile, or by another way.)
+            if self.store.imap_accounts()?.iter().any(|c| same_mailbox((&c.host, &c.user), (&imap_host, &address))) {
+                return Err(Self::already_here());
+            }
+            if self.name_taken(&input.name)? {
+                return Err(Fault::Invalid);
+            }
             let (smtp_host, smtp_port) = input.smtp.clone().unwrap_or((ms::SMTP_HOST.to_owned(), 587));
             let c = ImapAccount {
                 writes: false,

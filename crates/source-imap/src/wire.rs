@@ -441,6 +441,9 @@ pub(crate) struct Wire {
     gmail: bool,
     /// Every answer has been read to its end: the next command can follow.
     clean: bool,
+    /// The last command had its own answer, a yes or a no: the server says nothing more of it. (Not so
+    /// after a warning in between, "* NO …", whose command is still being done.)
+    pub(super) answered: bool,
     caps: Vec<String>,
     /// What `enable_condstore` answered on this connection.
     enabled: Option<bool>,
@@ -478,6 +481,8 @@ struct Home {
     places: Arc<tokio::sync::Semaphore>,
     most: usize,
     idle: std::sync::Mutex<Vec<Idle>>,
+    /// The account was removed: nothing waits here any more.
+    over: std::sync::atomic::AtomicBool,
 }
 type Homes = std::collections::HashMap<(String, u16, String), Arc<Home>>;
 static HOMES: std::sync::LazyLock<std::sync::Mutex<Homes>> = std::sync::LazyLock::new(Default::default);
@@ -486,6 +491,17 @@ pub(crate) fn let_go() {
     for home in HOMES.lock().unwrap_or_else(|p| p.into_inner()).values() {
         home.waiting().clear();
     }
+}
+/// The account was removed: its waiting connections are closed, and those in use as they are done.
+pub(crate) fn let_go_of(host: &str, port: u16, user: &str) {
+    let gone = HOMES.lock().unwrap_or_else(|p| p.into_inner()).remove(&whose(host, port, user));
+    if let Some(home) = gone {
+        home.over.store(true, std::sync::atomic::Ordering::SeqCst);
+        home.waiting().clear();
+    }
+}
+fn whose(host: &str, port: u16, user: &str) -> (String, u16, String) {
+    (host.trim_end_matches('.').to_ascii_lowercase(), port, user.to_ascii_lowercase())
 }
 impl Home {
     fn waiting(&self) -> std::sync::MutexGuard<'_, Vec<Idle>> {
@@ -548,6 +564,10 @@ impl Drop for Lease {
         let Some((home, login)) = wire.home.clone() else { return };
         let place = wire._slot.take();
         home.waiting().push(Idle { wire, login, since: std::time::Instant::now() });
+        if home.over.load(std::sync::atomic::Ordering::SeqCst) {
+            home.waiting().clear();
+            return;
+        }
         // Only now: whoever waits for a place finds the connection.
         drop(place);
         runtime.spawn(async move {
@@ -1126,16 +1146,17 @@ impl Wire {
         // hydration and writes cannot pile onto a server's connection cap (e.g. iCloud, Dovecot,
         // Gmail). Gmail permits 15 simultaneous IMAP connections; general IMAP servers often cap
         // closer to 10 across all devices, so keep one Crypt instance at most 4 per account.
-        let host = c.host.trim_end_matches('.').to_ascii_lowercase();
+        let whose = whose(&c.host, c.port, &c.user);
+        let host = &whose.0;
         let gmail = host == "imap.gmail.com" || host == "imap.googlemail.com";
         // (Two servers can stand behind one name.)
         let home = HOMES
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .entry((host, c.port, c.user.to_ascii_lowercase()))
+            .entry(whose)
             .or_insert_with(|| {
                 let most = if gmail { 6 } else { 4 };
-                Arc::new(Home { places: Arc::new(tokio::sync::Semaphore::new(most)), most, idle: Default::default() })
+                Arc::new(Home { places: Arc::new(tokio::sync::Semaphore::new(most)), most, idle: Default::default(), over: Default::default() })
             })
             .clone();
         let slot = Some(
@@ -1203,7 +1224,7 @@ impl Wire {
                 _slot: None,
                 refusal: None,
                 gmail: false,
-                clean: false,
+                clean: false, answered: false,
                 caps: vec![],
                 enabled: None,
                 home: None,
@@ -1271,7 +1292,7 @@ impl Wire {
             _slot: None,
             refusal: None,
             gmail: false,
-            clean: false,
+            clean: false, answered: false,
             caps: vec![],
             enabled: None,
             home: None,
@@ -1702,6 +1723,7 @@ impl Wire {
         if let Some(body) = body {
             self.client.enqueue_command(Command::new("G", body).map_err(|_| Error::Protocol)?);
         }
+        let mut answered = false;
         let work = async {
             let mut first = Some(std::time::Instant::now());
             let mut meter = Metered { client: &mut self.client, bytes: 0, extension };
@@ -1833,6 +1855,9 @@ impl Wire {
                     }
                     Err(e) => return Err(transport(e)),
                 };
+                if let Event::StatusReceived { status: Status::Tagged(t) } | Event::CommandRejected { status: Status::Tagged(t), .. } = &ev && t.tag.inner() == "G" {
+                    answered = true;
+                }
                 match ev {
                     Event::StatusReceived { status: Status::Bye(b) } => {
                         return Err(if login && too_many_logins(b.text.inner()) {
@@ -2017,6 +2042,7 @@ impl Wire {
         };
         let done = if download.is_some() { work.await } else { timeout(cmd_timeout(), work).await.map_err(|_| Error::Offline)? };
         self.refusal = refusal;
+        self.answered = answered;
         self.clean = matches!(done, Ok(_) | Err(Error::Refused));
         done
     }
@@ -2217,7 +2243,7 @@ mod gmail_tests {
                 _slot: None,
                 refusal: None,
                 gmail: false,
-                clean: false,
+                clean: false, answered: false,
                 caps: vec![],
                 enabled: None,
                 home: None,
@@ -2355,7 +2381,7 @@ mod gmail_tests {
                     _slot: None,
                     refusal: None,
                     gmail: false,
-                    clean: false,
+                    clean: false, answered: false,
                     caps: vec![],
                     enabled: None,
                     home: None,
@@ -2792,7 +2818,7 @@ mod gmail_tests {
                 _slot: None,
                 refusal: None,
                 gmail: false,
-                clean: false,
+                clean: false, answered: false,
                 caps: vec![],
                 enabled: None,
                 home: None,

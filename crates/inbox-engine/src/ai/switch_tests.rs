@@ -262,6 +262,31 @@ impl App {
     }
 }
 
+/// An invitation to an event that is still to come: the sorting ends all the same, and says so.
+#[test]
+fn an_event_to_come_keeps_no_sorting_open() {
+    let provider = Provider::start("", BUSY);
+    let folder = Folder(std::env::temp_dir().join(format!("aplos-ai-switch-invited-{}", uuid::Uuid::new_v4())));
+    seed(&folder.0, 0, false);
+    let store = inbox_store::Store::open(&folder.0, true).expect("the mailbox");
+    let tomorrow = inbox_api::LocalClock::now().now_ms + 86_400_000;
+    store.remember_invites("work", "e1", &[inbox_store::invites::InviteFact { uid: "kick@x".into(), asks: true, end_ms: Some(tomorrow), ..Default::default() }]).expect("kept");
+    drop(store);
+    let mut app = App::open(folder);
+    app.key("sk-one");
+    app.set(AiConfigPatch { provider: Some(AiProviderId::OpenAi), triage_model: Some("model-one".into()), custom_base_url: Some(provider.address.clone()), auto_triage: Some(true), ..AiConfigPatch::default() });
+    app.ask(Command::TriageRunInbox { mode: inbox_api::TriageRunMode::RetriageAll, scope: None });
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let Answer::TriageStatus(status) = app.ask(Command::TriageStatus) else { panic!("no status") };
+        if status.triaged_count == 1 && status.pending_count == 0 && status.in_flight_mode.is_none() && status.last_run_summary.is_some() {
+            break;
+        }
+        assert!(Instant::now() < until, "it never ended: {status:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// OpenAI turns the mail away three times. Nothing asks it again, until `change`.
 fn given_up(name: &str, provider: &Provider, change: impl FnOnce(&mut App)) {
     let mut app = App::start(name, &provider.address);

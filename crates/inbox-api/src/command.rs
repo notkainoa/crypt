@@ -285,7 +285,8 @@ pub enum Command {
     /// Refused "notInvited" when it names none of the account's addresses. Answers Submission.
     /// A series and a moved date of it share a uid in one message: `instance`, as
     /// `InvitationFacts.instance` gave it, says which is answered (None: the first with that uid).
-    /// An empty uid, from someone who answers before the file is read: the message's first request.
+    /// An empty uid, from someone who answers before the file is read: the one still open. Refused
+    /// "invitationSeveral" when there is more than one.
     RespondInvitation {
         key: Key,
         message: String,

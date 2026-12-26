@@ -1498,6 +1498,15 @@ impl Worker {
         });
     }
 
+    /// The next tick: as the earliest that was put off is due, or as an event ends whose invitation
+    /// waits, whichever is first. (That one belongs to no run, and holds up the end of none.)
+    fn triage_again(&mut self, due_ms: Option<i64>, now: i64) {
+        let end = self.store.next_invite_end(now).ok().flatten();
+        if let Some(at) = due_ms.into_iter().chain(end).min() {
+            self.triage.next_tick = Some(Instant::now() + Duration::from_millis((at - now).clamp(50, 3_600_000) as u64));
+        }
+    }
+
     pub(super) fn triage_due(&self) -> Option<Instant> {
         if self.triage.in_flight > 0 && self.triage.active_flag.load(Ordering::Acquire) {
             return None;
@@ -1769,14 +1778,11 @@ impl Worker {
             }
         };
         if queued.is_empty() {
-            // V5: schedule next_tick from earliest deferred item if any remain.
-            let end = self.store.next_invite_end().ok().flatten();
-            if let Some(due_ms) = self.store.next_triage_due_ms().ok().flatten().into_iter().chain(end).min() {
-                let delay_ms = (due_ms - now).clamp(50, 3_600_000) as u64;
-                self.triage.next_tick = Some(Instant::now() + Duration::from_millis(delay_ms));
-            } else if self.triage.in_flight_mode.is_some() {
+            let due = self.store.next_triage_due_ms().ok().flatten();
+            if due.is_none() && self.triage.in_flight_mode.is_some() {
                 self.finish_triage_run(None, None);
             }
+            self.triage_again(due, now);
             // Quiet again: the last notice may have told an older count.
             if self.triage.count_due {
                 self.tell_triage(Count::Recent, None);
@@ -2037,13 +2043,14 @@ impl Worker {
                     Duration::from_secs(5)
                 };
                 self.triage.next_tick = Some(Instant::now() + wait);
-            } else if let Ok(Some(due_ms)) = self.store.next_triage_due_ms() {
-                let delay_ms = (due_ms - now2).clamp(50, 3_600_000) as u64;
-                self.triage.next_tick = Some(Instant::now() + Duration::from_millis(delay_ms));
-            } else if dequeued_count > 0 || self.triage.in_flight_mode.is_some() {
-                // V6: always emit terminal TriageProgress when queue drains — even if all results
-                // were Unchanged!
-                self.finish_triage_run(None, None);
+            } else {
+                let due = self.store.next_triage_due_ms().ok().flatten();
+                if due.is_none() && (dequeued_count > 0 || self.triage.in_flight_mode.is_some()) {
+                    // V6: always emit terminal TriageProgress when queue drains — even if all results
+                    // were Unchanged!
+                    self.finish_triage_run(None, None);
+                }
+                self.triage_again(due, now2);
             }
         }
     }

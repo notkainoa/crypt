@@ -588,7 +588,7 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
         // Round 11: adopt one account's client now, keychain prompts allowed (the person asked).
         ["account", "adopt-now", name] => {
             let e::Answer::Directory(d) = cl.ask(e::Command::Directory)? else { return Err("invalid directory reply".into()) };
-            let a = d.accounts.iter().find(|a| a.info.name == *name || a.info.id == *name).ok_or("unknown account")?.info.id.clone();
+            let a = called(&d, name)?.info.id.clone();
             match cl.ask(e::Command::AdoptClientNow { account: a }) {
                 Ok(_) => println!("adoption=done"),
                 Err(f) => println!("adoption=held why={f}"),
@@ -597,7 +597,7 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
         // Round 10: the previous client's sign-in after a move: revoke it at Google, or keep it.
         ["account", "old-grant", name, verb @ ("revoke" | "keep")] => {
             let e::Answer::Directory(d) = cl.ask(e::Command::Directory)? else { return Err("invalid directory reply".into()) };
-            let a = d.accounts.iter().find(|a| a.info.name == *name || a.info.id == *name).ok_or("unknown account")?.info.id.clone();
+            let a = called(&d, name)?.info.id.clone();
             cl.ask(if *verb == "revoke" { e::Command::RevokeOldGrant { account: a } } else { e::Command::KeepOldGrant { account: a } })?;
             println!("old_grant={}", if *verb == "revoke" { "revoked" } else { "kept-at-google-forgotten-here" });
         }
@@ -1328,8 +1328,8 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
         ["delivery-check", rest @ ..] if rest.contains(&"--identities") || rest.contains(&"--from") => identities::run(cl, rest)?,
         ["delivery-check", rest @ ..] if rest.contains(&"--cleanup") => {
             let names = delivery::accounts_named(rest);
-            let catalog = inbox_store::Store::open(&cl.path, false)?.catalog()?;
-            let ids: Vec<String> = names.iter().map(|n| catalog.accounts.iter().find(|x| x.name == *n || x.id == *n).map(|x| x.id.clone()).ok_or_else(|| format!("{n} isn't an account of this profile"))).collect::<std::result::Result<_, _>>()?;
+            let st = inbox_store::Store::open(&cl.path, false)?;
+            let ids: Vec<String> = names.iter().map(|n| delivery::account(&st, n)?.map(|x| x.id).ok_or_else(|| format!("{n} isn't an account of this profile, or several have that name").into())).collect::<Result<_>>()?;
             if ids.is_empty() {
                 return Err("delivery-check ACCOUNT [OTHER] --cleanup".into());
             }
@@ -2483,7 +2483,7 @@ fn perf(cl: &mut Client, args: &[&str], started: Instant) -> Result<()> {
 /// optionally while the account's own download runs (round 9, item 4).
 fn earlier_timing(cl: &mut Client, account: &str, thread: &str, opts: &[&str]) -> Result<()> {
     let directory = cl.directory()?;
-    let id = directory.accounts.iter().find(|a| a.info.name == account || a.info.id == account).map(|a| a.info.id.clone()).ok_or("unknown account")?;
+    let id = called(&directory, account)?.info.id.clone();
     let count: usize = opt(opts, "--count").map(str::parse).transpose()?.unwrap_or(20);
     let end = Instant::now() + Duration::from_secs(1800);
     if opts.contains(&"--during-backfill") {
@@ -2533,4 +2533,10 @@ fn earlier_timing(cl: &mut Client, account: &str, thread: &str, opts: &[&str]) -
     let ms: Vec<u128> = done.iter().map(|d| d.0).collect();
     println!("hydrate asked={} answered={} failed={} first_ms={} median_ms={} last_ms={} start_epoch_ms={}", ids.len(), done.len(), done.iter().filter(|d| !d.1).count(), ms.first().copied().unwrap_or(0), ms.get(ms.len() / 2).copied().unwrap_or(0), ms.last().copied().unwrap_or(0), started_epoch);
     Ok(())
+}
+
+/// An account by its id, or by its name where no other has that.
+fn called<'a>(d: &'a e::DirectoryPage, which: &str) -> Result<&'a e::Account> {
+    let several = "several accounts have that name: give the account's id";
+    e::account_called(&d.accounts, which).ok_or_else(|| if d.accounts.iter().any(|a| a.info.name == which) { several } else { "unknown account" }.into())
 }

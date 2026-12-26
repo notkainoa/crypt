@@ -380,7 +380,7 @@ pub(super) struct Mesh {
     /// their end while this server fetched them.
     reached: BTreeSet<String>,
     fresh: BTreeSet<String>,
-    reach: BTreeMap<String, Reach>,
+    pub(super) reach: BTreeMap<String, Reach>,
     /// The service is joining this server to another's list (MeshHandle::joining), since: its mail is
     /// that one's to lead.
     joining: Option<Instant>,
@@ -833,10 +833,16 @@ impl Worker {
         if slept {
             self.mesh.reached.clear();
             self.mesh.fresh.clear();
-            // A look in a round's place that was on its way as the computer fell asleep is asked again.
+            // A look in a round's place that was on its way as the computer fell asleep is asked again,
+            // and whoever pressed for it hears that it came to nothing: kept, no other press got through.
             for (a, _) in std::mem::take(&mut self.mesh.reach).into_iter().filter(|(_, r)| r.running) {
-                if self.waits_out(&a) && let Some(w) = self.accounts.get_mut(&a) {
+                let waits = self.waits_out(&a);
+                let Some(w) = self.accounts.get_mut(&a).filter(|w| w.job.is_none()) else { continue };
+                if waits {
                     w.due = Instant::now();
+                }
+                if let Some(id) = w.request.take() {
+                    self.reply(id, Err(Fault::Offline));
                 }
             }
         }

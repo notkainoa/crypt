@@ -77,7 +77,7 @@ fn an_invitation_waits_only_while_there_is_something_to_answer() {
     st.remember_invites(A, "ask", &[event(0)]).unwrap();
     assert_eq!(st.invitation_open(A, "ask", NOW).unwrap(), Some(true));
     // Over.
-    assert_eq!(st.next_invite_end().unwrap(), Some(NOW + HOUR));
+    assert_eq!(st.next_invite_end(NOW).unwrap(), Some(NOW + HOUR));
     assert_eq!(st.invitation_open(A, "ask", NOW + 2 * HOUR).unwrap(), Some(false));
     // For somebody else, and a file that holds no event.
     st.remember_invites(A, "dana", &[InviteFact { uid: "other@x".into(), asks: false, ..event(0) }]).unwrap();
@@ -91,6 +91,24 @@ fn an_invitation_waits_only_while_there_is_something_to_answer() {
     assert_eq!(st.invitation_open(A, "ask", NOW).unwrap(), Some(false));
     assert!(st.called_off_since(A, "ask", "kick@x", "").unwrap() && st.invitation_replaced(A, "ask", "kick@x", "").unwrap());
     assert_eq!(st.same_event(A, "off").unwrap(), ["t1"]);
+    drop(st);
+    let db = rusqlite::Connection::open(dir.0.join("inbox.sqlite")).unwrap();
+    // From Spam nothing is called off, whoever it says it is from; nor from Trash, thrown away unread.
+    let open_while = |role: &str, unread: bool| {
+        db.execute("UPDATE collections SET role=?1 WHERE id='alpha:inbox'", [role]).unwrap();
+        db.execute("UPDATE entries SET unread=?1 WHERE id='off'", [unread]).unwrap();
+        Store::open(&dir.0, false).unwrap().invitation_open(A, "ask", NOW).unwrap()
+    };
+    assert_eq!(open_while("junk", false), Some(true));
+    assert_eq!(open_while("trash", true), Some(true));
+    assert_eq!(open_while("trash", false), Some(false), "read, and then thrown away");
+    assert_eq!(open_while("inbox", true), Some(false));
+    // The same file from a stranger, who only knows the event: it calls nothing off.
+    db.execute("UPDATE entries SET endpoint='mallory@example.net' WHERE id='off'", []).unwrap();
+    drop(db);
+    let st = Store::open(&dir.0, false).unwrap();
+    assert_eq!(st.invitation_open(A, "ask", NOW).unwrap(), Some(true));
+    assert!(!st.called_off_since(A, "ask", "kick@x", "").unwrap() && !st.invitation_replaced(A, "ask", "kick@x", "").unwrap());
 }
 
 #[test]
@@ -102,6 +120,20 @@ fn an_event_that_ends_is_told_once() {
     assert_eq!(st.invites_ended(NOW).unwrap(), []);
     assert_eq!(st.invites_ended(NOW + 2 * HOUR).unwrap(), [(A.to_owned(), "t1".to_owned())]);
     assert_eq!(st.invites_ended(NOW + 2 * HOUR).unwrap(), []);
+}
+
+/// A whole day ends as the person's own clock says, wherever they are by then.
+#[test]
+fn a_whole_day_ends_by_the_persons_own_clock() {
+    let dir = Dir(std::env::temp_dir().join(format!("inbox-invites-{}", inbox_mail::new_id())));
+    let st = mailbox(&dir, &[("ask", "t1", NOW - 5 * HOUR)]);
+    let ahead = i64::from(inbox_api::LocalClock::system(NOW).offset_s) * 1000;
+    st.remember_invites(A, "ask", &[InviteFact { end_ms: Some(NOW + HOUR + ahead), wall: true, ..event(0) }]).unwrap();
+    assert_eq!(st.next_invite_end(NOW).unwrap(), Some(NOW + HOUR));
+    assert_eq!(st.invitation_open(A, "ask", NOW + HOUR - 1).unwrap(), Some(true));
+    assert_eq!(st.invites_ended(NOW + HOUR - 1).unwrap(), []);
+    assert_eq!(st.invitation_open(A, "ask", NOW + HOUR).unwrap(), Some(false));
+    assert_eq!(st.invites_ended(NOW + HOUR).unwrap().len(), 1);
 }
 
 /// Going back to the version before, which doesn't know this table: it opens the mailbox, and a mail

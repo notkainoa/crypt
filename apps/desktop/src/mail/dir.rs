@@ -609,8 +609,7 @@ impl Dir {
 
     /// By its id, or by its name where no other has that.
     pub fn called(&self, which: &str) -> Option<&Account> {
-        let mut named = self.accounts.iter().filter(|a| a.info.name == which);
-        self.account(which).or_else(|| named.next().filter(|_| named.next().is_none()))
+        inbox_api::account_called(&self.accounts, which)
     }
 
     pub fn rights(&self, account: &str) -> Rights {
@@ -951,6 +950,7 @@ pub fn answer_unsent(f: Fault) -> String {
         Fault::Invalid => return "This invitation can't be answered from here.".to_owned(),
         Fault::Provider(p) if p.reason == "invitationOver" => return "Your answer wasn't sent. This event is over.".to_owned(),
         Fault::Provider(p) if p.reason == "invitationOff" => return "Your answer wasn't sent. This event was called off or changed. Look for a newer email about it.".to_owned(),
+        Fault::Provider(p) if p.reason == "invitationSeveral" => return crate::words::SEVERAL_EVENTS.to_owned(),
         Fault::Provider(p) if p.reason == "notInvited" => return "Your answer wasn't sent. The invitation is for an address this account doesn't have.".to_owned(),
         Fault::Provider(p) if p.kind == FailureKind::RateLimited => "The server is busy.",
         Fault::Provider(p) if p.kind == FailureKind::Unavailable => "The server is unavailable for now.",

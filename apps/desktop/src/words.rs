@@ -1132,6 +1132,8 @@ pub const NO_SPAM: &str = "This account has no Spam folder.";
 /// What the demo's made-up mail can't do.
 pub const DEMO_SPAM: &str = "This is made-up mail, and it has no Spam folder.";
 pub const DEMO_ANSWER: &str = "This is made-up mail, so there's nobody to send your answer to.";
+/// Accept pressed in the list on a mail with more than one event to answer.
+pub const SEVERAL_EVENTS: &str = "This email has more than one event, so no answer was sent. Answer the one shown in it.";
 pub const DEMO_REMINDER: &str = "This is made-up mail, so nothing can be put off until later.";
 pub const NO_LABELS: &str = "There are no labels here.";
 pub const FOLDERS: &str = "Folders";

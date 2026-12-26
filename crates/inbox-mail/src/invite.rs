@@ -133,6 +133,10 @@ pub struct When {
     pub floating: bool,
     /// A whole day (VALUE=DATE).
     pub date_only: bool,
+    /// The file names a zone that is neither in it nor in the system's list: `utc_ms` reads the time as
+    /// if it were UTC, and can be half a day off.
+    #[serde(default)]
+    pub unknown_zone: bool,
 }
 
 /// One event of a calendar file.
@@ -170,18 +174,80 @@ pub struct Invitation {
     pub vtimezones: Vec<String>,
 }
 
-/// The last moment a series can reach by its rule ("…;UNTIL=20260131T235959Z"), a day on for a date;
-/// None for one that goes on, or stops after a number of times.
-pub fn series_ends(rule: &str) -> Option<i64> {
-    let until = rule.split(';').find_map(|p| p.trim().strip_prefix("UNTIL="))?;
-    let digits: String = until.chars().filter(char::is_ascii_digit).collect();
+/// A start or an end, as far as it says when an event is over (the fields of `When`).
+#[derive(Clone, Copy, Debug)]
+pub struct Point {
+    pub utc_ms: i64,
+    pub date_only: bool,
+    pub floating: bool,
+    pub unknown_zone: bool,
+}
+
+/// Where a series stops by its rule.
+enum Until {
+    Utc(i64),
+    /// A time on a wall, no zone told.
+    Wall(i64),
+    /// Midnight of the last day.
+    Day(i64),
+}
+fn until(rule: &str) -> Option<Until> {
+    let v = rule.split(';').find_map(|p| p.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case("UNTIL")).map(|(_, v)| v.trim()))?;
+    let digits: String = v.chars().filter(char::is_ascii_digit).collect();
     let n = |r: std::ops::Range<usize>| digits.get(r).and_then(|d| d.parse::<i64>().ok());
     let (y, m, d) = (n(0..4)?, u32::try_from(n(4..6)?).ok()?, u32::try_from(n(6..8)?).ok()?);
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    let day = days_from_civil(y, m, d) * 86_400_000;
-    Some(day + n(8..14).map_or(86_400_000, |t| ((t / 10_000) * 3600 + (t / 100 % 100) * 60 + t % 100) * 1000))
+    let day = days_from_civil(y, m, d) * DAY_MS;
+    Some(match (n(8..10), n(10..12), n(12..14)) {
+        (Some(h @ 0..24), Some(mi @ 0..60), Some(s @ 0..=60)) => {
+            let at = day + ((h * 60 + mi) * 60 + s) * 1000;
+            if v.ends_with(['Z', 'z']) { Until::Utc(at) } else { Until::Wall(at) }
+        }
+        _ => Until::Day(day),
+    })
+}
+
+const DAY_MS: i64 = 86_400_000;
+/// How far behind Greenwich the last place on earth is.
+const LAST_ZONE_MS: i64 = 12 * 3_600_000;
+
+/// The moment an event is over, for everything that offers to answer it or sends the answer. None: not
+/// told, or it goes on (also a series that stops after a number of times). `offset_ms` is how far the
+/// person's clock is ahead of UTC at a moment. A whole day, and a time without a zone, are the person's
+/// own. In doubt (a zone nobody here knows, a rule that doesn't say whose clock it means) it is the
+/// latest it can be: an event taken for over can't be answered any more.
+pub fn over_ms(start: Option<Point>, end: Option<Point>, rule: Option<&str>, offset_ms: &dyn Fn(i64) -> i64) -> Option<i64> {
+    let told = |p: Option<Point>| p.filter(|p| p.utc_ms != 0);
+    let (start, end) = (told(start), told(end));
+    // What the person's clock shows then; the later one where it is changed that night.
+    let own = |wall: i64| {
+        let about = wall - offset_ms(wall);
+        about.max(wall - offset_ms(about))
+    };
+    let at = |wall: i64, by: Point| match by {
+        Point { date_only: true, .. } | Point { floating: true, .. } => own(wall),
+        Point { unknown_zone: true, .. } => wall + LAST_ZONE_MS,
+        _ => wall,
+    };
+    // An end that is a date is the day after the last (RFC 5545, 3.6.1); some write the last day itself,
+    // or none: a whole day is a day long at least.
+    let least = start.map(|s| if s.date_only { DAY_MS } else { 0 });
+    let once = end.or(start).map(|by| at(by.utc_ms.max(start.map_or(i64::MIN, |s| s.utc_ms + least.unwrap_or(0))), by));
+    let Some(rule) = rule else { return once };
+    // UNTIL is when the last one may still begin: it goes on for as long as each does.
+    let long = start.zip(end).map_or(0, |(s, e)| e.utc_ms - s.utc_ms).max(least.unwrap_or(0));
+    let last = match (until(rule)?, start) {
+        (Until::Day(day), Some(s)) if s.date_only => own(day + long),
+        (Until::Utc(ms) | Until::Wall(ms), Some(s)) if s.date_only => own(ms.div_euclid(DAY_MS) * DAY_MS + long).max(ms + long),
+        (Until::Utc(ms), _) => ms + long,
+        (Until::Wall(ms), Some(s)) if s.floating => own(ms) + long,
+        (Until::Day(day), Some(s)) if s.floating => own(day + DAY_MS) + long,
+        (Until::Wall(ms), _) => ms + LAST_ZONE_MS + long,
+        (Until::Day(day), _) => day + DAY_MS + LAST_ZONE_MS + long,
+    };
+    Some(once.map_or(last, |once| last.max(once)))
 }
 
 impl Invitation {
@@ -197,14 +263,10 @@ impl Invitation {
             && self.attendees.iter().any(|a| !a.address.is_empty() && mine(&a.address))
             && !self.organizer.as_ref().is_some_and(|o| !o.address.is_empty() && mine(&o.address))
     }
-    /// When it's over: its end, else its start; for a series, when its rule stops. None: not told, or
-    /// it goes on. A time without a zone is over a day later, wherever the person is.
-    pub fn ends_ms(&self) -> Option<i64> {
-        if let Some(r) = &self.recurrence {
-            return series_ends(&r.rule);
-        }
-        let w = self.end.as_ref().or(self.start.as_ref()).filter(|w| w.utc_ms != 0)?;
-        Some(w.utc_ms + if w.date_only || w.floating { 86_400_000 } else { 0 })
+    /// When it's over (`over_ms`).
+    pub fn over_ms(&self, offset_ms: &dyn Fn(i64) -> i64) -> Option<i64> {
+        let point = |w: &When| Point { utc_ms: w.utc_ms, date_only: w.date_only, floating: w.floating, unknown_zone: w.unknown_zone };
+        over_ms(self.start.as_ref().map(point), self.end.as_ref().map(point), self.recurrence.as_ref().map(|r| r.rule.as_str()), offset_ms)
     }
 }
 
@@ -1138,6 +1200,8 @@ enum Resolved {
     Vtz(usize),
     Iana(jiff::tz::TimeZone),
     Fixed(i32),
+    /// Neither the file nor the system knows it: read as UTC.
+    Unknown,
 }
 
 /// The file's VTIMEZONEs, and the zone names looked up so far.
@@ -1196,7 +1260,7 @@ impl Zones {
                 };
                 match iana {
                     Some(tz) => Resolved::Iana(tz),
-                    None => Resolved::Fixed(vtz.and_then(|i| self.list.get(i)).and_then(Zone::fallback).unwrap_or(0)),
+                    None => vtz.and_then(|i| self.list.get(i)).and_then(Zone::fallback).map_or(Resolved::Unknown, Resolved::Fixed),
                 }
             }
         };
@@ -1235,7 +1299,7 @@ impl Zones {
                 tz.to_ambiguous_timestamp(dt).compatible().ok().map(|t| t.as_second())
             }
             Some(Resolved::Fixed(o)) => Some(local - i64::from(*o)),
-            None => None,
+            Some(Resolved::Unknown) | None => None,
         };
         Some(utc.unwrap_or(local))
     }
@@ -1249,7 +1313,7 @@ impl Zones {
             Some(Resolved::Vtz(i)) => self.list.get(*i).and_then(|z| z.offset_at(utc).or_else(|| z.fallback())),
             Some(Resolved::Iana(tz)) => jiff::Timestamp::from_second(utc).ok().map(|t| tz.to_offset(t).seconds()),
             Some(Resolved::Fixed(o)) => Some(*o),
-            None => None,
+            Some(Resolved::Unknown) | None => None,
         };
         i64::from(o.unwrap_or(0))
     }
@@ -1276,6 +1340,12 @@ impl Zones {
         };
         let local = civil.secs();
         let utc = self.utc_of(&frame, local)?;
+        let unknown_zone = if let Frame::Zone(z) = &frame {
+            let at = self.resolve(z);
+            matches!(self.cache.get(at), Some((_, Resolved::Unknown)))
+        } else {
+            false
+        };
         let zone = match &frame {
             Frame::Utc => Some("UTC".to_string()),
             Frame::Zone(z) => Some(z.clone()),
@@ -1287,6 +1357,7 @@ impl Zones {
             wall: civil.wall(date),
             floating: matches!(frame, Frame::Floating),
             date_only: date,
+            unknown_zone,
         };
         Some((when, civil, frame))
     }
@@ -1297,7 +1368,7 @@ impl Zones {
         let (days, secs) = parse_duration(duration)?;
         if start.date_only {
             let c = Civil::from_secs(civil.secs().checked_add(days.checked_mul(86_400)?)?)?;
-            return Some(When { utc_ms: c.secs() * 1000, zone: None, wall: c.wall(true), floating: false, date_only: true });
+            return Some(When { utc_ms: c.secs() * 1000, zone: None, wall: c.wall(true), floating: false, date_only: true, unknown_zone: false });
         }
         let local = civil.secs().checked_add(days.checked_mul(86_400)?)?;
         Civil::from_secs(local)?;
@@ -1305,7 +1376,7 @@ impl Zones {
         let wall_secs = utc.checked_add(self.offset_of(frame, utc))?;
         let c = Civil::from_secs(wall_secs)?;
         Civil::from_secs(utc)?;
-        Some(When { utc_ms: utc * 1000, zone: start.zone.clone(), wall: c.wall(false), floating: start.floating, date_only: false })
+        Some(When { utc_ms: utc * 1000, zone: start.zone.clone(), wall: c.wall(false), floating: start.floating, date_only: false, unknown_zone: start.unknown_zone })
     }
 }
 
@@ -1718,16 +1789,58 @@ pub fn reply(inv: &Invitation, me: &str, partstat: Partstat, now_ms: i64, prodid
 }
 
 #[cfg(test)]
-mod series_tests {
-    use super::series_ends;
+mod over_tests {
+    use super::*;
+
+    const HOUR: i64 = 3_600_000;
+    const CALIFORNIA: i64 = -8 * HOUR;
+    const JAPAN: i64 = 9 * HOUR;
+
+    fn utc(at: &str) -> i64 {
+        at.parse::<jiff::Timestamp>().unwrap().as_millisecond()
+    }
+    /// When the event of these lines is over, on a clock that far ahead of UTC.
+    fn over(lines: &str, offset: i64) -> Option<i64> {
+        let file = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:choir@example.org\r\n{}\r\nSUMMARY:Choir\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n", lines.replace('|', "\r\n"));
+        parse(file.as_bytes()).unwrap()[0].over_ms(&|_| offset)
+    }
+
+    /// A whole day is the person's own, however its end is written: none, the day after, or the day itself.
+    #[test]
+    fn a_whole_day_is_over_when_the_persons_day_is() {
+        for lines in ["DTSTART;VALUE=DATE:20261224", "DTSTART;VALUE=DATE:20261224|DTEND;VALUE=DATE:20261225", "DTSTART;VALUE=DATE:20261224|DTEND;VALUE=DATE:20261224"] {
+            assert_eq!(over(lines, CALIFORNIA), Some(utc("2026-12-25T08:00:00Z")), "{lines}");
+            assert_eq!(over(lines, JAPAN), Some(utc("2026-12-24T15:00:00Z")), "{lines}");
+        }
+        assert_eq!(over("DTSTART;VALUE=DATE:20261224|DTEND;VALUE=DATE:20261227", 0), Some(utc("2026-12-27T00:00:00Z")));
+    }
 
     #[test]
-    fn a_series_ends_when_its_rule_does() {
-        // 2026-01-31T23:59:59Z, and the whole of a date.
-        assert_eq!(series_ends("FREQ=WEEKLY;UNTIL=20260131T235959Z;BYDAY=MO"), Some(1_769_903_999_000));
-        assert_eq!(series_ends("FREQ=WEEKLY;UNTIL=20260131"), Some(1_769_904_000_000));
+    fn a_time_is_over_at_its_end_and_one_without_a_zone_on_the_persons_clock() {
+        assert_eq!(over("DTSTART:20261224T170000Z|DTEND:20261224T180000Z", CALIFORNIA), Some(utc("2026-12-24T18:00:00Z")));
+        assert_eq!(over("DTSTART:20261224T170000Z", CALIFORNIA), Some(utc("2026-12-24T17:00:00Z")));
+        assert_eq!(over("DTSTART:20261224T170000|DTEND:20261224T180000", CALIFORNIA), Some(utc("2026-12-25T02:00:00Z")));
+        // In a zone nobody here knows: not before it is over everywhere.
+        assert_eq!(over("DTSTART;TZID=Mars:20261224T170000|DTEND;TZID=Mars:20261224T180000", JAPAN), Some(utc("2026-12-25T06:00:00Z")));
+    }
+
+    /// UNTIL is when the last one may begin. It lasts as long as the others.
+    #[test]
+    fn a_series_is_over_when_its_last_one_is() {
+        let series = |rule: &str| format!("DTSTART:20260105T170000Z|DTEND:20260105T183000Z|RRULE:{rule}");
+        for rule in ["FREQ=WEEKLY;UNTIL=20260126T170000Z;BYDAY=MO", "FREQ=WEEKLY;until=20260126t170000z"] {
+            assert_eq!(over(&series(rule), CALIFORNIA), Some(utc("2026-01-26T18:30:00Z")), "{rule}");
+        }
+        // Whose day or clock isn't said: it's over there too.
+        assert_eq!(over(&series("FREQ=WEEKLY;UNTIL=20260126"), CALIFORNIA), Some(utc("2026-01-27T13:30:00Z")));
+        assert_eq!(over(&series("FREQ=WEEKLY;UNTIL=20260126T170000"), CALIFORNIA), Some(utc("2026-01-27T06:30:00Z")));
+        // Whole days, with a date as the rule wants it, and with a moment as some write it.
+        let days = |until: &str| format!("DTSTART;VALUE=DATE:20260105|RRULE:FREQ=WEEKLY;UNTIL={until}");
+        assert_eq!(over(&days("20260126"), CALIFORNIA), Some(utc("2026-01-27T08:00:00Z")));
+        assert_eq!(over(&days("20260126T000000Z"), CALIFORNIA), Some(utc("2026-01-27T08:00:00Z")));
+        assert_eq!(over(&days("20260125T150000Z"), JAPAN), Some(utc("2026-01-26T15:00:00Z")));
         for on in ["FREQ=WEEKLY;BYDAY=MO", "FREQ=DAILY;COUNT=5", "FREQ=DAILY;UNTIL=soon", "FREQ=DAILY;UNTIL=20269999"] {
-            assert_eq!(series_ends(on), None, "{on}");
+            assert_eq!(over(&series(on), 0), None, "{on}");
         }
     }
 }

@@ -464,6 +464,13 @@ pub struct OldGrant {
     pub client: Option<String>,
     pub since_ms: i64,
 }
+/// The account meant by `which`: the one with that id, else the one of that name, where no other has
+/// it. Two accounts can share a name, and one's name can be another's id. The mailbox finds one the
+/// same way (`Store::find_account`).
+pub fn account_called<'a>(accounts: &'a [Account], which: &str) -> Option<&'a Account> {
+    let mut named = accounts.iter().filter(|a| a.info.name == which);
+    accounts.iter().find(|a| a.info.id == which).or_else(|| named.next().filter(|_| named.next().is_none()))
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DirectoryPage {
     /// The mail store was found damaged in this session and is being repaired now: hold on
