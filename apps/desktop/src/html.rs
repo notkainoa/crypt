@@ -481,7 +481,8 @@ impl Html {
                             continue;
                         }
                         let id = job.id.clone();
-                        let done = last_bg.during(last::On::Ahead, &id, || {
+                        let stage = last::stage(job.look.whole, job.images.is_some());
+                        let done = last_bg.during(last::On::Ahead, stage, &id, || {
                             let done = prepare(&engine_bg, job);
                             let went = done.result.as_ref().map(|_| ()).map_err(|_| ());
                             (done, went)
@@ -533,9 +534,14 @@ impl Html {
                         continue;
                     }
                     let id = job.id.clone();
-                    let done = last_ui.during(last::On::Open, &id, || {
+                    let stage = last::stage(job.look.whole, job.images.is_some());
+                    let pending_imgs = job.images_pending;
+                    let done = last_ui.during(last::On::Open, stage, &id, || {
                         let done = prepare(&engine_ui, job);
-                        let went = done.result.as_ref().map(|_| ()).map_err(|_| ());
+                        let went = match &done.result {
+                            Ok(doc) if !pending_imgs && !doc.fallback_verdict().should_fallback => Ok(()),
+                            _ => Err(()),
+                        };
                         (done, went)
                     });
                     open_ms += done.ms;
