@@ -175,6 +175,18 @@ pub enum ProviderError {
     ModelGone(&'static str),
     #[error("{0}")]
     Network(String),
+    /// Apple Intelligence can't be asked, and why.
+    #[error("{}", .0.sentence())]
+    NotReady(inbox_api::AppleAiState),
+    /// More than Apple Intelligence reads at once. Nothing was cut to make it fit, and nothing sent.
+    #[error("This is more than Apple Intelligence can read at once, so it didn't answer.")]
+    TooMuch,
+    /// It took too long, or stopped on the way.
+    #[error("{0}")]
+    AppleFailed(&'static str),
+    /// It won't answer this, however often it's asked.
+    #[error("{0}")]
+    Refused(&'static str),
     #[error("Malformed provider response: {0}")]
     Malformed(String),
     /// This computer's OpenCode isn't there, or what has its port isn't it.
@@ -197,7 +209,11 @@ impl ProviderError {
             | Self::ContextTooLong(_)
             | Self::Http { .. }
             | Self::ModelGone(_)
+            | Self::AppleFailed(_)
             | Self::Malformed(_) => "provider",
+            Self::NotReady(_) => "notReady",
+            Self::TooMuch => "tooLong",
+            Self::Refused(_) => "refused",
             Self::Cancelled => "cancelled",
         }
     }
@@ -241,6 +257,8 @@ pub fn default_base_url(provider: AiProviderId) -> &'static str {
         AiProviderId::OpenRouter => "https://openrouter.ai/api",
         AiProviderId::Ollama => "http://127.0.0.1:11434",
         AiProviderId::OpenCode => "http://127.0.0.1:4096",
+        // It has no address: a program on this Mac answers.
+        AiProviderId::AppleIntelligence => "",
     }
 }
 
@@ -252,6 +270,9 @@ pub fn resolve_base_url(
     provider: AiProviderId,
     custom: Option<&str>,
 ) -> Result<String, ProviderError> {
+    if provider == AiProviderId::AppleIntelligence {
+        return Ok(String::new());
+    }
     let raw = match custom.map(str::trim).filter(|s| !s.is_empty()) {
         Some(u) => u,
         None => return Ok(default_base_url(provider).to_owned()),
@@ -488,7 +509,7 @@ pub fn estimate_cost_microusd(
     tokens_in: u64,
     tokens_out: u64,
 ) -> u64 {
-    if matches!(provider, AiProviderId::Ollama | AiProviderId::OpenCode) {
+    if provider.answers_here() {
         return 0;
     }
     let m = model.to_ascii_lowercase();
@@ -875,7 +896,7 @@ fn says_model_is_gone(
                 .iter()
                 .any(|q| m.contains(&format!("model {q}{model}{q} not found")))
         }),
-        AiProviderId::OpenRouter | AiProviderId::OpenCode => false,
+        AiProviderId::OpenRouter | AiProviderId::OpenCode | AiProviderId::AppleIntelligence => false,
     }
 }
 
@@ -916,6 +937,7 @@ pub async fn complete(
 ) -> Result<CompletionResponse, ProviderError> {
     let client = build_client(timeout)?;
     match target.provider {
+        AiProviderId::AppleIntelligence => super::apple::complete(req, timeout).await,
         AiProviderId::Gemini => complete_gemini(&client, target, req).await,
         AiProviderId::Anthropic => complete_anthropic(&client, target, req).await,
         AiProviderId::OpenAi | AiProviderId::OpenRouter | AiProviderId::Ollama => complete_openai_compat(&client, target, req).await,
@@ -936,6 +958,7 @@ where
 {
     let client = build_client(timeout)?;
     match target.provider {
+        AiProviderId::AppleIntelligence => super::apple::stream(req, timeout, Some(cancel), on_token).await,
         AiProviderId::Gemini => {
             stream_gemini(&client, target, req, cancel, &mut on_token).await
         }
@@ -1999,7 +2022,7 @@ fn openai_body<'a>(
                 }
             }
         }
-        AiProviderId::Gemini | AiProviderId::Anthropic | AiProviderId::OpenCode => {}
+        AiProviderId::Gemini | AiProviderId::Anthropic | AiProviderId::OpenCode | AiProviderId::AppleIntelligence => {}
     }
 
     OpenAiRequest {
@@ -2351,6 +2374,10 @@ pub async fn fetch_models(
         AiProviderId::OpenRouter => fetch_openrouter_models(&client, base_url, key).await,
         AiProviderId::Ollama => fetch_ollama_models(&client, base_url).await,
         AiProviderId::OpenCode => fetch_opencode_models(&client, base_url, key, opencode_cached).await,
+        AiProviderId::AppleIntelligence => match super::apple::state().await {
+            inbox_api::AppleAiState::Ready => Ok(provider.default_models()),
+            why => Err(ProviderError::NotReady(why)),
+        },
     }
 }
 
@@ -3311,7 +3338,9 @@ pub async fn test_provider(
         json_mode: false,
         reasoning: Some(EffectiveReasoning::Off),
     };
-    match complete(target, &req, TEST_TIMEOUT).await {
+    // (macOS loads Apple's model first when it hasn't been used for a while.)
+    let timeout = if provider == AiProviderId::AppleIntelligence { DEFAULT_TIMEOUT } else { TEST_TIMEOUT };
+    match complete(target, &req, timeout).await {
         Ok(resp) if resp.text.trim().is_empty() && !on_own_server(target) => AiProviderTestResult {
             provider,
             ok: false,
@@ -3324,7 +3353,7 @@ pub async fn test_provider(
             ok: true,
             model: Some(resp.model),
             latency_ms: Some(start.elapsed().as_millis() as u64),
-            message: "Connected".into(),
+            message: if provider == AiProviderId::AppleIntelligence { "It answered" } else { "Connected" }.into(),
         },
         Err(e) => AiProviderTestResult {
             provider,

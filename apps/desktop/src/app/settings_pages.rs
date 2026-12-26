@@ -177,6 +177,7 @@ fn it_is_plain_who_sorts_the_mail() {
         (AiConfigView::default(), "No AI is on.", "No AI is on, so none reads your mail."),
         (key_here.clone(), "Claude helps when you ask.", "Claude only helps when you ask, and what you ask about is sent to Anthropic."),
         (AiConfigView { auto_triage: true, ..key_here.clone() }, "Claude sorts new mail", "New mail, mail from the last 14 days (30 in the inbox) and older mail you scroll to are sent to Anthropic for sorting."),
+        (AiConfigView { provider: AiProviderId::AppleIntelligence, ..AiConfigView::default() }, "Apple Intelligence writes drafts.", concat!("Apple Intelligence only writes drafts when you ask for one, on ", mac!(), " alone. It can't answer questions about your mail yet.")),
         // Turned off with everything still set up.
         (AiConfigView { off: true, ..key_here }, "No AI is on.", "No AI is on, so none reads your mail."),
     ] {
@@ -195,7 +196,7 @@ fn it_is_plain_who_sorts_the_mail() {
             assert!(said.contains("On: new mail, mail from the last 14 days (30 in the inbox) and older mail you scroll to are sent to Anthropic for sorting."), "{said}");
         }
         // With none on, there is nothing of an AI's to set.
-        assert_eq!(has(&ran, "ai-auto-triage-switch"), !front.starts_with("No AI"), "{front}");
+        assert_eq!(has(&ran, "ai-auto-triage-switch"), !front.starts_with("No AI") && !front.starts_with("Apple"), "{front}");
     }
 }
 
@@ -400,6 +401,44 @@ fn another_macs_ai_is_said_as_it_is_and_changed_there() {
         assert!(said.contains("Aplos sorts your mail on that Mac.") && said.contains("OpenCode only helps when you ask"), "{said}");
         assert_eq!(has(&ran, "ai-auto-triage-switch"), on);
     }
+}
+
+/// Another Mac's Apple Intelligence, which may not sort yet: an account can be let back in while it answers
+/// and writes there, and sorting again is offered neither then nor while it isn't ready.
+#[test]
+fn another_macs_apple_intelligence_lets_an_account_in_and_offers_no_sorting() {
+    use crate::mail::ai_state::AiReq;
+    if inbox_api::APPLE_SORTS {
+        return;
+    }
+    let mut ran = open("their-apple");
+    let front = at(&ran);
+    let account = ran.rt.state.mail.directory().accounts[0].info.id.clone();
+    let theirs = |provider, writes| {
+        let reader = Some(inbox_api::triage::MailReader::ThisMac);
+        AiConfigView { provider, ready: Some(false), writes: Some(writes), phone_may_change: true, reader, disabled_accounts: [account.clone()].into(), ..AiConfigView::default() }.for_another_device()
+    };
+    let switch = format!("ai-account-{account}-switch");
+    for (provider, writes, lets_in) in [(AiProviderId::AppleIntelligence, true, true), (AiProviderId::AppleIntelligence, false, false), (AiProviderId::Ollama, true, false)] {
+        ran.rt.state.settings_section = Section::AiAccounts;
+        with_ai(&mut ran, theirs(provider, writes));
+        assert!(has(&ran, &format!("ai-account-row-{account}")));
+        assert_eq!(has(&ran, &switch), lets_in, "{provider:?}, writes: {writes}");
+        // (The search is on the first page.)
+        ran.rt.state.settings_section = front;
+        search(&mut ran, "Sort older mail again");
+        let offered = has(&ran, "settings-found") && words(&ran, "settings-found").contains("Sort older mail again");
+        assert_eq!(offered, provider.sorts_mail(), "{provider:?}, writes: {writes}");
+        search(&mut ran, "");
+    }
+    // The other Mac takes it with who gets the mail: itself.
+    ran.rt.state.settings_section = Section::AiAccounts;
+    with_ai(&mut ran, theirs(AiProviderId::AppleIntelligence, true));
+    ran.rt.state.mail.ai.sent.clear();
+    press(&mut ran, &switch);
+    let asked = ran.rt.state.mail.ai.sent.iter().find_map(|r| if let AiReq::ConfigSet(p) = r { Some(p.clone()) } else { None }).expect("the switch asks");
+    assert!(asked.a_phone_may_send(), "{asked:?}");
+    assert_eq!((asked.set_account_enabled, asked.shown_company.as_deref()), (Some((account.clone(), true)), Some("ThisMac")));
 }
 
 /// Another Mac's sign-in clients are named here, and changed there.

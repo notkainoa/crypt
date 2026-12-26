@@ -50,6 +50,7 @@ pub fn provider_handle(provider: AiProviderId) -> &'static str {
         AiProviderId::OpenRouter => "a10e0004-4a70-4c6f-9304-6f70656e7274",
         AiProviderId::Ollama => "a10e0005-4a70-4c6f-9305-6f6c6c616d61",
         AiProviderId::OpenCode => "a10e0006-4a70-4c6f-9306-6f70656e6364",
+        AiProviderId::AppleIntelligence => "a10e0007-4a70-4c6f-9307-6170706c6561",
     }
 }
 

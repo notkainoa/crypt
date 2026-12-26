@@ -193,6 +193,27 @@ fn opencode_with(s: &mut App, status: inbox_api::OpenCode, writes: &str) {
     s.mail.set_opencode(status);
 }
 
+/// Settings › AI with Apple Intelligence chosen, on a Mac that says this of it.
+fn apple(s: &mut App, page: &'static str, state: inbox_api::AppleAiState) {
+    let provider = inbox_api::AiProviderId::AppleIntelligence;
+    let ready = state == inbox_api::AppleAiState::Ready;
+    preset(s, PresetId::Column);
+    s.step(Event::OpenSettingsAt(page));
+    s.step(Event::DismissNotice);
+    s.mail.ai.config = Some(inbox_api::AiConfigView { provider, ..Default::default() });
+    s.mail.ai.models_loading.clear();
+    s.mail.ai.models.insert(
+        provider,
+        inbox_api::AiModelsList {
+            provider,
+            models: provider.default_models(),
+            source: if ready { inbox_api::AiModelsSource::Live } else { inbox_api::AiModelsSource::Defaults },
+            fetched_ms: None,
+            error: (!ready).then(|| state.sentence().to_owned()),
+        },
+    );
+}
+
 /// The models a server offers for a decision, by name.
 fn opencode_models() -> Vec<inbox_api::OpenCodeModel> {
     [("jev-1.13-free", "Jev 1.13 Free"), ("jev-1.14", "Jev 1.14"), ("jev-1.13", "Jev 1.13")]
@@ -845,6 +866,12 @@ pub const SCENES: &[Scene] = &[
         s.step(Event::OpenSettingsAt("ai-heading"));
         s.step(Event::DismissNotice);
     }),
+    // Apple Intelligence chosen there, in the states a Mac can be in.
+    ("settings-apple", |s| apple(s, "ai-pick-other", inbox_api::AppleAiState::Ready)),
+    ("settings-apple-sorting", |s| apple(s, "ai-heading", inbox_api::AppleAiState::Ready)),
+    ("settings-apple-off", |s| apple(s, "ai-pick-other", inbox_api::AppleAiState::SwitchedOff)),
+    ("settings-apple-downloading", |s| apple(s, "ai-pick-other", inbox_api::AppleAiState::Downloading)),
+    ("settings-apple-not-this-mac", |s| apple(s, "ai-pick-other", inbox_api::AppleAiState::NotThisMac)),
     // Settings › AI, in each state it can be in.
     ("settings-opencode", |s| {
         preset(s, PresetId::Column);

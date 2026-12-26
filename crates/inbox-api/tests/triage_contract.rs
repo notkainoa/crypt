@@ -644,6 +644,7 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         (AiProviderId::OpenRouter, "open_router", true, Some("OPENROUTER_API_KEY")),
         (AiProviderId::Ollama, "ollama", false, None),
         (AiProviderId::OpenCode, "open_code", false, None),
+        (AiProviderId::AppleIntelligence, "apple_intelligence", false, None),
     ];
     assert_eq!(AiProviderId::ALL.len(), providers.len());
     for (p, slug, needs_key, env_var) in providers {
@@ -698,6 +699,7 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         off: true,
         ready: Some(false),
         writes: Some(false),
+        answers: Some(false),
         phone_may_change: true,
         reader: Some(inbox_api::triage::MailReader::Host("proxy.example.test".into())),
         what_is_sent: Some("New mail is sent to proxy.example.test for sorting.".into()),
@@ -1695,6 +1697,7 @@ fn another_device_gets_only_what_its_page_shows() {
         off: false,
         ready: Some(true),
         writes: Some(false),
+        answers: Some(false),
         phone_may_change: true,
         reader: Some(MailReader::Host("box.example.com".into())),
         what_is_sent: Some("New mail is sent to box.example.com for sorting.".into()),
@@ -1708,6 +1711,7 @@ fn another_device_gets_only_what_its_page_shows() {
         ("disabled_accounts", serde_json::json!(["work"])),
         ("ready", serde_json::json!(true)),
         ("writes", serde_json::json!(false)),
+        ("answers", serde_json::json!(false)),
         ("phone_may_change", serde_json::json!(true)),
         ("reader", serde_json::json!({"host": "box.example.com"})),
         ("what_is_sent", serde_json::json!("New mail is sent to box.example.com for sorting.")),
