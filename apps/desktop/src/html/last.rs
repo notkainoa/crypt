@@ -8,12 +8,28 @@
 //! any more, and is laid out as ever when it's opened. If that ends the app again, it shows as its text.
 //! It's forgotten once it was prepared well, and by another build, which may have the cure.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// What kind of view was being prepared when the app ended (bitmask).
+pub(super) const PART: u8 = 1;
+pub(super) const WHOLE: u8 = 2;
+pub(super) const PICTURES: u8 = 4;
+
+pub(super) fn stage(whole: bool, pictures: bool) -> u8 {
+    let mut s = 0;
+    if whole {
+        s |= WHOLE;
+    }
+    if pictures {
+        s |= PICTURES;
+    }
+    if s == 0 { PART } else { s }
+}
 
 /// The thread a message is prepared on.
 #[derive(Clone, Copy)]
@@ -45,19 +61,20 @@ struct Note {
     file: Option<File>,
 }
 impl Note {
-    fn write(&mut self, id: &str) {
+    fn write(&mut self, stage: u8, id: &str) {
         if self.file.is_none() && !id.is_empty() {
             self.file = File::create(&self.path).ok();
         }
         if let Some(f) = &mut self.file {
-            let _noted = f.set_len(0).and_then(|()| if id.is_empty() { Ok(()) } else { f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(id.as_bytes())) });
+            let line = if id.is_empty() { String::new() } else { format!("{stage} {id}") };
+            let _noted = f.set_len(0).and_then(|()| if line.is_empty() { Ok(()) } else { f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(line.as_bytes())) });
         }
     }
 }
-/// The messages the app ended on, and how often.
+/// The messages the app ended on, how often, and which view kinds ended (`stages` bitmask).
 #[derive(Default)]
 struct Ended {
-    times: HashMap<String, u8>,
+    times: HashMap<String, (u8, u8)>,
     file: PathBuf,
     build: String,
 }
@@ -66,10 +83,37 @@ impl Ended {
         let _kept = if self.times.is_empty() {
             std::fs::remove_file(&self.file)
         } else {
-            let lines: String = self.times.iter().map(|(id, n)| format!("{n} {id}\n")).collect();
+            let lines: String = self.times.iter().map(|(id, (n, stages))| format!("{n} {stages} {id}\n")).collect();
             std::fs::write(&self.file, format!("{}\n{lines}", self.build))
         };
     }
+}
+
+fn parse_note(raw: &str) -> Option<(u8, String)> {
+    if raw.is_empty() || raw.contains(['\n', '\r']) {
+        return None;
+    }
+    if let Some((s, id)) = raw.split_once(' ')
+        && let Ok(stage) = s.parse::<u8>()
+        && stage != 0
+        && !id.is_empty()
+    {
+        return Some((stage, id.to_owned()));
+    }
+    Some((PART, raw.to_owned()))
+}
+
+fn parse_ended_line(line: &str) -> Option<(String, (u8, u8))> {
+    let (n, rest) = line.split_once(' ')?;
+    let n: u8 = n.parse().ok()?;
+    if let Some((s, id)) = rest.split_once(' ')
+        && let Ok(stages) = s.parse::<u8>()
+        && stages != 0
+        && !id.is_empty()
+    {
+        return Some((id.to_owned(), (n, stages)));
+    }
+    Some((rest.to_owned(), (n, PART)))
 }
 
 fn hold<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -83,28 +127,29 @@ impl Last {
         if let Ok(kept) = std::fs::read_to_string(&ended.file) {
             let mut lines = kept.lines();
             if lines.next() == Some(build) {
-                ended.times.extend(lines.filter_map(|l| l.split_once(' ')).filter_map(|(n, id)| Some((id.to_owned(), n.parse().ok()?))));
+                ended.times.extend(lines.filter_map(parse_ended_line));
             }
         }
         // (Opened while it was being prepared ahead, one stands in both: the app ended on it once.)
-        let mut noted: HashSet<String> = HashSet::new();
+        let mut noted: HashMap<String, u8> = HashMap::new();
         for (name, slot) in NOTES.iter().zip(&self.notes) {
             let path = dir.join(name);
-            let id = std::fs::read_to_string(&path).unwrap_or_default();
+            let raw = std::fs::read_to_string(&path).unwrap_or_default();
             // One that can't be emptied would be counted again at every start: then it isn't counted, and
             // nothing is noted this time.
-            if !id.is_empty() && std::fs::write(&path, "").is_err() {
+            if !raw.is_empty() && std::fs::write(&path, "").is_err() {
                 continue;
             }
             *hold(slot) = Some(Note { path, file: None });
-            if !id.is_empty() && !id.contains(['\n', '\r']) {
-                noted.insert(id);
+            if let Some((stage, id)) = parse_note(&raw) {
+                *noted.entry(id).or_default() |= stage;
             }
         }
         let more = !noted.is_empty();
-        for id in noted {
-            let times = ended.times.entry(id).or_default();
-            *times = times.saturating_add(1);
+        for (id, stage) in noted {
+            let entry = ended.times.entry(id).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 |= stage;
         }
         if ended.times.len() > MOST {
             ended.times.clear();
@@ -119,7 +164,7 @@ impl Last {
         if !self.any.load(Relaxed) {
             return 0;
         }
-        hold(&self.ended).times.get(id).copied().unwrap_or(0)
+        hold(&self.ended).times.get(id).map_or(0, |e| e.0)
     }
     /// The app ended while it was being prepared: not ahead any more.
     pub(super) fn not_ahead(&self, id: &str) -> bool {
@@ -129,16 +174,31 @@ impl Last {
     pub(super) fn as_text(&self, id: &str) -> bool {
         self.times(id) > 1
     }
-    /// Prepares a message, noted while it lasts.
-    pub(super) fn during<T, E>(&self, on: On, id: &str, prepare: impl FnOnce() -> (T, Result<(), E>)) -> T {
-        self.note(on, id);
+    /// Prepares a message, noted with its view kind while it lasts. An interactive (`On::Open`)
+    /// prepare clears only the kind(s) it completed, never a harder kind (whole or pictures).
+    pub(super) fn during<T, E>(&self, on: On, stage: u8, id: &str, prepare: impl FnOnce() -> (T, Result<(), E>)) -> T {
+        self.note(on, stage, id);
         let (done, went) = prepare();
-        self.note(on, "");
-        if went.is_ok() && self.times(id) > 0 {
+        self.note(on, 0, "");
+        if matches!(on, On::Open) && went.is_ok() && self.times(id) > 0 {
             let mut ended = hold(&self.ended);
-            ended.times.remove(id);
-            self.any.store(!ended.times.is_empty(), Relaxed);
-            ended.keep();
+            let covers = stage | PART;
+            let mut changed = false;
+            if let Some(entry) = ended.times.get_mut(id) {
+                let left = entry.1 & !covers;
+                if left != entry.1 {
+                    changed = true;
+                    if left == 0 {
+                        ended.times.remove(id);
+                    } else {
+                        entry.1 = left;
+                    }
+                }
+            }
+            if changed {
+                self.any.store(!ended.times.is_empty(), Relaxed);
+                ended.keep();
+            }
         }
         done
     }
@@ -147,17 +207,17 @@ impl Last {
         self.quitting.store(true, Relaxed);
         for note in &self.notes {
             if let Some(mut note) = hold(note).take() {
-                note.write("");
+                note.write(0, "");
             }
         }
     }
-    fn note(&self, on: On, id: &str) {
+    fn note(&self, on: On, stage: u8, id: &str) {
         let mut note = hold(&self.notes[on as usize]);
         if self.quitting.load(Relaxed) {
             return;
         }
         if let Some(note) = &mut *note {
-            note.write(id);
+            note.write(stage, id);
         }
     }
 }
@@ -181,7 +241,10 @@ mod tests {
         }
         /// The app ends while `id` is being prepared.
         fn ends_on(&self, on: On, id: &str) {
-            self.start().note(on, id);
+            self.start().note(on, PART, id);
+        }
+        fn ends_on_stage(&self, on: On, stage: u8, id: &str) {
+            self.start().note(on, stage, id);
         }
     }
     impl Drop for Profile {
@@ -190,7 +253,7 @@ mod tests {
         }
     }
     fn well(last: &Last, id: &str) {
-        last.during(On::Open, id, || ((), Ok::<(), ()>(())));
+        last.during(On::Open, PART, id, || ((), Ok::<(), ()>(())));
     }
 
     /// First it's only not prepared ahead, then it shows as its text, and other messages have no part in it.
@@ -214,7 +277,7 @@ mod tests {
         let p = Profile::new("well");
         p.ends_on(On::Ahead, "a:1");
         let last = p.start();
-        last.during(On::Open, "a:1", || ((), Err::<(), ()>(())));
+        last.during(On::Open, PART, "a:1", || ((), Err::<(), ()>(())));
         assert!(last.not_ahead("a:1"), "it failed: nothing is known of it yet");
         well(&last, "a:1");
         assert!(!last.not_ahead("a:1"));
@@ -228,8 +291,8 @@ mod tests {
     fn one_end_counts_once() {
         let p = Profile::new("once");
         let last = p.start();
-        last.note(On::Ahead, "a:1");
-        last.note(On::Open, "a:1");
+        last.note(On::Ahead, PART, "a:1");
+        last.note(On::Open, PART, "a:1");
         drop(last);
         let last = p.start();
         assert!(last.not_ahead("a:1") && !last.as_text("a:1"));
@@ -242,7 +305,7 @@ mod tests {
         std::fs::remove_dir_all(&p.0).expect("not there yet");
         let last = p.start();
         std::fs::create_dir_all(&p.0).expect("made");
-        last.note(On::Ahead, "a:1");
+        last.note(On::Ahead, PART, "a:1");
         drop(last);
         assert!(p.start().not_ahead("a:1"));
     }
@@ -251,11 +314,11 @@ mod tests {
     fn a_quit_in_the_middle_counts_for_nothing() {
         let p = Profile::new("quit");
         let last = p.start();
-        last.note(On::Ahead, "a:1");
-        last.note(On::Open, "a:2");
+        last.note(On::Ahead, PART, "a:1");
+        last.note(On::Open, PART, "a:2");
         last.quits();
         // What a thread begins after that isn't noted.
-        last.note(On::Open, "a:3");
+        last.note(On::Open, PART, "a:3");
         drop(last);
         let last = p.start();
         assert!(["a:1", "a:2", "a:3"].iter().all(|id| !last.not_ahead(id)));
@@ -299,7 +362,7 @@ mod tests {
         last.quits();
         let aside = p.0.with_extension("aside");
         std::fs::rename(&p.0, &aside).expect("moved");
-        last.note(On::Open, "a:1");
+        last.note(On::Open, PART, "a:1");
         std::fs::remove_dir_all(aside).expect("gone");
     }
 
@@ -309,9 +372,46 @@ mod tests {
         let last = Last::default();
         well(&last, "a:1");
         last.begin(Path::new("/nowhere/at/all"), "build 1");
-        last.note(On::Open, "a:1");
+        last.note(On::Open, PART, "a:1");
         well(&last, "a:1");
         last.quits();
         assert!(!last.not_ahead("a:1"));
+    }
+
+    /// Opening clears only the kind of view it completed: a folded reply clears a folded crash,
+    /// while a crash while unfolding ("whole") or showing pictures stays noted until that same
+    /// kind completes cleanly.
+    #[test]
+    fn each_view_kind_clears_only_itself() {
+        let p = Profile::new("kinds");
+        // Accidental end on folded/part view is cleared by normal folded open.
+        p.ends_on_stage(On::Ahead, PART, "reply:1");
+        let last = p.start();
+        assert!(last.not_ahead("reply:1"));
+        last.during(On::Ahead, PART, "reply:1", || ((), Ok::<(), ()>(())));
+        assert!(last.not_ahead("reply:1"), "read-ahead must never clear");
+        last.during(On::Open, PART, "reply:1", || ((), Ok::<(), ()>(())));
+        assert!(!last.not_ahead("reply:1"), "normal folded open clears its own kind");
+        drop(last);
+
+        // End while unfolding whole quoted text is NOT cleared by folded open.
+        p.ends_on_stage(On::Open, WHOLE, "quote:1");
+        let last = p.start();
+        last.during(On::Open, PART, "quote:1", || ((), Ok::<(), ()>(())));
+        assert!(last.not_ahead("quote:1"), "folded open must not clear a whole-view end");
+        drop(last);
+        p.ends_on_stage(On::Open, WHOLE, "quote:1");
+        assert!(p.start().as_text("quote:1"));
+
+        // End while rendering with remote pictures is NOT cleared by pictures-off or pending pass.
+        p.ends_on_stage(On::Open, PICTURES, "pics:1");
+        let last = p.start();
+        last.during(On::Open, WHOLE, "pics:1", || ((), Ok::<(), ()>(())));
+        assert!(last.not_ahead("pics:1"), "pictures-off open must not clear a pictures end");
+        last.during(On::Open, PICTURES, "pics:1", || ((), Err::<(), ()>(())));
+        assert!(last.not_ahead("pics:1"), "images-pending pass must not clear");
+        drop(last);
+        p.ends_on_stage(On::Open, PICTURES, "pics:1");
+        assert!(p.start().as_text("pics:1"));
     }
 }
