@@ -370,3 +370,15 @@ fn continue_has_the_keys_once_the_practice_is_over() {
     key(&mut ran, rune::Key::Enter, false);
     assert_eq!((act(&ran), ran.rt.state.mail.open_key()), (Some(Act::Yours), None));
 }
+
+/// A sign-in code that came with the mail waits for the inbox: the setup has the window to itself.
+#[test]
+fn a_sign_in_code_waits_for_the_inbox() {
+    let mut ran = window("setup-code");
+    let shown = |ran: &Ran| ran.rt.elements().iter().any(|e| e.key.as_deref() == Some(crate::parts::signin::TOAST_KEY));
+    assert!(crate::parts::signin::toast_room(&ran.rt.state.mail, 0.0) > 0.0, "the demo's mail has a code");
+    assert!(!shown(&ran));
+    ran.rt.update(|s, tx| s.setup_done(tx));
+    ran.wait(1.0);
+    assert!(shown(&ran));
+}

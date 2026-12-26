@@ -359,8 +359,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // over the floating bar, so the foot is one calm stack and nothing overlaps.
     let notice_room = if matches!(mail.notice(), crate::mail::Notice::Shown { .. }) && !mail.notice_covered() && !s.notice_entering() { notice::height_for(mail, region) + 8.0 } else { 0.0 };
     let lift = notice_room + dock::reach(mail);
-    let signin_room = crate::parts::signin::toast_room(mail, lift);
-    layer.extend(crate::parts::signin::toast(s, &k, region, lift));
+    // (A code that came with the mail waits for the inbox: the first run has the window to itself.)
+    let signin_room = if alone { 0.0 } else { crate::parts::signin::toast_room(mail, lift) };
+    layer.extend(crate::parts::signin::toast(s, &k, region, lift).filter(|_| !alone));
     let coach = s.coach.as_ref().filter(|c| *mail.overlay() == crate::mail::Overlay::None && c.shows_at(s.coach_place()));
     layer.extend(crate::parts::coach::bar(&k, coach, region, lift + signin_room));
     // The command menu over the notice: one up as it opens goes under it, not across its rows.
