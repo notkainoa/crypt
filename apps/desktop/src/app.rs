@@ -456,6 +456,11 @@ impl App {
         }
         let html_ca = inbox_api::lab_var_os!("INBOX_FIXTURE_CA").map(std::path::PathBuf::from).filter(|_| profile.fixture);
         let mut html = Html::new(html_wake, &profile.path, profile.fixture, html_ca);
+        // (Not in a run without a window, unless a test asks for it: the app may have that profile open.)
+        #[cfg(not(target_arch = "wasm32"))]
+        if !headless || inbox_api::lab_var_os!("INBOX_TEST_NOTES").is_some() {
+            html.starts(&profile.path);
+        }
         // Senders whose pictures show without asking, as kept in Settings › Images.
         html.set_trusted_senders(settings.trusted_senders.iter().cloned());
         let service_failure = crate::mailer::ServiceFailure::default();

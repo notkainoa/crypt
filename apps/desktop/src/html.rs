@@ -30,6 +30,8 @@ use crate::mail::Mail;
 #[cfg(not(target_arch = "wasm32"))]
 mod batch;
 #[cfg(not(target_arch = "wasm32"))]
+mod last;
+#[cfg(not(target_arch = "wasm32"))]
 pub use batch::batch;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -305,6 +307,9 @@ pub struct Html {
     near: Vec<String>,
     /// Messages the HTML engine panicked on (shown as their text; `engine_panicked`).
     panicked: HashSet<String>,
+    /// Messages the app ended on while it prepared them.
+    #[cfg(not(target_arch = "wasm32"))]
+    last: Arc<last::Last>,
     /// Cached remote-image extraction results per message id & source length so html5ever
     /// never runs twice on the UI thread across ahead probing and interactive open.
     #[cfg(not(target_arch = "wasm32"))]
@@ -417,7 +422,10 @@ impl Html {
         );
         let wake2 = wake.clone();
         #[cfg(not(target_arch = "wasm32"))]
+        let last = Arc::new(last::Last::default());
+        #[cfg(not(target_arch = "wasm32"))]
         {
+            let (last_ui, last_bg) = (last.clone(), last.clone());
             let still_bg = wanted.clone();
             let done_bg = done_tx.clone();
             let wake_bg = wake.clone();
@@ -447,7 +455,12 @@ impl Html {
                         if still_bg.lock().ok().and_then(|w| w.get(&job.id).copied()) != Some(job.serial) {
                             continue;
                         }
-                        let done = prepare(&engine_bg, job);
+                        let id = job.id.clone();
+                        let done = last_bg.during(last::On::Ahead, &id, || {
+                            let done = prepare(&engine_bg, job);
+                            let went = done.result.as_ref().map(|_| ()).map_err(|_| ());
+                            (done, went)
+                        });
                         if done_bg.send(done).is_err() {
                             return;
                         }
@@ -494,7 +507,12 @@ impl Html {
                         }
                         continue;
                     }
-                    let done = prepare(&engine_ui, job);
+                    let id = job.id.clone();
+                    let done = last_ui.during(last::On::Open, &id, || {
+                        let done = prepare(&engine_ui, job);
+                        let went = done.result.as_ref().map(|_| ()).map_err(|_| ());
+                        (done, went)
+                    });
                     open_ms += done.ms;
                     open.push(done);
                     if open_ms >= GROUP_MS || pending.is_empty() {
@@ -560,9 +578,24 @@ impl Html {
             near: Vec::new(),
             panicked: HashSet::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            last,
+            #[cfg(not(target_arch = "wasm32"))]
             probed_urls: HashMap::new(),
             trim_wake: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// The app starts on this profile: from now on what is being prepared is noted there, and a message it
+    /// ended on before isn't prepared ahead.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn starts(&self, profile_dir: &std::path::Path) {
+        self.last.begin(profile_dir, &crate::mailer::version());
+    }
+
+    /// The app quits: what is being prepared has no part in it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn quits(&self) {
+        self.last.quits();
     }
 
     pub fn set_scale(&self, scale: f32) {
@@ -1240,12 +1273,21 @@ impl Html {
         // uses already-cached disk images when allowed (zero network requests), so stepping onto
         // prefetched mail draws its images on the very first frame.
         for (id, body, wants) in mail.html_ahead() {
+            // (One the app ended on isn't tried before somebody opens it.)
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.last.not_ahead(&id) {
+                continue;
+            }
             if !current.contains(&id) && !asks.iter().any(|a| a.0 == id) {
                 asks.push((id, body, wants, true));
             }
         }
         for (id, body, wants_images, ahead) in asks {
             keep.insert(id.clone());
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.last.as_text(&id) {
+                self.panicked.insert(id.clone());
+            }
             // Designed mail is laid out at its own width (up to the reader's cap), prose-like
             // mail at the text column.
             let design = match self.entries.get(&id).and_then(|e| e.ready.as_ref()) {

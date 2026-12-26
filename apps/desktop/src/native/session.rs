@@ -26,6 +26,10 @@ use crate::compose::Draft;
 use crate::host::Host;
 use crate::mail::{Event, Place};
 
+/// How many starts in a row came back to the conversation that was open (`may_come_back`).
+const CAME_BACK: &str = "place-came-back";
+/// Up this long, the conversation it came back to isn't what will end it.
+const STOOD: Duration = Duration::from_secs(30);
 /// How often a changing place (a scroll) is written at most.
 const EVERY: Duration = Duration::from_secs(2);
 /// How long a restored draft may take to be listed before it's given up.
@@ -59,6 +63,10 @@ pub(super) fn keep(s: &mut App, tx: &mut Tx) {
     // variables), so a walk can quit and come back to it; others keep nothing.
     if s.native.headless && !["RUNE_PREFS_DIR", "RUNE_DIRS_ROOT"].iter().any(|v| std::env::var_os(v).is_some()) {
         return;
+    }
+    if stood(s.native.came_back, &s.native.restore) {
+        s.native.came_back = None;
+        ended_well(s);
     }
     // What's in the fields now, cheaply: a keystroke changes a length or the caret even where the
     // composer's revision doesn't move.
@@ -131,6 +139,30 @@ pub(super) fn forget_unsaved(s: &App) {
     let _removed = std::fs::remove_file(s.profile_path().join(UNSAVED));
 }
 
+/// Counts a start that comes back to the open conversation; false after two that weren't followed by a quit.
+fn may_come_back(profile: &std::path::Path) -> bool {
+    let file = profile.join(CAME_BACK);
+    let before: u8 = std::fs::read_to_string(&file).ok().and_then(|n| n.trim().parse().ok()).unwrap_or(0);
+    if before >= 2 {
+        let _removed = std::fs::remove_file(file);
+        return false;
+    }
+    let _counted = std::fs::write(file, (before + 1).to_string());
+    true
+}
+
+/// Whether what the app came back to has been open for a while. Not while its list is still awaited.
+fn stood(came_back: Option<Instant>, restore: &Restore) -> bool {
+    !matches!(restore, Restore::Waiting(_)) && came_back.is_some_and(|at| at.elapsed() > STOOD)
+}
+
+/// The app quits, or has stood for a while: what it came back to had no part in how it ends.
+pub(super) fn ended_well(s: &App) {
+    if !s.headless {
+        let _removed = std::fs::remove_file(s.profile_path().join(CAME_BACK));
+    }
+}
+
 /// At launch, before the first list: the mailbox the person left, and a draft a crash kept. A
 /// place kept a night ago or more opens the inbox at its top instead (only its draft comes back),
 /// as Superhuman opens on Important.
@@ -146,6 +178,12 @@ pub(crate) fn begin(s: &mut App, saved: Option<super::Session>) {
     }
     let Some(super::Session { place: saved, at_ms }) = saved else { return };
     let stale = at_ms.is_some_and(|at| crate::compose::now_ms().saturating_sub(at) > STALE_MS);
+    // Nor a third time after two runs in a row that came back to a conversation and ended without a quit:
+    // it may be what ends them.
+    let stale = stale || !s.headless && saved.open.is_some() && {
+        s.native.came_back = Some(Instant::now());
+        !may_come_back(s.profile_path())
+    };
     if std::env::var_os("INBOX_METRICS").is_some() && at_ms.is_some() {
         eprintln!("inbox: the place was kept {} min ago{}", at_ms.map_or(0, |at| crate::compose::now_ms().saturating_sub(at) / 60_000), if stale { ": the inbox at its top" } else { "" });
     }
@@ -192,6 +230,8 @@ pub(super) fn finish(s: &mut App, tx: &mut Tx) {
             }
             tx.instant();
             let draft = place.draft.take();
+            // The time runs from here. (Before the place is restored: that comes through `keep` on its way.)
+            s.native.came_back = s.native.came_back.map(|_| Instant::now());
             s.restore_place(*place, tx);
             // (One without the mail service's id is among a crash's last words, if anywhere.)
             if let Some(id) = draft.filter(|id| !crate::compose::pending(id)) {
@@ -226,5 +266,32 @@ pub(super) fn finish(s: &mut App, tx: &mut Tx) {
         s.composer.load(d);
         s.composer.save_now();
         s.native.draft_seen = u64::MAX;
+    }
+}
+
+#[cfg(test)]
+mod came_back_tests {
+    use super::*;
+
+    /// A conversation that ends the app as it's drawn comes back twice, not for ever; a quit forgets it.
+    #[test]
+    fn a_conversation_that_ends_the_app_comes_back_twice() {
+        let dir = std::env::temp_dir().join(format!("aplos-came-back-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let starts: Vec<bool> = (0..6).map(|_| may_come_back(&dir)).collect();
+        assert_eq!(starts, [true, true, false, true, true, false]);
+        assert!(may_come_back(&dir) && dir.join(CAME_BACK).exists());
+        std::fs::remove_dir_all(&dir).expect("gone");
+        assert!(may_come_back(&dir), "without a folder it comes back as ever");
+    }
+
+    /// A list that takes longer to come than what it opens has to stand.
+    #[test]
+    fn it_has_stood_only_once_it_is_back() {
+        // (A computer that was started just now has no such time.)
+        let Some(long_ago) = Instant::now().checked_sub(STOOD + Duration::from_secs(5)).map(Some) else { return };
+        assert!(!stood(long_ago, &Restore::Waiting(Box::default())));
+        assert!(stood(long_ago, &Restore::Done));
+        assert!(!stood(Some(Instant::now()), &Restore::Done) && !stood(None, &Restore::Done));
     }
 }
