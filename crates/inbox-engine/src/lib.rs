@@ -22,6 +22,9 @@ pub use inbox_source::{lab_var, lab_var_os};
 pub use inbox_store::image_cache;
 pub use inbox_store::private_folder;
 pub use source_gmail::oauth::client_callback;
+/// What an address is, from the app's own table and nothing looked up: the first run's try-out.
+#[cfg(feature = "lab")]
+pub use source_gmail::discover::offline as known_provider;
 #[cfg(target_os = "linux")]
 pub use source_imap::secrets::{enable_file_credentials, has_secret_service};
 /// Whether this build has the test mode (the `lab` feature): test profiles, loopback servers,

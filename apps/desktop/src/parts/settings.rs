@@ -556,7 +556,7 @@ fn card_row(k: &Kit, key: &str, label: &str, desc: Option<&str>, control: El, st
 }
 
 /// Minimal pill toggle switch styled with Aplos Mail's accent + Detent well and spring motion.
-fn toggle_switch<S: Host>(
+pub(crate) fn toggle_switch<S: Host>(
     k: &Kit,
     key: &str,
     label: &str,
@@ -1401,7 +1401,7 @@ fn format_tokens(n: u64) -> String {
     out.chars().rev().collect()
 }
 
-fn validate_api_key(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn validate_api_key(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Paste an API key first.");
@@ -1613,12 +1613,12 @@ fn ai_status_banner(k: &Kit, mail: &Mail, provider: AiProviderId, key_notice: Op
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum AiMenuEntry {
+pub(crate) enum AiMenuEntry {
     Item(String, String, bool),
     Separator,
 }
 
-fn model_picker_items(
+pub(crate) fn model_picker_items(
     provider: AiProviderId,
     models: &[AiModelInfo],
     current: &str,
@@ -1684,7 +1684,7 @@ fn model_picker_items(
     (shown, items, hidden_count)
 }
 
-fn ai_popup_entries_button<S: AiSettingsHost>(
+pub(crate) fn ai_popup_entries_button<S: AiSettingsHost>(
     k: &Kit,
     key: &str,
     a11y_label: &str,
@@ -5251,7 +5251,7 @@ fn view_layout_setting<S: Host>(k: &Kit, layout: ViewLayout, content_w: f32) -> 
         .child(cards)
 }
 
-fn split_picture(k: &Kit, w: f32) -> El {
+pub(crate) fn split_picture(k: &Kit, w: f32) -> El {
     let i = theme::ink(k.dark);
     let h = (w * 0.56).round();
     let band = vec![
@@ -5304,7 +5304,7 @@ fn split_picture(k: &Kit, w: f32) -> El {
         .children(reader_content)
 }
 
-fn zen_picture(k: &Kit, w: f32) -> El {
+pub(crate) fn zen_picture(k: &Kit, w: f32) -> El {
     let i = theme::ink(k.dark);
     let h = (w * 0.56).round();
     let band = vec![

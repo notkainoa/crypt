@@ -1194,6 +1194,13 @@ impl Worker {
     fn decides(&self, chosen: &str) -> Option<OpenCodeModel> {
         self.open.models().into_iter().find(|m| chosen.split_once('/') == Some((m.provider.as_str(), m.id.as_str())))
     }
+    /// Mail that came between connecting and this isn't new: only what arrives from here on is read.
+    pub(super) fn open_from_now(&mut self) {
+        if self.open.link.on {
+            self.open.link.at_ms = Some(submission::now());
+            crate::log::ok_or_note("OpenCode's start not kept", self.store.save_opencode(&self.open.link));
+        }
+    }
     /// The settings changed: a decision model chosen for sorting is the one mail is read with, and
     /// sorting turned on starts with the next look.
     pub(super) fn open_configured(&mut self, cfg: &inbox_store::triage::StoredAiConfig) {

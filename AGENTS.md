@@ -35,6 +35,8 @@ cargo build -p inbox-desktop
 "$CARGO_TARGET_DIR/debug/inbox" --snap "$TMPDIR/shot.png" --scene zen-thread --theme dark --size 1180x760   # --list-scenes names the rest
 ```
 
+**The setup after adding an account,** to click through in a window with made-up mail: `./scripts/try-onboarding.sh` (its own throwaway folder, no key or account needed).
+
 - **All worktrees share one `debug/inbox`.** Another agent's build replaces yours, and `dev-relaunch.sh` closes whichever dev window is open. Build right before you capture, and if the result doesn't show your change, rebuild before debugging it.
 - **Real mail is off limits to dev builds.** `apps/desktop/src/guard.rs` refuses the real profile unless `INBOX_PROFILE`, `RUNE_DIRS_ROOT` or `INBOX_REAL_PROFILE=1` is set. Only pass `REAL=1` to `dev-relaunch.sh` if the user explicitly asks to run against their real profile.
 

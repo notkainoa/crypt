@@ -571,6 +571,12 @@ pub fn inbox_refused(account: &str) -> String {
 }
 /// An empty folder the server won't open.
 pub const FOLDER_REFUSED: &str = "The server won't open this folder, so new mail may be missing here.";
+/// Over the inbox while no AI sorts it, until it's read.
+pub const SORTED_HERE: &str = concat!("Your mail is sorted on ", mac!(), " by simple rules, without AI. None of it is sent anywhere for that.");
+/// The way from there to Settings › AI.
+pub const ADD_AI: &str = "Add AI";
+/// The same where there is one already, for drafts and Ask.
+pub const AI_SETTINGS: &str = "AI settings";
 /// On the row of each mail that came into Needs you then (`sorted_again`).
 pub const MOVED_HERE: &str = "Moved here";
 /// The rules that sort mail changed, and mail moved in or out of Needs you (`SortedAgain`): where it

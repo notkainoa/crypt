@@ -234,6 +234,9 @@ impl Worker {
             self.triage.model_cache.remove(&saved.provider);
         }
         self.triage.auth_paused = None;
+        if patch.from_now && saved.auto_triage {
+            self.open_from_now();
+        }
         self.open_configured(&saved);
         self.triage_from_anew();
         if asks_another(&current, &saved) {

@@ -1130,7 +1130,7 @@ pub(super) fn list_pane(s: &App, k: &Kit, chrome: Chrome, covered: bool) -> El {
     }
     // An account whose mail has stopped coming in: said over its list, which looks up to date.
     // One line at a time: what needs putting right goes before what has only changed.
-    if mail.browse_place().is_none() && !mail.sender_overlay() && let Some(strip) = places::stopped_strip(s, k).or_else(|| places::sorted_again_strip(s, k)) {
+    if mail.browse_place().is_none() && !mail.sender_overlay() && let Some(strip) = places::stopped_strip(s, k).or_else(|| places::sorted_again_strip(s, k)).or_else(|| places::sorted_here_strip(s, k)) {
         body = col().key("list-body-stopped").w_full().grow(1.0).min_h(0.0).child(strip).child(body);
     }
     // The attachment browser takes the list's place, search's too (parts/browse.rs).
