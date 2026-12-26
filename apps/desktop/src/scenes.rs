@@ -335,7 +335,7 @@ mod samples {
         // Called Workspace there where it's the same mailbox under another name.
         let there = match (action, problem) {
             (PlanAction::CopyThere, _) => None,
-            (_, Some(PlanProblem::OtherName | PlanProblem::UnsentWork)) => Some("Workspace".to_owned()),
+            (_, Some(PlanProblem::OtherName | PlanProblem::UnsentWork | PlanProblem::FilingSent)) => Some("Workspace".to_owned()),
             _ => Some(account.to_owned()),
         };
         PlanLine { account: account.to_owned(), address: "jordan@example.com".to_owned(), action, problem, there }

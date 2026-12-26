@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use inbox_api::mesh::{DECLINED, EXPIRED, UNCONFIRMED, JoinPreview, JoinRequest, MeshView, Offer, Offers as OffersAnswer, Pairing, PairingState, PlanAction, PlanLine, PlanProblem, Reach, ServerState, ServerView, UNREACHABLE, UNSENT_WORK, USED, WRONG};
+use inbox_api::mesh::{DECLINED, EXPIRED, FILING_SENT, UNCONFIRMED, JoinPreview, JoinRequest, MeshView, Offer, Offers as OffersAnswer, Pairing, PairingState, PlanAction, PlanLine, PlanProblem, Reach, ServerState, ServerView, UNREACHABLE, UNSENT_WORK, USED, WRONG};
 use inbox_mesh::{Device, Invite, Kind, List, PublicKey, Server, commitment, confirm_code};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -420,6 +420,7 @@ pub async fn join(core: &Arc<Core>, served: &Served, request: &JoinRequest) -> R
             None => {}
             Some(PlanProblem::OtherName) if theirs.contains(&line.account) => {}
             Some(PlanProblem::UnsentWork) if theirs.contains(&line.account) => return Err(Refusal(409, UNSENT_WORK)),
+            Some(PlanProblem::FilingSent) if theirs.contains(&line.account) => return Err(Refusal(409, FILING_SENT)),
             Some(_) => return Err(Refusal(409, "problem")),
         }
     }
@@ -480,7 +481,7 @@ pub async fn join(core: &Arc<Core>, served: &Served, request: &JoinRequest) -> R
     }
     // Both have it now. What was written here meanwhile stays here, under its own name.
     for account in theirs {
-        if !unsent(served, account).await
+        if unsent(served, account).await.is_none()
             && let Err(fault) = local(served, inbox_api::Command::Remove(account.clone())).await
         {
             crate::say!("inbox: an account that was to be the other Mac's stays: {fault}");
@@ -507,8 +508,10 @@ async fn plan(served: &Served, mine: &[Account], theirs: &[Account]) -> Vec<Plan
     let mut lines = compare(mine, theirs);
     for line in &mut lines {
         // The mailbox would be taken away here and copied again: nothing unsent may be lost by it.
-        if line.problem == Some(PlanProblem::OtherName) && unsent(served, &line.account).await {
-            line.problem = Some(PlanProblem::UnsentWork);
+        if line.problem == Some(PlanProblem::OtherName)
+            && let Some(problem) = unsent(served, &line.account).await
+        {
+            line.problem = Some(problem);
         }
     }
     lines
@@ -543,22 +546,22 @@ fn same(a: &Account, b: &Account) -> bool {
 }
 
 
-/// Whether an account here has drafts, mail that waits to go, or changes not made yet. Asked by the
-/// app's own route alone; yes when it can't be told.
-async fn unsent(served: &Served, account: &str) -> bool {
-    use inbox_api::{Answer, Command};
-    let ask = |command| local(served, command);
-    match ask(Command::ListDrafts(account.to_owned())).await {
-        Ok(Answer::DraftIds(ids)) if ids.is_empty() => {}
-        _ => return true,
-    }
-    match ask(Command::ListOutgoing(account.to_owned())).await {
-        Ok(Answer::OutgoingList(all)) if all.iter().all(|o| matches!(o.state.as_str(), "accepted" | "canceled" | "rejected")) => {}
-        _ => return true,
-    }
-    match ask(Command::Directory).await {
-        Ok(Answer::Directory(page)) => page.accounts.iter().find(|a| a.info.id == account).is_none_or(|a| a.pending_changes > 0),
-        _ => true,
+/// Whether an account here has drafts, mail that waits to go, changes not made yet, or a recently
+/// sent email whose copy is still being put into Sent. Asks the mailbox directly (stopping at the
+/// first hit); fails safe to `UnsentWork` when it can't be told.
+async fn unsent(served: &Served, account: &str) -> Option<PlanProblem> {
+    let profile = served.mesh.profile.clone();
+    let account = account.to_owned();
+    let now = now_ms();
+    match tokio::task::spawn_blocking(move || {
+        let store = inbox_store::Store::open(&profile, false)?;
+        store.join_unsent(&account, now)
+    })
+    .await
+    {
+        Ok(Ok(inbox_store::submission::JoinUnsent::None)) => None,
+        Ok(Ok(inbox_store::submission::JoinUnsent::FilingSent)) => Some(PlanProblem::FilingSent),
+        Ok(Ok(inbox_store::submission::JoinUnsent::Work)) | Ok(Err(_)) | Err(_) => Some(PlanProblem::UnsentWork),
     }
 }
 
@@ -1077,4 +1080,279 @@ fn tell_taken_back(core: &Arc<Core>, there: Option<(SocketAddr, String, PublicKe
             let _unheard = client.delete(format!("https://{at}/mesh/v1/pair/{there}")).timeout(ANSWER).send().await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::{Place, reach::Lab};
+    use inbox_api::{Answer, Command, ComposeMode, Draft, DraftFields, DraftServer, SendFailure};
+    use inbox_source::{Actor, Change, ChangePage, Collection, Discovery, Filing, PageEnd, Role};
+
+    fn sample_draft(account: &str, id: &str) -> String {
+        let d = Draft {
+            action: None,
+            server: DraftServer::default(),
+            other_version: None,
+            quote: String::new(),
+            from: Some(format!("{account}@home.test")),
+            id: id.into(),
+            account: account.into(),
+            revision: 1,
+            mode: ComposeMode::New,
+            fields: DraftFields {
+                to: vec!["alice@friends.test".into()],
+                subject: "Dinner plans".into(),
+                body: "See you at seven.".into(),
+                ..DraftFields::default()
+            },
+            thread: None,
+            parent_id: None,
+            refs: vec![],
+            attachments: vec![],
+            went: None,
+        };
+        serde_json::to_string(&d).expect("draft json")
+    }
+
+    async fn test_served(profile: &std::path::Path) -> Arc<Served> {
+        let handle = tokio::runtime::Handle::current();
+        let place = Place::Lab(Lab { machine: "lab".into(), name: "Lab".into(), ..Lab::default() });
+        let mesh = crate::mesh::Core::open(profile, "lab", false, place, handle.clone()).await;
+        let mut options = inbox_engine::Options::new(profile);
+        options.fixture = true;
+        options.demo = false;
+        options.automatic_sync = false;
+        options.prefetch = false;
+        let hub = crate::hub::Hub::start(options, handle.clone()).expect("engine");
+        let auth = Arc::new(crate::auth::Auth::open(profile).expect("auth"));
+        let remote = crate::tunnel::Remote::new(handle, 1, profile.to_owned());
+        let guard = Arc::new(crate::guard::Guard::new(auth.clone(), "secret".to_owned(), 1, remote.status()).expect("guard"));
+        let served = Arc::new(Served {
+            hub,
+            auth,
+            pairing: crate::pairing::Pairing::new(),
+            remote,
+            guard,
+            mesh,
+            streams: Arc::default(),
+            site: crate::web::Site::find(),
+            images: None,
+            port: 1,
+            version: "lab".to_owned(),
+            stop: tokio::sync::watch::channel(false).0,
+        });
+        for _ in 0..600 {
+            if matches!(local(&served, Command::Directory).await, Ok(Answer::Directory(_))) {
+                return served;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("engine did not start");
+    }
+
+    /// Joining two Macs must not treat an unresolved "may already have been sent" prompt as
+    /// finished: an account whose only open item is that question must still count as having
+    /// unsent work so the account and question are not silently removed.
+    #[tokio::test]
+    async fn maybe_sent_elsewhere_counts_as_unsent_during_join() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let profile = std::env::temp_dir().join(format!("aplos-join-maybe-sent-{}-{stamp}", std::process::id()));
+        let _gone = std::fs::remove_dir_all(&profile);
+        std::fs::create_dir_all(&profile).expect("profile dir");
+
+        let mut store = inbox_store::Store::create(&profile, None, true).expect("store");
+        store.init_credentials().expect("creds");
+        store.init_google().expect("google");
+        store.init_outbox().expect("outbox");
+        store.init_submissions().expect("submissions");
+        store.init_attachments().expect("attachments");
+        store.init_search().expect("search");
+        store.init_local_journal().expect("local");
+        store.enable_projection(0).expect("projection");
+
+        for (acct, addr) in [("open_q", "open@home.test"), ("finished", "done@home.test")] {
+            let inbox = Collection { key: format!("{acct}:INBOX"), name: "Inbox".into(), role: Role::Inbox };
+            store
+                .register(&Discovery {
+                    account: acct.into(),
+                    name: acct.into(),
+                    source_kind: "imap".into(),
+                    identity: Actor { name: acct.into(), endpoint: Some(addr.into()) },
+                    mark_hue: 200.0,
+                    filing: Filing::Folders,
+                    capabilities: vec![],
+                    stream: "seed".into(),
+                    collections: vec![inbox.clone()],
+                    label_colors: vec![],
+                })
+                .expect("register");
+            store.ingest(acct, "seed", ChangePage { changes: vec![Change::Collection(inbox)], end: PageEnd::Complete("1".into()) }).expect("ingest");
+        }
+        drop(store);
+
+        let conn = rusqlite::Connection::open(profile.join("inbox.sqlite")).expect("sqlite");
+        for (acct, addr) in [("open_q", "open@home.test"), ("finished", "done@home.test")] {
+            conn.execute(
+                "INSERT INTO imap_accounts(a,host,port,tls,username,test_ca,credential,fixture_file,server_caps) VALUES(?1,'127.0.0.1',993,1,?2,NULL,?3,1,'')",
+                rusqlite::params![acct, addr, format!("cred-{acct}")],
+            )
+            .expect("imap_accounts");
+        }
+        let maybe_json = serde_json::to_string(&SendFailure::MaybeSentElsewhere { entry: None }).expect("json");
+        let refused_json = serde_json::to_string(&SendFailure::RecipientRefused).expect("json");
+        let insert = "INSERT INTO submission(a,state,due,mid,draft,raw,envelope,sender,name,filing,reply,confirmed,failure) VALUES(?1,?2,1000,?3,?4,X'','{}',?5,'Me','none',0,0,?6)";
+        conn.execute(insert, rusqlite::params!["open_q", "rejected", "m-maybe@home.test", sample_draft("open_q", "d1"), "open@home.test", maybe_json]).expect("maybe row");
+        conn.execute(insert, rusqlite::params!["finished", "accepted", "m-ok@home.test", sample_draft("finished", "d2"), "done@home.test", Option::<String>::None]).expect("accepted row");
+        conn.execute(insert, rusqlite::params!["finished", "canceled", "m-cancel@home.test", sample_draft("finished", "d3"), "done@home.test", Option::<String>::None]).expect("canceled row");
+        conn.execute(insert, rusqlite::params!["finished", "rejected", "m-refused@home.test", sample_draft("finished", "d4"), "done@home.test", refused_json]).expect("refused row");
+        drop(conn);
+
+        let served = test_served(&profile).await;
+        match local(&served, Command::ListOutgoing("open_q".into())).await {
+            Ok(Answer::OutgoingList(rows)) => assert_eq!(rows.len(), 1, "expected 1 outgoing row for open_q"),
+            other => panic!("ListOutgoing(open_q) failed: {other:?}"),
+        }
+        assert_eq!(unsent(&served, "finished").await, None, "accepted, canceled, and ordinary rejected sends must count as finished");
+        assert_eq!(unsent(&served, "open_q").await, Some(PlanProblem::UnsentWork), "unresolved MaybeSentElsewhere must count as unsent work");
+
+        let mine = vec![
+            Account { id: "open_q".into(), kind: "imap".into(), address: "open@home.test".into(), mailbox: "open@home.test".into(), name: Some("Open".into()) },
+            Account { id: "finished".into(), kind: "imap".into(), address: "done@home.test".into(), mailbox: "done@home.test".into(), name: Some("Done".into()) },
+        ];
+        let theirs = vec![
+            Account { id: "open_other".into(), kind: "imap".into(), address: "open@home.test".into(), mailbox: "open@home.test".into(), name: Some("Open".into()) },
+            Account { id: "done_other".into(), kind: "imap".into(), address: "done@home.test".into(), mailbox: "done@home.test".into(), name: Some("Done".into()) },
+        ];
+        let planned = plan(&served, &mine, &theirs).await;
+        let prob = |acct: &str| planned.iter().find(|l| l.account == acct).and_then(|l| l.problem);
+        assert_eq!(prob("open_q"), Some(PlanProblem::UnsentWork), "account with unresolved MaybeSentElsewhere must be blocked from removal");
+        assert_eq!(prob("finished"), Some(PlanProblem::OtherName), "finished account can be renamed to the other Mac's copy");
+
+        served.hub.stop(Duration::from_secs(2)).await;
+        let _gone = std::fs::remove_dir_all(&profile);
+    }
+
+    /// An accepted send whose copy is still being put into Sent blocks joining with `FilingSent`
+    /// during the first hour (including past 128 newer sends), and stops blocking once an hour has
+    /// passed. Questions and scheduled emails continue to block with `UnsentWork` past 128 sends.
+    #[tokio::test]
+    async fn unfiled_sent_copy_and_question_past_128_sends_count_as_unsent() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let profile = std::env::temp_dir().join(format!("aplos-join-filing-128-{}-{stamp}", std::process::id()));
+        let _gone = std::fs::remove_dir_all(&profile);
+        std::fs::create_dir_all(&profile).expect("profile dir");
+
+        let mut store = inbox_store::Store::create(&profile, None, true).expect("store");
+        store.init_credentials().expect("creds");
+        store.init_google().expect("google");
+        store.init_outbox().expect("outbox");
+        store.init_submissions().expect("submissions");
+        store.init_attachments().expect("attachments");
+        store.init_search().expect("search");
+        store.init_local_journal().expect("local");
+        store.enable_projection(0).expect("projection");
+
+        let accounts = [
+            ("f_deciding", "deciding@home.test"),
+            ("f_pending", "pending@home.test"),
+            ("f_filing", "filing@home.test"),
+            ("f_uncertain", "uncertain@home.test"),
+            ("f_stale", "stale@home.test"),
+            ("f_failed", "failed@home.test"),
+            ("past_128", "many@home.test"),
+            ("sched_128", "sched@home.test"),
+            ("filing_128", "filing128@home.test"),
+        ];
+        for (acct, addr) in accounts {
+            let inbox = Collection { key: format!("{acct}:INBOX"), name: "Inbox".into(), role: Role::Inbox };
+            store
+                .register(&Discovery {
+                    account: acct.into(),
+                    name: acct.into(),
+                    source_kind: "imap".into(),
+                    identity: Actor { name: acct.into(), endpoint: Some(addr.into()) },
+                    mark_hue: 200.0,
+                    filing: Filing::Folders,
+                    capabilities: vec![],
+                    stream: "seed".into(),
+                    collections: vec![inbox.clone()],
+                    label_colors: vec![],
+                })
+                .expect("register");
+            store.ingest(acct, "seed", ChangePage { changes: vec![Change::Collection(inbox)], end: PageEnd::Complete("1".into()) }).expect("ingest");
+        }
+        drop(store);
+
+        let now = now_ms();
+        let five_min_ago = now - 5 * 60_000;
+        let over_hour_ago = now - 61 * 60_000;
+        let conn = rusqlite::Connection::open(profile.join("inbox.sqlite")).expect("sqlite");
+        for (acct, addr) in accounts {
+            conn.execute(
+                "INSERT INTO imap_accounts(a,host,port,tls,username,test_ca,credential,fixture_file,server_caps) VALUES(?1,'127.0.0.1',993,1,?2,NULL,?3,1,'')",
+                rusqlite::params![acct, addr, format!("cred-{acct}")],
+            )
+            .expect("imap_accounts");
+        }
+        let insert = "INSERT INTO submission(a,state,due,mid,draft,raw,envelope,sender,name,filing,reply,confirmed,failure) VALUES(?1,?2,?8,?3,?4,X'','{}',?5,'Me',?6,0,0,?7)";
+        for (acct, addr, filing, at) in [
+            ("f_deciding", "deciding@home.test", "deciding", five_min_ago),
+            ("f_pending", "pending@home.test", "pending", five_min_ago),
+            ("f_filing", "filing@home.test", "filing", five_min_ago),
+            ("f_uncertain", "uncertain@home.test", "uncertain", five_min_ago),
+            ("f_stale", "stale@home.test", "pending", over_hour_ago),
+            ("f_failed", "failed@home.test", "failed", five_min_ago),
+        ] {
+            conn.execute(
+                insert,
+                rusqlite::params![acct, "accepted", format!("m-{acct}@home.test"), sample_draft(acct, acct), addr, filing, Option::<String>::None, at],
+            )
+            .expect("filing row");
+        }
+        let maybe_json = serde_json::to_string(&SendFailure::MaybeSentElsewhere { entry: None }).expect("json");
+        conn.execute(
+            insert,
+            rusqlite::params!["past_128", "rejected", "m-past128-maybe@home.test", sample_draft("past_128", "d0"), "many@home.test", "none", maybe_json, over_hour_ago],
+        )
+        .expect("maybe row");
+        conn.execute(
+            insert,
+            rusqlite::params!["sched_128", "scheduled", "m-sched128-0@home.test", sample_draft("sched_128", "s0"), "sched@home.test", "none", Option::<String>::None, now + 3_600_000],
+        )
+        .expect("scheduled row");
+        conn.execute(
+            insert,
+            rusqlite::params!["filing_128", "accepted", "m-filing128-pending@home.test", sample_draft("filing_128", "f0"), "filing128@home.test", "pending", Option::<String>::None, five_min_ago],
+        )
+        .expect("pending filing row");
+        for (acct, addr) in [("past_128", "many@home.test"), ("sched_128", "sched@home.test"), ("filing_128", "filing128@home.test")] {
+            for i in 1..=130 {
+                conn.execute(
+                    insert,
+                    rusqlite::params![acct, "accepted", format!("m-{acct}-{i}@home.test"), sample_draft(acct, &format!("n{i}")), addr, "none", Option::<String>::None, now - 10_000 + i],
+                )
+                .expect("newer accepted");
+            }
+        }
+        drop(conn);
+
+        let served = test_served(&profile).await;
+        // `init_submissions()` rewrites in-flight `filing='filing'` to `'uncertain'` on startup;
+        // set `'filing'` after startup so this test genuinely exercises the live `'filing'` state.
+        let conn = rusqlite::Connection::open(profile.join("inbox.sqlite")).expect("sqlite");
+        conn.execute("UPDATE submission SET filing='filing' WHERE a='f_filing'", []).expect("set live filing");
+        drop(conn);
+
+        for acct in ["f_deciding", "f_pending", "f_filing", "f_uncertain", "filing_128"] {
+            assert_eq!(unsent(&served, acct).await, Some(PlanProblem::FilingSent), "{acct} at 5 minutes must block with FilingSent");
+        }
+        assert_eq!(unsent(&served, "f_stale").await, None, "unfiled Sent copy over an hour old must allow joining");
+        assert_eq!(unsent(&served, "f_failed").await, None, "failed filing must not block joining");
+        assert_eq!(unsent(&served, "past_128").await, Some(PlanProblem::UnsentWork), "open MaybeSentElsewhere past 128 sends must block with UnsentWork");
+        assert_eq!(unsent(&served, "sched_128").await, Some(PlanProblem::UnsentWork), "scheduled email past 128 sends must block with UnsentWork");
+
+        served.hub.stop(Duration::from_secs(2)).await;
+        let _gone = std::fs::remove_dir_all(&profile);
+    }
 }

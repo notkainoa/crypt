@@ -727,8 +727,8 @@ pub fn plan_line(l: &PlanLine, mac: &str, account: &dyn Fn(&str) -> String, thei
         (Some(PlanProblem::OtherName), _) if !there.is_empty() => (w::fill("{address} is {account} here and {there} on {mac}.", &values), true),
         (Some(PlanProblem::OtherName), _) => (w::fill("{address} is {account} here and has another name on {mac}.", &values), true),
         (Some(PlanProblem::NameTaken), _) => (w::fill("Both Macs call an account {account}. Remove it from one Mac first.", &values), true),
-        (Some(PlanProblem::UnsentWork), _) if !theirs && !there.is_empty() => (w::fill("{address} is {account} here and {there} on {mac}.", &values), true),
         (Some(PlanProblem::UnsentWork), _) => (w::fill("{account} has drafts, unsent mail or changes on this Mac. Send or discard them first.", &values), true),
+        (Some(PlanProblem::FilingSent), _) => (w::fill("An email you sent from {account} is still being put into Sent. Try again in a few minutes.", &values), true),
         (None, PlanAction::CopyHere) => (w::fill("{account} · on {mac}. This Mac gets a copy.", &values), false),
         (None, PlanAction::CopyThere) => (w::fill("{account} · on this Mac. {mac} gets a copy.", &values), false),
         (None, PlanAction::Same) => (w::fill("{account} · on both. This Mac will use {mac}'s copy. Drafts and unsent mail here stay.", &values), false),
@@ -885,4 +885,38 @@ fn worker(profile: &std::path::Path, wake: Arc<dyn Fn() + Send + Sync>) -> Optio
     };
     std::thread::Builder::new().name("inbox-servers".into()).spawn(work).ok()?;
     Some((Box::new(move |ask| tx.send(ask).is_ok()), rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsent_work_explains_reason_even_when_account_has_another_name_on_other_mac() {
+        let line = PlanLine {
+            account: "work".into(),
+            address: "work@example.test".into(),
+            action: PlanAction::Same,
+            problem: Some(PlanProblem::UnsentWork),
+            there: Some("Office".into()),
+        };
+        let (sentence, stops) = plan_line(&line, "Studio", &|_| "Work".into(), false);
+        assert!(stops);
+        assert_eq!(
+            sentence,
+            "Work has drafts, unsent mail or changes on this Mac. Send or discard them first."
+        );
+
+        let filing = PlanLine { problem: Some(PlanProblem::FilingSent), ..line };
+        let (sentence, stops) = plan_line(&filing, "Studio", &|_| "Work".into(), false);
+        assert!(stops);
+        assert_eq!(
+            sentence,
+            "An email you sent from Work is still being put into Sent. Try again in a few minutes."
+        );
+        assert_eq!(
+            w::refused(inbox_api::mesh::FILING_SENT),
+            "An email you sent is still being put into Sent. Try again in a few minutes."
+        );
+    }
 }
