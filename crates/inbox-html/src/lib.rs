@@ -259,6 +259,9 @@ pub enum PrepareError {
 const APPROX_BASE: usize = 129 * 1024;
 const APPROX_PER_NODE: usize = 2112;
 const APPROX_PER_TEXT_BYTE: usize = 70;
+/// Each column a table keeps. Ordinary mail has too few to tell; a message with many kept four times what
+/// was counted for it.
+const APPROX_PER_COLUMN: usize = 64;
 
 /// The most characters of text (outside tags, white space not counted) a message is laid out
 /// with: about a novel's worth.
@@ -385,6 +388,8 @@ struct PreparedMeta {
     dark_verdict: Option<DarkVerdict>,
     /// `footprint_of` the document as prepared.
     footprint: (usize, usize, usize),
+    /// The columns its tables claim (`limits::hold`): at another width it may show tables it hides now.
+    columns: usize,
     /// `chrome_lookalike` as prepared: asked of the worker later, the answer waited behind
     /// whatever it was preparing (180 ms frames in a long thread, from `release`).
     chrome: bool,
@@ -859,6 +864,7 @@ impl WorkerState {
     ) -> Result<Prepared, PrepareError> {
         let paper = pass == Pass::Paper;
         let mut dark_verdict = None;
+        let mut columns = 0;
         let block_remote = matches!(options.remote_content, RemoteContentPolicy::Blocked);
         let mut width_pt = options.width_pt.max(120.0);
         let scale = options.scale.clamp(0.5, 4.0);
@@ -991,8 +997,9 @@ impl WorkerState {
             stage("parse");
             // Only what's allowed, from the tree html5ever built (section 10 of docs/html.md).
             let _cleaned = sanitize::clean(&mut doc, sanitize::Media::Render);
-            if let Err(limits::TooMany { boxes, limit }) = limits::hold(&mut doc) {
-                return Err(Some(PrepareError::TooManyBoxes { boxes, limit }));
+            match limits::hold(&mut doc) {
+                Ok(claimed) => columns = claimed,
+                Err(limits::TooMany { boxes, limit }) => return Err(Some(PrepareError::TooManyBoxes { boxes, limit })),
             }
             stage("clean");
             free_page_height(&mut doc);
@@ -1367,6 +1374,7 @@ impl WorkerState {
             ground,
             surface,
             footprint,
+            columns,
         })))
     }
 }
@@ -1593,6 +1601,7 @@ impl HtmlEngine {
             surface: meta.surface,
             relayout: None,
             footprint: meta.footprint,
+            columns: meta.columns,
             released: false,
             chrome: Some(meta.chrome),
         })
@@ -1646,6 +1655,8 @@ pub struct PreparedHtml {
     /// Its elements, laid-out text and pictures' bytes as prepared (`approx_bytes`), kept here
     /// so a budget never waits on the worker for it.
     footprint: (usize, usize, usize),
+    /// The columns its tables claim.
+    columns: usize,
     /// Released (`release`): the worker no longer holds it; what's kept is what a re-show needs.
     released: bool,
     /// `chrome_lookalike`, asked before it was released.
@@ -2174,7 +2185,7 @@ impl PreparedHtml {
     /// it, which had it prepared and released by turns).
     pub fn prepared_bytes(&self) -> usize {
         let (nodes, text, pictures) = self.footprint;
-        APPROX_BASE + nodes * APPROX_PER_NODE + text * APPROX_PER_TEXT_BYTE + pictures
+        APPROX_BASE + nodes * APPROX_PER_NODE + text * APPROX_PER_TEXT_BYTE + self.columns * APPROX_PER_COLUMN + pictures
     }
 
     /// Frees the laid-out document on the worker and keeps only what showing it again needs: its

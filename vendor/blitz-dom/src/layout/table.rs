@@ -315,6 +315,8 @@ pub(crate) fn build_table_context(
         column_sizes.pop();
         columns.pop();
     }
+    // What was dropped isn't kept either.
+    columns.shrink_to_fit();
     let num_columns = cursor.num_columns.max(column_sizes.len() as u16);
     column_sizes.resize(num_columns as usize, remaining_column);
     if is_fixed {
@@ -355,6 +357,7 @@ pub(crate) fn build_table_context(
     }
 
     style.grid_template_columns = column_sizes.into_iter().map(|dim| dim.into()).collect();
+    style.grid_template_columns.shrink_to_fit();
     // A row's `height` is a minimum: the row grows to fit the content of its cells.
     // Excess table height is distributed to unconstrained rows (via the stretching of
     // `auto` tracks) if there are any, and to all rows otherwise. So constrained rows
