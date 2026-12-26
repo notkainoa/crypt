@@ -1294,6 +1294,8 @@ impl App {
                     FocusTarget::Commands => self.query.focused = true,
                     FocusTarget::Find => self.find.focused = true,
                     FocusTarget::ThreadFind => self.mail.thread_find_edit().focused = true,
+                    // Behind the setup it can't have them, and asking calls off what the setup asked for.
+                    FocusTarget::List if self.onboard.setup.is_some() => {}
                     FocusTarget::List => {
                         if let Some(tx) = tx.as_deref_mut() {
                             // While searching the results are the list (the inbox under them is
@@ -9168,7 +9170,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         && !s.unified_chat.focused
         && tx.focused().is_none()
         && !s.from_button.giving()
-        // Behind the setup it can't have them, and asking calls off what the setup asked for.
+        // (Nor behind the setup, as `FocusTarget::List`.)
         && s.onboard.setup.is_none()
     {
         // The attachment browser over the list takes it instead (parts/browse.rs).

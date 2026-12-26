@@ -5,7 +5,7 @@
 use super::questions::Ran;
 use super::*;
 use crate::mail::ai_state::AiReq;
-use crate::onboard::setup::{Act, Brain};
+use crate::onboard::setup::{Act, Brain, Try};
 use inbox_api::{AiConfigPatch, AiProviderId};
 use std::io::{Read as _, Write as _};
 
@@ -246,23 +246,110 @@ fn without_its_account_the_first_page_is_back() {
     assert_ne!(*ran.rt.state.mail.overlay(), Overlay::Settings);
 }
 
-/// Settings has the same key field: what's left in it there isn't the page's.
+/// Settings has the same key field: what's left in it there isn't the page's, also while the page asks
+/// a provider, and where Settings was up before the page's first look.
 #[test]
 fn a_sheet_over_it_leaves_no_key_behind() {
-    let mut ran = window("setup-sheet");
+    for how in ["picking", "asking", "up before"] {
+        let mut ran = if how == "up before" { Ran::new("setup-sheet-before") } else { window(&format!("setup-sheet-{how}")) };
+        if how == "up before" {
+            ran.send(Event::OpenSettingsAt("ai-heading"));
+            ran.rt.state.onboard.resume_setup();
+        } else {
+            go(&mut ran, Act::Sort);
+            ran.rt.update(|s, tx| s.setup_pick(AiProviderId::Anthropic, tx));
+            ran.wait(0.4);
+            ran.send(Event::OpenSettingsAt("ai-heading"));
+        }
+        if how == "asking" {
+            let s = &mut ran.rt.state;
+            s.mail.ai.testing = Some(AiProviderId::Anthropic);
+            let x = s.onboard.setup.as_mut().expect("the setup");
+            x.brain = Brain::Trying(AiProviderId::Anthropic, Try::Asking, x.now);
+        }
+        ran.wait(0.4);
+        assert_eq!(*ran.rt.state.mail.overlay(), Overlay::Settings, "{how}");
+        ran.rt.state.mail.ai_key_input = TextEdit::new("AIza-for-another").secure();
+        ran.send(Event::CloseOverlay);
+        ran.wait(0.4);
+        assert_eq!(matches!(brain(&ran), Some(Brain::Trying(..))), how == "asking", "{how}");
+        assert_eq!(ran.rt.state.mail.ai_key_input.text, "", "{how}");
+    }
+}
+
+fn on(ran: &Ran) -> Option<String> {
+    ran.rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+}
+
+fn tab_to(ran: &mut Ran, want: &str) {
+    for _ in 0..30 {
+        if on(ran).as_deref() == Some(want) {
+            return;
+        }
+        key(ran, rune::Key::Tab, false);
+    }
+    panic!("Tab never came to {want}");
+}
+
+/// From a button that's gone once Settings closes, the keys go to the page's own, whichever way it
+/// changed there: Return goes on with one press.
+#[test]
+fn a_button_that_went_under_settings_has_no_claim_to_the_keys() {
+    let mut ran = window("setup-went");
     go(&mut ran, Act::Sort);
-    ran.send(Event::OpenSettingsAt("ai-heading"));
+    tab_to(&mut ran, "setup-no-ai");
+    key(&mut ran, rune::Key::Command(','), true);
+    settings(&mut ran, AiConfigPatch { provider: Some(AiProviderId::Ollama), auto_triage: Some(true), ..Default::default() });
     ran.wait(0.4);
-    ran.rt.state.mail.ai_key_input = TextEdit::new("AIza-for-another").secure();
-    ran.send(Event::CloseOverlay);
+    key(&mut ran, rune::Key::Escape, false);
+    assert_eq!(on(&ran).as_deref(), Some("setup-next-sort"));
+    tab_to(&mut ran, "setup-back");
+    tab_to(&mut ran, "setup-next-sort");
+    key(&mut ran, rune::Key::Command(','), true);
+    settings(&mut ran, AiConfigPatch { auto_triage: Some(false), ..Default::default() });
     ran.wait(0.4);
-    assert_eq!(ran.rt.state.mail.ai_key_input.text, "");
+    key(&mut ran, rune::Key::Escape, false);
+    assert_eq!(on(&ran).as_deref(), Some("setup-ai-gemini"));
+    // And on again, with one Return after it.
+    tab_to(&mut ran, "setup-no-ai");
+    key(&mut ran, rune::Key::Command(','), true);
+    settings(&mut ran, AiConfigPatch { auto_triage: Some(true), ..Default::default() });
+    ran.wait(0.4);
+    key(&mut ran, rune::Key::Escape, false);
+    key(&mut ran, rune::Key::Enter, false);
+    assert_eq!(act(&ran), Some(Act::Play));
+}
+
+/// Settings closed with nothing changed: the keys are where they were, not on another provider's tile.
+#[test]
+fn settings_closed_as_it_was_gives_the_keys_back_where_they_were() {
+    let mut ran = window("setup-same");
+    go(&mut ran, Act::Sort);
+    ran.rt.update(|s, tx| s.setup_pick(AiProviderId::Anthropic, tx));
+    ran.wait(0.4);
+    let look = |ran: &mut Ran| {
+        key(ran, rune::Key::Command(','), true);
+        assert_eq!(*ran.rt.state.mail.overlay(), Overlay::Settings);
+        key(ran, rune::Key::Escape, false);
+    };
+    let field = |ran: &Ran| ran.rt.elements().iter().any(|e| e.focused && e.key.as_deref() == Some("input"));
+    assert!(field(&ran));
+    look(&mut ran);
+    assert!(field(&ran), "the key's field, not {:?}", on(&ran));
+    tab_to(&mut ran, "setup-no-ai");
+    look(&mut ran);
+    assert_eq!(on(&ran).as_deref(), Some("setup-no-ai"));
+    // "Turn on AI" is off once the key typed is gone: the page's own button.
+    ran.rt.state.mail.ai_key_input = TextEdit::new("sk-ant-made-up").secure();
+    ran.wait(0.1);
+    tab_to(&mut ran, "setup-turn-on");
+    look(&mut ran);
+    assert!(field(&ran), "the key's field, not {:?}", on(&ran));
 }
 
 /// The practice over, Continue has the keys, after a sheet over it as well.
 #[test]
 fn continue_has_the_keys_once_the_practice_is_over() {
-    let on = |ran: &Ran| ran.rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
     let mut ran = window("setup-practised");
     // A sheet over any page gives the keys back to its button.
     key(&mut ran, rune::Key::Command(','), true);
