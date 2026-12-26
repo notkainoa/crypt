@@ -234,7 +234,7 @@ impl Worker {
             self.triage.model_cache.remove(&saved.provider);
         }
         self.triage.auth_paused = None;
-        if patch.from_now && saved.auto_triage {
+        if patch.from_now && saved.auto_triage && saved.provider == AiProviderId::OpenCode {
             self.open_from_now();
         }
         self.open_configured(&saved);

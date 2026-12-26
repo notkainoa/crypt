@@ -245,3 +245,41 @@ fn without_its_account_the_first_page_is_back() {
     assert!(o.shown && !o.unfinished && o.stage == crate::onboard::Stage::Welcome);
     assert_ne!(*ran.rt.state.mail.overlay(), Overlay::Settings);
 }
+
+/// Settings has the same key field: what's left in it there isn't the page's.
+#[test]
+fn a_sheet_over_it_leaves_no_key_behind() {
+    let mut ran = window("setup-sheet");
+    go(&mut ran, Act::Sort);
+    ran.send(Event::OpenSettingsAt("ai-heading"));
+    ran.wait(0.4);
+    ran.rt.state.mail.ai_key_input = TextEdit::new("AIza-for-another").secure();
+    ran.send(Event::CloseOverlay);
+    ran.wait(0.4);
+    assert_eq!(ran.rt.state.mail.ai_key_input.text, "");
+}
+
+/// The practice over, Continue has the keys, after a sheet over it as well.
+#[test]
+fn continue_has_the_keys_once_the_practice_is_over() {
+    let on = |ran: &Ran| ran.rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    let mut ran = window("setup-practised");
+    // A sheet over any page gives the keys back to its button.
+    key(&mut ran, rune::Key::Command(','), true);
+    assert_eq!(*ran.rt.state.mail.overlay(), Overlay::Settings);
+    key(&mut ran, rune::Key::Escape, false);
+    ran.wait(1.0);
+    assert_eq!(on(&ran).as_deref(), Some("setup-next-pour"));
+    go(&mut ran, Act::Play);
+    for k in ["e", "h", "#", "s", "e", "e"] {
+        key(&mut ran, rune::Key::Text(k.into()), false);
+    }
+    ran.wait(1.0);
+    assert!(ran.rt.state.onboard.setup.as_ref().is_some_and(|x| x.game.over()), "every message is cleared");
+    assert_eq!(on(&ran).as_deref(), Some("setup-next-play"));
+    key(&mut ran, rune::Key::Command(','), true);
+    key(&mut ran, rune::Key::Escape, false);
+    ran.wait(1.0);
+    key(&mut ran, rune::Key::Enter, false);
+    assert_eq!((act(&ran), ran.rt.state.mail.open_key()), (Some(Act::Yours), None));
+}

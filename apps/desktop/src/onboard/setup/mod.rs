@@ -216,6 +216,9 @@ pub struct Setup {
     key_rev: u64,
     /// The keys are on the page: not as it opens, nor once a sheet over it has closed.
     has_keys: bool,
+    opened: bool,
+    /// The AI that sorts was turned on by the page's own button, so what the page says of it holds.
+    pub from_here: bool,
     failed: Option<String>,
     /// When the AI's settings were last asked for, while they aren't known.
     asked_ai: f64,
@@ -256,6 +259,8 @@ impl Setup {
             rehearsal: None,
             key_rev: 0,
             has_keys: false,
+            opened: false,
+            from_here: false,
             failed: None,
             asked_ai: f64::NEG_INFINITY,
             offered: OFFERED.to_vec(),
@@ -583,7 +588,12 @@ impl App {
 
     /// The keys to the act's own button, so Return goes on; the practice inbox takes keys itself.
     pub(crate) fn setup_focus(&self, tx: &mut Tx) {
+        // A sheet over the page has them, and gives them back as it closes (`setup_tick`).
+        if *self.mail.overlay() != crate::mail::Overlay::None {
+            return;
+        }
         let key = match self.onboard.setup.as_ref().map(|x| (x.act, x.brain.on())) {
+            Some((Act::Play, _)) if self.onboard.setup.as_ref().is_some_and(|x| x.game.over()) => "setup-next-play",
             Some((Act::Pour, _)) => "setup-next-pour",
             Some((Act::Sort, false)) => "setup-ai-gemini",
             Some((Act::Sort, true)) => "setup-next-sort",
@@ -619,7 +629,8 @@ impl App {
         let on = c.auto_triage.then_some(c.provider);
         match (&x.brain, on) {
             (Brain::On(was, _), Some(p)) if *was == Some(p) => {}
-            (_, Some(p)) => {
+            (was, Some(p)) => {
+                x.from_here = matches!(was, Brain::Trying(q, Try::Turning, _) if *q == p);
                 self.setup_begin(Some(p), tx);
                 if p == AiProviderId::OpenCode {
                     // What its model is asked about is in its list of them.
@@ -734,6 +745,7 @@ impl App {
         let Some(x) = &mut self.onboard.setup else { return };
         if x.rehearsal.is_some() {
             // As the engine would answer, so the inbox after it says the same.
+            x.from_here = true;
             let c = self.mail.ai.config.get_or_insert_default();
             (c.auto_triage, c.provider) = (true, p);
             self.setup_begin(Some(p), tx);
@@ -867,7 +879,13 @@ impl App {
         }
         let over = *self.mail.overlay() != crate::mail::Overlay::None;
         if let Some(x) = self.onboard.setup.as_mut().filter(|x| x.has_keys == over) {
+            // (Not as the page first opens: nothing has been over it.)
+            let closed = std::mem::replace(&mut x.opened, true) && !over;
             x.has_keys = !over;
+            if closed && x.rehearsal.is_none() && !matches!(x.brain, Brain::Trying(_, _, _)) {
+                // Settings has the same field: a key left in it there may be for another provider.
+                self.mail.ai_key_input = rune::TextEdit::new("").secure();
+            }
             if !over {
                 self.setup_focus(tx);
             }

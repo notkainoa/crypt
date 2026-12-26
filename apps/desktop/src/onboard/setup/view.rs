@@ -146,7 +146,7 @@ fn head(i: &Ink, key: &str, title: &str, lead: String) -> [El; 2] {
     [
         at(500.0, TITLE_Y, 760.0, 40.0, text(title.to_owned()).font(TITLE).color(i.text).role("heading")).key(format!("{key}-title")).transition(page_kit::rise(1)).enter_delay(page_kit::stagger(0)),
         // The words can change with what's happening: a new sentence takes the old one's place.
-        at(500.0, LEAD_Y, 760.0, 26.0, text(lead.clone()).font(LEAD).color(i.muted).truncate().role("status")).key(format!("{key}-lead-{lead}")).transition(page_kit::rise(2)).enter_delay(page_kit::stagger(1)),
+        at(500.0, LEAD_Y + 11.0, 680.0, 48.0, col().w_full().h_full().child(text(lead.clone()).font(LEAD).color(i.muted).align(rune::Align::Center).wrap().max_lines(2).w_full().role("status"))).key(format!("{key}-lead-{lead}")).transition(page_kit::rise(2)).enter_delay(page_kit::stagger(1)),
     ]
 }
 
@@ -559,7 +559,12 @@ fn sort(s: &App, k: &Kit, i: &Ink, x: &Setup) -> Vec<El> {
         Some(p) => (format!("{} is on it", name(p).0), if p != AiProviderId::OpenCode {
             reading(s)
         } else {
-            let what = if new_only(s, x) { NEW_ONLY.to_owned() } else { reading(s) };
+            let what = match (new_only(s, x), x.from_here) {
+                (true, true) => NEW_ONLY.to_owned(),
+                // Turned on in Settings, what came since it was connected goes too.
+                (true, false) => NEW_SOON.to_owned(),
+                (false, _) => reading(s),
+            };
             if writes(s, x) { format!("{what} {ASKED_TOO}") } else { what }
         }),
         None => (concat!("Sorted on ", mac!(), ", without AI").to_owned(), "Simple rules do it, and none of your mail is sent anywhere. You can add AI any time in Settings.".to_owned()),
@@ -571,6 +576,8 @@ fn sort(s: &App, k: &Kit, i: &Ink, x: &Setup) -> Vec<El> {
 
 /// OpenCode's sorting models see only what lands from now on.
 const NEW_ONLY: &str = concat!("New mail goes to it as it lands. What's here already is sorted on ", mac!(), ".");
+
+const NEW_SOON: &str = "New mail goes to it as it lands.";
 
 /// And what else goes there, where OpenCode has a model for drafts (Settings' OPENCODE_SENDS_NEW).
 const ASKED_TOO: &str = "Opening a mail that asks you something sends it there too, to suggest replies.";
