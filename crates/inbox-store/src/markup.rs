@@ -10,6 +10,8 @@ use serde_json::{Map, Value};
 pub const KEPT: &[&str] = &["ViewAction", "TrackAction", "ConfirmAction", "SaveAction", "Order", "ParcelDelivery", "FlightReservation", "EventReservation", "Invoice"];
 /// At most this many facts a message.
 const MAX_FACTS: usize = 32;
+/// JSON in a message nested deeper than this isn't read. Facts are looked for twelve levels deep at most.
+const MAX_JSON_DEPTH: usize = 64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MarkupFact {
@@ -114,14 +116,44 @@ fn item_json(m: &markup::Markup, i: usize, depth: usize) -> Value {
     }
     Value::Object(o)
 }
-/// The facts in a message's HTML: JSON-LD parsed as data (serde_json, its own nesting limit;
-/// entity-escaped blocks decoded once and tried again), then microdata.
+/// JSON that a message carries, as data; None when it isn't any, or is nested too deep. So the stack doesn't
+/// rest on the parser alone.
+pub fn json(text: &str) -> Option<Value> {
+    let bytes = text.as_bytes();
+    let (mut depth, mut at) = (0usize, 0);
+    while let Some(b) = bytes.get(at) {
+        match b {
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            b'"' => {
+                let start = at;
+                at += 1;
+                while bytes.get(at).is_some_and(|b| *b != b'"') {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                // (Names that the parser keeps for itself aren't a sender's to use.)
+                let own = |s: String| s.starts_with("$serde_json::private::");
+                if matches!(bytes.get(start + 1), Some(b'$' | b'\\')) && text.get(start..=at).is_some_and(|s| serde_json::from_str(s).is_ok_and(own)) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        if depth > MAX_JSON_DEPTH {
+            return None;
+        }
+        at += 1;
+    }
+    serde_json::from_str(text).ok()
+}
+/// The facts in a message's HTML: JSON-LD parsed as data (`json`; entity-escaped blocks decoded
+/// once and tried again), then microdata.
 pub fn facts(html: &str) -> Vec<MarkupFact> {
     let m = markup::extract(html);
     let mut out = vec![];
     for b in &m.json_ld {
         let b = b.trim().trim_start_matches("<!--").trim_end_matches("-->").trim();
-        let v = serde_json::from_str::<Value>(b).ok().or_else(|| b.contains('&').then(|| serde_json::from_str::<Value>(&markup::unescape(b)).ok()).flatten());
+        let v = json(b).or_else(|| b.contains('&').then(|| json(&markup::unescape(b))).flatten());
         if let Some(v) = v {
             walk(&v, 0, &mut out);
         }
@@ -212,5 +244,36 @@ impl Store {
         let with: usize = self.db.query_row("SELECT count(DISTINCT a||char(31)||entry) FROM mail_markup", [], |r| r.get(0))?;
         let rows = self.db.prepare("SELECT k.kind, CASE WHEN s.bits IS NULL OR NOT s.bits&1 THEN 'unknown' WHEN s.bits&2 THEN 'list' WHEN s.bits&(4|8|32) THEN 'bulk' WHEN s.bits&(16|64) THEN 'program' ELSE 'person' END, CASE WHEN k.domain IS NULL THEN 'no target' WHEN au.domain IS NULL OR au.domain='' THEN 'unknown' WHEN au.domain=k.domain THEN 'yes' ELSE 'no' END, count(*) FROM mail_markup k LEFT JOIN mail_signals s ON (s.a,s.entry)=(k.a,k.entry) LEFT JOIN mail_auth au ON (au.a,au.entry)=(k.a,k.entry) GROUP BY 1,2,3 ORDER BY 4 DESC")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok((read, with, rows))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A message's facts are read through the limit, also from a block whose quotes are written as entities.
+    #[test]
+    fn facts_come_from_json_within_the_depth_alone() {
+        let html = |deep: usize| format!(r#"<p>schema.org</p><script type="application/ld+json">{{"@type":"ViewAction","target":"https://shop.example.com/a","more":{}{}}}</script>"#, "[".repeat(deep), "]".repeat(deep));
+        for deep in [MAX_JSON_DEPTH - 1, MAX_JSON_DEPTH] {
+            let (plain, found) = (html(deep), usize::from(deep < MAX_JSON_DEPTH));
+            let (head, block) = plain.split_once("json\">").expect("a block");
+            let entities = format!("{head}json\">{}", block.replace('"', "&quot;"));
+            assert_eq!((facts(&plain).len(), facts(&entities).len()), (found, found), "{deep}");
+        }
+    }
+
+    /// Rejects structured data nested past `MAX_JSON_DEPTH`.
+    #[test]
+    fn json_nested_too_deep_never_reaches_the_parser() {
+        let nested = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        assert!(json(&nested(MAX_JSON_DEPTH)).is_some());
+        assert!(json(&nested(MAX_JSON_DEPTH + 1)).is_none());
+        assert_eq!(json(r#"{"name":"Seat \"4]\" [aisle"}"#), Some(serde_json::json!({ "name": "Seat \"4]\" [aisle" })));
+        assert!(json(r#"{"price":"$42.18","\u00e9":"$s","cut":"\\"}"#).is_some());
+        for cut in [r#"{"a":"b"#, r#"{"a":"\"#, r#"""#, r#"["é"#] {
+            assert!(json(cut).is_none());
+        }
+        assert!(json("not JSON").is_none());
     }
 }

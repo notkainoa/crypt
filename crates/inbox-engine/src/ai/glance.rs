@@ -16,6 +16,7 @@ pub use inbox_api::{
     format_date_only_utc, format_hero_wall, format_hero_wall_iso, format_hero_wall_then,
     hero_wall_clock,
 };
+use inbox_store::markup::json;
 use serde_json::{Map, Value};
 
 /// What a message is read from.
@@ -1832,10 +1833,10 @@ fn blocks(html: Option<&str>) -> Vec<Value> {
         let body_end = tag_end + close;
         from = body_end;
         let text = strip_comment(cut(&html[tag_end + 1..body_end], BLOCK_MAX).trim());
-        if let Ok(value) = serde_json::from_str::<Value>(text) {
+        if let Some(value) = json(text) {
             out.push(value);
         } else if text.contains('&')
-            && let Ok(value) = serde_json::from_str::<Value>(&decode(text))
+            && let Some(value) = json(&decode(text))
         {
             out.push(value);
         }
@@ -2538,6 +2539,13 @@ mod tests {
             assert_eq!(find_written_code(&format!("Your login code:{space}482913"), "").as_deref(), Some("482913"), "{space:?} in the subject");
             assert_eq!(find_written_code("Your order", &format!("Order{space}number{space}482913. Thank you.")), None, "{space:?}");
         }
+    }
+
+    /// Structured data nested past `MAX_JSON_DEPTH` is skipped.
+    #[test]
+    fn json_nested_too_deep_makes_no_card() {
+        let html = |deep: usize| format!(r#"<script type="application/ld+json">{}{}</script>"#, "[".repeat(deep), "]".repeat(deep));
+        assert_eq!((blocks(Some(&html(64))).len(), blocks(Some(&html(65))).len()), (1, 0));
     }
 
     #[test]
