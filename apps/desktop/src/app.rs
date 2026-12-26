@@ -9173,6 +9173,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         && !s.unified_chat.focused
         && tx.focused().is_none()
         && !s.from_button.giving()
+        // Behind the setup it can't have them, and asking calls off what the setup asked for.
+        && s.onboard.setup.is_none()
     {
         // The attachment browser over the list takes it instead (parts/browse.rs).
         tx.focus(if s.mail.browse_place().is_some() { crate::parts::browse::GRID_KEY } else { list::KEY }, false);
