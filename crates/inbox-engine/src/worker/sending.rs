@@ -32,10 +32,64 @@ impl Setup {
         self.smtp_tried.remove(&a);
         self.hints.insert(a, h);
     }
+    /// Its password is a new one: what came of trying the one before says nothing any more.
+    pub(super) fn afresh(&mut self, a: &str) {
+        self.checks.remove(a);
+        self.smtp_tried.remove(a);
+        self.due = true;
+    }
+    /// It was removed: one that comes back by its name has nothing of it.
+    pub(super) fn forget(&mut self, a: &str) {
+        self.checks.remove(a);
+        self.tries.remove(a);
+        self.hints.remove(a);
+        self.smtp_tried.remove(a);
+    }
     fn retry_due(&self, a: &str) -> bool {
         matches!(self.checks.get(a), Some(Check::Failed { retry, .. }) if *retry <= Instant::now())
     }
 }
+/// How long an outgoing server may take to say whether it takes a new password.
+const SAYS_WITHIN: Duration = Duration::from_secs(10);
+
+/// One that turned it down is asked once more after this: some do so by mistake.
+const ASKED_AGAIN: Duration = Duration::from_secs(3);
+
+/// Whether an account's outgoing server turns a password down, twice.
+pub(super) async fn refuses(c: &ImapAccount, server: &SmtpSettings, dir: &Path, fixture: bool, password: &str) -> bool {
+    let refuses = || async {
+        let asked = async {
+            let at = network::sending_server(c, &server.host, server.port).await?;
+            Ok::<_, Fault>(submission::smtp(c, server, dir, fixture, Some(password), at)?.test_sign_in().await?)
+        };
+        matches!(tokio::time::timeout(SAYS_WITHIN, asked).await, Ok(Err(Fault::AuthRequired)))
+    };
+    if !refuses().await {
+        return false;
+    }
+    tokio::time::sleep(ASKED_AGAIN).await;
+    refuses().await
+}
+
+/// Whether an account lets its outgoing server go as it is given a new password: only one that turns
+/// that down, twice, and that is found again by itself. One that can't be asked just now stays (what
+/// is sent waits for it as for any server that is away), and so does one a person typed in: there is
+/// no place in the app to do that again.
+pub(super) async fn lets_go(c: &ImapAccount, server: &SmtpSettings, address: Option<&str>, dir: &Path, fixture: bool, password: &str) -> bool {
+    if !refuses(c, server, dir, fixture, password).await {
+        return false;
+    }
+    // (A test profile looks nothing up: there, the mail server's own name is what is found.)
+    if fixture {
+        return server.host.eq_ignore_ascii_case(&c.host);
+    }
+    // As set_up_smtp looks for it.
+    let Some(address) = address.filter(|_| submission::own_server(c, None, &server.host)) else { return false };
+    source_gmail::discover::discover(address, true).await.smtp.iter().any(|s| {
+        s.host.eq_ignore_ascii_case(&server.host) && s.port == server.port && (s.security == source_gmail::discover::Security::Starttls) == server.starttls
+    })
+}
+
 impl Worker {
     pub(super) fn send_setup_soon(&mut self) {
         self.send_setup.due = true;

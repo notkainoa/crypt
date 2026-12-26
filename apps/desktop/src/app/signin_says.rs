@@ -63,6 +63,62 @@ fn an_email_that_cannot_be_opened_offers_what_helps() {
     }
 }
 
+/// Only sending is refused: the account's page says so and has the way out, the password it means. The line
+/// over the list, which is about mail that doesn't come in, says nothing. A password that is taken for
+/// reading and still refused for sending doesn't close the sheet as if all were well.
+#[test]
+fn an_account_that_only_cant_send_says_so_on_its_page() {
+    for (reason, words) in [("sendingRefused", "the server refuses the password"), ("outgoingRefused", "the outgoing server refuses its own password")] {
+        let mut ran = Ran::new(reason);
+        let mut over_the_list = |reason| {
+            trouble(&mut ran, reason);
+            let a = &mut ran.rt.state.mail.directory_mut().accounts[0];
+            (a.info.kind, a.sync) = ("imap".into(), inbox_api::SyncState::Idle);
+            crate::shell::places::troubles(&ran.rt.state.mail).len()
+        };
+        assert_eq!((over_the_list(None), over_the_list(Some(reason))), (1, 0), "{reason}");
+        let (id, _) = first(&ran);
+        ran.send(Event::OpenSettings);
+        ran.rt.state.settings_section = crate::parts::settings::Section::Accounts;
+        ran.rt.state.accounts.detail = Some(id);
+        ran.frames();
+        let tree = ran.rt.accessibility_json().to_string();
+        assert!(tree.contains(&format!("Can't send: {words}")), "{reason}");
+        // (By its whole key: the line it stands in has one that begins the same.)
+        let at = ran.rt.elements().iter().find(|e| e.key.as_deref() == Some("sign-in-again")).map(|e| (e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0));
+        let (x, y) = at.expect("the button");
+        ran.rt.pointer_move(x, y);
+        ran.rt.pointer_down(x, y);
+        ran.rt.pointer_up(x, y);
+        ran.rt.frame(0.1);
+        let f = &mut ran.rt.state.accounts.form;
+        assert_eq!((f.reauth.is_some(), f.step), (true, crate::accounts::Step::Password), "{reason}");
+        f.request = Some(7);
+        let title = crate::parts::accounts::form_title(&ran.rt.state.accounts);
+        assert_eq!(title.starts_with("Password for sending from"), reason == "outgoingRefused", "{title}");
+        let still = Fault::Provider(inbox_api::ProviderFailure::local(inbox_api::FailureKind::Permission, "sendingStillRefused"));
+        ran.rt.state.account_answer(Pending::Password, 7, Err(still));
+        ran.frames();
+        assert!(ran.rt.state.accounts.form.reauth.is_some() && ran.rt.accessibility_json().to_string().contains("still refuses to send"), "{reason}");
+    }
+}
+
+/// The email came back since sending was refused: its notice leads to where that is put right.
+#[test]
+fn an_email_that_came_back_for_a_password_leads_to_it() {
+    for (why, leads) in [(crate::words::SIGN_IN_TO_SEND, true), ("The message is larger than the server allows.", false)] {
+        let mut ran = Ran::new(&format!("came-back-{leads}"));
+        let (id, _) = first(&ran);
+        let app = &mut ran.rt.state;
+        let d = app.composer.outbox.begin(&id, false, crate::compose::Mode::New, None, None, crate::compose::Fields { subject: "Dinner".into(), ..Default::default() });
+        let now = app.mail.last_now();
+        app.happened(crate::compose::Happened::Failed(d, why.to_owned()), now);
+        let crate::mail::Notice::Shown { text, undo, .. } = app.mail.notice() else { panic!("no notice") };
+        assert_eq!(text, &format!("“Dinner”: {why}"));
+        assert_eq!(*undo, if leads { UndoRef::SignIn(id) } else { UndoRef::None });
+    }
+}
+
 /// An account is found by its id as well, which it keeps when it is renamed, and named by its name.
 #[test]
 fn a_renamed_account_is_signed_in_again_by_its_name() {

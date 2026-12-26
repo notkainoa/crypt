@@ -1687,15 +1687,35 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                 // Something to put right that signing in again doesn't: its button is only a sign,
                 // so the line says what.
                 let acts = a.trouble.as_ref().and_then(crate::words::acts_short);
-                let (short, problem) = match reach {
-                    Reach::Ok => continue,
-                    _ if let Some(what) = acts => (what, true),
-                    Reach::SignIn => ("Needs to be signed in again", true),
-                    Reach::Paused => ("Paused", false),
-                    Reach::Offline | Reach::CantSync => (stopped_word(mail), false),
+                let stopped = dir.stopped_folders(&a.info.id);
+                let (short_owned, words_owned, problem) = match reach {
+                    _ if let Some(what) = acts => {
+                        let short = what.to_owned();
+                        let words = a.trouble.as_ref().map(|t| crate::words::trouble(t, mail.clock(), crate::words::server_of(a))).unwrap_or_else(|| short.clone());
+                        (short, words, true)
+                    }
+                    Reach::Ok if stopped.is_empty() => continue,
+                    Reach::Ok => {
+                        let line = crate::words::folders_refused(&stopped);
+                        (line.clone(), line, false)
+                    }
+                    Reach::SignIn => {
+                        let short = "Needs to be signed in again".to_owned();
+                        let words = a.trouble.as_ref().map(|t| crate::words::trouble(t, mail.clock(), crate::words::server_of(a))).unwrap_or_else(|| short.clone());
+                        (short, words, true)
+                    }
+                    Reach::Paused => {
+                        let short = "Paused".to_owned();
+                        let words = a.trouble.as_ref().map(|t| crate::words::trouble(t, mail.clock(), crate::words::server_of(a))).unwrap_or_else(|| short.clone());
+                        (short, words, false)
+                    }
+                    Reach::Offline | Reach::CantSync => {
+                        let short = stopped_word(mail).to_owned();
+                        let words = a.trouble.as_ref().map(|t| crate::words::trouble(t, mail.clock(), crate::words::server_of(a))).unwrap_or_else(|| short.clone());
+                        (short, words, false)
+                    }
                 };
-                // The engine's trouble in its one wording, with its time (111), else the short word.
-                let words_owned = a.trouble.as_ref().map(|t| crate::words::trouble(t, mail.clock(), crate::words::server_of(a))).unwrap_or_else(|| short.to_owned());
+                let short = short_owned.as_str();
                 let words = words_owned.as_str();
                 any = true;
                 let id = a.info.id.clone();
@@ -2208,12 +2228,25 @@ pub(crate) mod tests {
         page.accounts[0].last_synced_ms = Some(1);
         page.boxes[3].refused = true;
         let (refused, fine) = (page.boxes[3].id.clone(), page.boxes[5].id.clone());
+        let mut never = page.clone();
+        never.boxes[3].backfill = inbox_api::BoxBackfill::Unknown;
         let mail = mail_with(page);
         let note = |id: String| mail.directory().empty_note(&inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new(id)), &clock);
         assert_eq!(note(refused).as_deref(), Some(crate::words::FOLDER_REFUSED));
         assert_eq!(note(fine), None);
         assert_eq!(mail.directory().refused("acct-1"), ["Archive"]);
-        assert_eq!(crate::words::folders_refused(&["Archive"]), "The server won't open “Archive”, so it isn't updating");
+        assert_eq!(mail.directory().stopped_folders("acct-1"), ["Archive"]);
+        let accounts = crate::accounts::Accounts::default();
+        assert_eq!(crate::parts::accounts::state_words(&mail, &mail.directory().accounts[0], &accounts).0, "“Archive” isn't updating");
+        let never_mail = mail_with(never);
+        assert!(never_mail.directory().stopped_folders("acct-1").is_empty());
+        assert_ne!(
+            crate::parts::accounts::state_words(&never_mail, &never_mail.directory().accounts[0], &accounts).0,
+            "“Archive” isn't updating",
+            "1-account sidebar foot must stay quiet for a folder that was never read"
+        );
+        assert_eq!(crate::words::folders_refused(&["Archive"]), "“Archive” isn't updating");
+        assert_eq!(crate::words::folders_refused(&["Archive", "Receipts"]), "2 folders aren't updating");
         assert!(crate::shell::places::troubles(&mail).is_empty(), "the account itself is fine");
     }
 

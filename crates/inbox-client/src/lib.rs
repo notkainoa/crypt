@@ -120,6 +120,8 @@ pub struct Service {
     pub version: String,
     /// Which server it is; None from one that has no id.
     pub server: Option<String>,
+    /// This client is on the service's own computer, as its owner's program.
+    pub local: bool,
 }
 
 /// The link to the service, for the app to show.
@@ -464,8 +466,8 @@ impl Shared {
             },
         };
         match message {
-            ServerMessage::Hello { protocol, version, server, .. } => {
-                self.hello(Service { protocol, version, server });
+            ServerMessage::Hello { protocol, version, server, local, .. } => {
+                self.hello(Service { protocol, version, server, local });
                 if protocol != PROTOCOL {
                     // Another protocol would be misread frame by frame: say so once and stop.
                     self.post(Event::StartupFailed(Fault::Invalid));

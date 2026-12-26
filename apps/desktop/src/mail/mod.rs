@@ -8121,7 +8121,7 @@ impl Mail {
         self.history.retain(|u| !of(u));
         self.redone.retain(|u| !of(u));
         if matches!(&self.selection, Selection::Reading { .. }) && its(&self.selection) {
-            self.back(&mut fx);
+            self.back(self.last_now, &mut fx);
         }
         if its(&self.selection) {
             self.set_selection(Selection::Empty);
@@ -8133,6 +8133,12 @@ impl Mail {
         if let Notice::Shown { undo: undo @ (UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Label(_) | UndoRef::GoOn(_)), selection, .. } = &self.notice
             && (its(selection) || (matches!(selection, Selection::Cursor(Item::Sender(_))) && !self.history.iter().any(|u| u.undo == *undo)))
         {
+            self.set_notice(Notice::None);
+        }
+        // Nor can it be signed in again, or tried.
+        let about = |undo: &UndoRef| matches!(undo, UndoRef::SignIn(a) | UndoRef::Retry(a) if a == account);
+        self.waiting.retain(|(_, w)| !about(&w.undo));
+        if matches!(&self.notice, Notice::Shown { undo, .. } if about(undo)) {
             self.set_notice(Notice::None);
         }
         fx
@@ -11259,7 +11265,7 @@ impl Mail {
 
     pub fn step(&mut self, event: Event, now: f64) -> Effects {
         self.looked(now);
-        self.last_now = now;
+        self.last_now = self.last_now.max(now);
         self.did(&event);
         if !Self::by_itself(&event) {
             self.stirred_at = now;
@@ -11676,7 +11682,7 @@ impl Mail {
                     self.activate(item, Focus::Reader, &mut fx);
                 }
             }
-            Event::Back => self.back(&mut fx),
+            Event::Back => self.back(now, &mut fx),
             Event::Archive => self.archive(now, &mut fx),
             Event::ArchiveItem(item) => {
                 if self.cursor().as_ref() == Some(&item) {
@@ -14559,14 +14565,14 @@ impl Mail {
         }
     }
 
-    fn back(&mut self, fx: &mut Effects) {
+    fn back(&mut self, now: f64, fx: &mut Effects) {
         if self.overlay != Overlay::None {
-            fx.extend(self.step(Event::CloseOverlay, 0.0));
+            fx.extend(self.step(Event::CloseOverlay, now));
             return;
         }
         // Put away as Escape does it: kept, and said so.
         if self.reply != Reply::Closed {
-            fx.extend(self.step_inner(Event::CloseReply, 0.0));
+            fx.extend(self.step_inner(Event::CloseReply, now));
             return;
         }
         if self.sched_open() {
@@ -14597,7 +14603,7 @@ impl Mail {
         }
         // The attachment browser goes back to where it was opened (browse.rs).
         if self.browse.place.is_some() {
-            fx.extend(self.browse_step(browse::Act::Back, 0.0));
+            fx.extend(self.browse_step(browse::Act::Back, now));
             return;
         }
         if self.finder.is_some() {
@@ -15623,7 +15629,7 @@ impl Mail {
     pub fn trouble_gone(&mut self, account: Option<&str>, now: f64) -> Effects {
         let mut fx = Effects::new();
         let its = |kind: &NoticeKind, undo: &UndoRef| {
-            *kind == NoticeKind::Trouble
+            (*kind == NoticeKind::Trouble || *kind == NoticeKind::Failed && matches!(undo, UndoRef::SignIn(_)))
                 && match (undo, account) {
                     (UndoRef::Retry(a) | UndoRef::SignIn(a), Some(id)) => a == id,
                     (UndoRef::None, None) => true,
@@ -15890,7 +15896,7 @@ impl Mail {
             return;
         }
         let up = match &self.notice {
-            Notice::Shown { undo, due, .. } if now < *due => Some(!matches!(undo, UndoRef::None | UndoRef::GoOn(_) | UndoRef::Reopen(_))),
+            Notice::Shown { undo, due, .. } if now < *due => Some(!matches!(undo, UndoRef::None | UndoRef::GoOn(_) | UndoRef::Reopen(_) | UndoRef::Retry(_) | UndoRef::SignIn(_))),
             _ => None,
         };
         let free = match up {
@@ -16100,7 +16106,7 @@ impl Mail {
     }
     /// The drafts only the app has (`compose::Outbox::waiting_rows`): in Drafts, and counted there.
     pub fn set_waiting_drafts(&mut self, mut rows: Vec<inbox_api::DraftRow>, now_ms: i64) {
-        let says = |r: &inbox_api::DraftRow| (r.id.clone(), r.account.clone(), r.conversation.clone(), r.to.clone(), r.subject.clone(), r.preview.clone());
+        let says = |r: &inbox_api::DraftRow| (r.id.clone(), r.account.clone(), r.conversation.clone(), r.to.clone(), r.subject.clone(), r.preview.clone(), r.went);
         for r in &mut rows {
             // As it was: dated as it was.
             r.date = self.waiting_drafts.iter().find(|w| says(w) == says(r)).map_or(now_ms, |w| w.date);
@@ -16119,6 +16125,28 @@ impl Mail {
             }
             self.want_draft_rows = true;
         }
+        self.revs.list += 1;
+    }
+    /// Ask the engine for fresh Drafts rows the next time Drafts is in view (e.g. after a
+    /// background save lands the fields of a newly begun draft).
+    pub fn refresh_draft_rows(&mut self) {
+        self.want_draft_rows = true;
+    }
+    /// A draft row couldn't be discarded (another device is sending or scheduled it): undo the
+    /// optimistic removal from `deleted`, drop the optimistic "Draft deleted" notice so it does
+    /// not enter Z's undo history, and put any waiting row back into `draft_rows` at once.
+    pub fn restore_draft_row(&mut self, id: &str) {
+        self.deleted.retain(|x| x != id);
+        if matches!(&self.notice, Notice::Shown { undo: UndoRef::DiscardQuiet, .. }) {
+            self.set_notice(Notice::None);
+        }
+        if !self.draft_rows.iter().any(|r| r.id == id)
+            && let Some(w) = self.waiting_drafts.iter().find(|w| w.id == id).cloned()
+        {
+            let at = self.draft_rows.iter().position(|r| r.date < w.date).unwrap_or(self.draft_rows.len());
+            self.draft_rows.insert(at, w);
+        }
+        self.want_draft_rows = true;
         self.revs.list += 1;
     }
     /// The engine's rows with those among them, newest first as they are.

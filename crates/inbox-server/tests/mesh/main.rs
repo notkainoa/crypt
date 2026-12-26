@@ -1045,3 +1045,115 @@ async fn s20_a_draft_sent_from_another_device_is_not_sent_again() {
     finish(vec![a]).await;
     passed("20 drafts", began);
 }
+
+/// 21. Changes to Gmail are turned off while an email is on its way out, of which nothing has left: it
+/// is a draft with the others that wait, not one that may have been sent. (As at a start with an email
+/// that is due: it goes first, and the sign-in before it hangs.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bun; run with --ignored"]
+async fn s21_changes_turned_off_in_the_middle_of_a_send_leave_a_draft() {
+    const SIGN_IN: &str = "POST /oauth/token";
+    let began = Instant::now();
+    let w = World::new("off").await;
+    w.gmail.seed("off", 2).await;
+    let a = w.server("a", true).await;
+    assert!(until(s(60), || entries(a.dir()) >= 2).await.is_some(), "it has the mail");
+    let door = a.provider().clone();
+    let op = a.send("on its way").await;
+    let spec = a.stop().await;
+    tokio::time::sleep(s(11)).await;
+    door.hold(SIGN_IN, true);
+    let a = spec.start().await;
+    let sent = a.outgoing_until(op, "submitting", s(30)).await;
+    assert!(sent.is_some(), "it never went out: {}, {:?}", a.outgoing(op).await, door.calls());
+    a.command(Command::DisableGoogleWrites { account: ACCOUNT.into() }).await.expect("turned off");
+    assert_eq!(a.outgoing(op).await, "canceled");
+    let Ok(Answer::Submission(o)) = a.command(Command::Outgoing(op)).await else { panic!("no such send") };
+    let draft = a.command(Command::GetDraft(o.draft.id.clone())).await;
+    assert!(matches!(&draft, Ok(Answer::Draft(d)) if d.fields.subject == "on its way"), "{draft:?}");
+    door.hold(SIGN_IN, false);
+    tokio::time::sleep(s(3)).await;
+    assert_eq!(door.count(SEND), 0, "it went all the same");
+    finish(vec![a]).await;
+    passed("21 turned off", began);
+}
+
+/// 22. An IMAP account with one folder the server never opens still catches up for linked Macs:
+/// the follower receives the initial mail and new arrivals while that folder stays refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bun; run with --ignored"]
+async fn s22_a_refused_folder_does_not_stop_the_linked_mac() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::process::{Command as Program, Stdio};
+    let began = Instant::now();
+    let w = World::new("refused-imap").await;
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../inbox-engine/tests/mailserver/chaos.py");
+    let state = w.root.join("imap-state");
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let mut child = Program::new(py)
+        .args(["-B", &script.to_string_lossy(), "--seed", "1", "--state", &state.to_string_lossy()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start chaos.py");
+    let mut to = child.stdin.take().unwrap();
+    let mut from = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    from.read_line(&mut line).unwrap();
+    let ports: Value = serde_json::from_str(&line).expect("chaos ports");
+    let mut ask = |cmd: Value| -> Value {
+        writeln!(to, "{cmd}").unwrap();
+        to.flush().unwrap();
+        let mut out = String::new();
+        from.read_line(&mut out).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        v
+    };
+    ask(json!({"do": "folder", "user": "bea@mail.test", "make": "Shared"}));
+    ask(json!({"do": "quirk", "refuse": ["Shared"]}));
+    ask(json!({"do": "put", "user": "bea@mail.test", "in": "INBOX", "raw":
+        "From: Ana <ana@mail.test>\r\nTo: bea@mail.test\r\nSubject: Before join\r\nMessage-ID: <before-join@mail.test>\r\nDate: {now}\r\n\r\nHello.\r\n"
+    }));
+
+    let a = w.server("a", false).await;
+    a.command(Command::Add(inbox_api::AccountInput::Imap(inbox_api::ImapInput {
+        name: ACCOUNT.into(),
+        host: "127.0.0.1".into(),
+        user: "bea@mail.test".into(),
+        port: ports["imap_tls"].as_u64().unwrap() as u16,
+        tls: inbox_api::Tls::Implicit,
+        password: zeroize::Zeroizing::new("app-pass-1234".into()),
+        test_ca: Some(ports["cert"].as_str().unwrap().into()),
+        fixture_secret_file: true,
+        smtp: None,
+        receive_only: true,
+    })))
+    .await
+    .expect("add imap");
+    assert!(until(s(30), || has(a.dir(), "Before join")).await.is_some(), "A synced initial mail");
+
+    let b = w.server("b", false).await;
+    join(&a, &b).await;
+    assert!(
+        until(s(40), || has(b.dir(), "Before join")).await.is_some(),
+        "linked Mac B did not receive initial mail while Shared was refused"
+    );
+    assert!(a.leads() && b.follows(), "a {:?}, b {:?}", a.claim(), b.claim());
+
+    ask(json!({"do": "put", "user": "bea@mail.test", "in": "INBOX", "raw":
+        "From: Ana <ana@mail.test>\r\nTo: bea@mail.test\r\nSubject: After join with Shared refused\r\nMessage-ID: <after-join@mail.test>\r\nDate: {now}\r\n\r\nStill arriving.\r\n"
+    }));
+    assert!(
+        until(s(40), || has(b.dir(), "After join with Shared refused")).await.is_some(),
+        "linked Mac B did not receive new mail while Shared was refused"
+    );
+
+    drop(to);
+    let _ = child.kill();
+    let _ = child.wait();
+    finish(vec![b, a]).await;
+    passed("22 refused folder mesh", began);
+}

@@ -23,6 +23,8 @@ use crate::compose::{FORWARD_MARK, address_of, display_name};
 /// One thing noticed before sending.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Issue {
+    /// Sent or possibly sent from another device while open here: ask once before sending again.
+    MayHaveBeenSent,
     /// It goes to somebody who isn't who the mail said (the impostor guard's sign), in a sentence that
     /// has the address in it.
     NotTheirAddress { address: String, said: String },

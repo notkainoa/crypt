@@ -37,6 +37,8 @@ pub enum Pending {
     Redirect,
     Sync(String),
     Remove(String),
+    /// An email on its way out from an account being removed, asked back (UndoSend).
+    TakenBack(Box<crate::compose::Draft>),
     /// Drafts and sending (`compose::Outbox`).
     Compose(crate::compose::Ask),
     /// An account's new name.

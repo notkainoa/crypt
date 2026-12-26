@@ -651,9 +651,19 @@ impl Dir {
         self.boxes.iter().chain(&self.unified).find(|b| b.id == id.as_str())
     }
 
-    /// The names of an account's folders that its server won't open.
+    /// The names of an account's folders that aren't updating.
     pub fn refused(&self, account: &str) -> Vec<&str> {
         self.boxes.iter().filter(|b| b.account == account && backfill(b) == Backfill::Refused).map(|b| b.name.as_str()).collect()
+    }
+
+    /// Folders that were synced before and stopped updating (excluding folders that never opened,
+    /// so the sidebar foot doesn't keep a permanent line for a shared folder nobody may read).
+    pub fn stopped_folders(&self, account: &str) -> Vec<&str> {
+        self.boxes
+            .iter()
+            .filter(|b| b.account == account && b.refused && b.backfill != inbox_api::BoxBackfill::Unknown)
+            .map(|b| b.name.as_str())
+            .collect()
     }
 
     pub fn inbox_of(&self, account: &str) -> Option<&BoxInfo> {
@@ -967,6 +977,7 @@ pub fn sentence(f: Fault) -> &'static str {
         Fault::Certificate => "The server's certificate isn't trusted.",
         Fault::ServerRefused => "The server refused. Try again in a moment.",
         Fault::Provider(p) if p.reason == "noSecretService" => p.sentence(),
+        Fault::Provider(p) if p.reason == "onlyOnTheMac" => crate::words::ONLY_ON_THE_MAC,
         // The mailbox's own reasons (inbox-store's `Fault::from`), each after what didn't happen.
         Fault::Provider(p) if p.reason == "cameMeanwhile" => "New mail has just come in, so it stays.",
         Fault::Provider(p) if p.reason == "addressElsewhere" => crate::words::OWN_ADDRESS_ELSEWHERE,

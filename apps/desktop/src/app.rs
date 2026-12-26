@@ -80,6 +80,14 @@ mod rows_spoken;
 #[cfg(test)]
 mod no_nudges;
 #[cfg(test)]
+mod not_remove;
+#[cfg(test)]
+mod on_service;
+#[cfg(test)]
+mod removed_sending;
+#[cfg(test)]
+mod too_late;
+#[cfg(test)]
 mod refused;
 #[cfg(test)]
 mod did_you_mean;
@@ -257,6 +265,17 @@ pub struct App {
     restore_cursor: Option<(crate::mail::Item, Instant)>,
     /// What the account being removed hadn't sent.
     unsent: Vec<crate::compose::Draft>,
+    /// What was in doubt in the engine (`NotFound`, `Unclear`, `Maybe`): kept as a draft with
+    /// `went: true` if the account goes, left to `ListOutgoing` if the removal fails.
+    unsure_left: Vec<crate::compose::Draft>,
+    /// And what it may have: on its way out, and too late to take back.
+    may_have_left: Vec<crate::compose::Draft>,
+    /// And whether an answer to an invitation was taken back.
+    answer_unsent: bool,
+    /// How many of its emails are asked back and not answered for yet.
+    asked_back: usize,
+    /// Its removal couldn't be asked for, and why: said once those answers are in.
+    not_begun: Option<(String, Fault)>,
     /// "Remind me if no reply" chosen on a conversation: its words, for the engine's answer.
     followup_notice: Option<(String, Option<String>)>,
     /// The pages it opened.
@@ -596,6 +615,11 @@ impl App {
             when_read: None,
             typed_run: typing::Run::default(),
             unsent: Vec::new(),
+            unsure_left: Vec::new(),
+            may_have_left: Vec::new(),
+            answer_unsent: false,
+            asked_back: 0,
+            not_begun: None,
             followup_notice: None,
             #[cfg(test)]
             pages: Vec::new(),
@@ -1018,12 +1042,27 @@ impl App {
                 Effect::SavePanes => self.save_panes(),
                 Effect::Draft(act) => match act {
                     crate::mail::DraftAct::Discard(id) => {
-                        if self.composer.draft.as_ref().is_some_and(|d| d.id == id) {
-                            self.composer.draft = None;
-                            self.mail.compose_closed();
+                        match self.composer.outbox.discard(&id, crate::compose::now_ms()) {
+                            Ok(()) => {
+                                if self.composer.draft.as_ref().is_some_and(|d| d.id == id) {
+                                    self.composer.draft = None;
+                                    self.mail.compose_closed();
+                                }
+                                self.sync_drafts();
+                            }
+                            Err(sending) => {
+                                let line = self.elsewhere_line(&sending);
+                                self.mail.restore_draft_row(&id);
+                                self.sync_drafts();
+                                if self.composer.draft.as_ref().is_some_and(|d| d.id == id) {
+                                    self.composer.line = Some((line.clone(), false));
+                                    self.composer.revision += 1;
+                                }
+                                let now = self.mail.last_now();
+                                let fx = self.mail.compose_notice(NoticeKind::Kept, line, None, UndoRef::None, crate::mail::NOTICE_SECS, now);
+                                self.run(fx, tx.as_deref_mut());
+                            }
                         }
-                        self.composer.outbox.discard(&id, crate::compose::now_ms());
-                        self.sync_drafts();
                     }
                     crate::mail::DraftAct::UndoDiscard => {
                         // Back in the Drafts list, closed: the engine's comes back by Happened::Back.
@@ -1588,6 +1627,9 @@ impl App {
                         // A draft the engine couldn't keep (a full disk): quitting asks first.
                         if let crate::compose::Ask::Save { .. } = &ask {
                             self.native.draft_unsaved = result.is_err();
+                            if result.is_ok() {
+                                self.mail.refresh_draft_rows();
+                            }
                         }
                         self.composer.outbox.answer(ask, result, crate::compose::now_ms());
                         self.composer.revision += 1;
@@ -2286,10 +2328,32 @@ impl App {
         self.accounts.revision += 1;
     }
 
+    /// The account is still here. What it hadn't sent was taken back all the same: that's said too, for it
+    /// won't go by itself now.
+    fn not_removed(&mut self, account: String, f: Fault) {
+        self.accounts.removing.retain(|a| *a != account);
+        self.unsure_left.clear();
+        self.may_have_left.clear();
+        let unsent = std::mem::take(&mut self.unsent);
+        let taken_back = unsent.iter().any(|d| !(d.went && d.pending()));
+        let mut then = if taken_back { crate::words::TAKEN_BACK_IN_DRAFTS.to_owned() } else { String::new() };
+        if std::mem::take(&mut self.answer_unsent) {
+            then = format!("{then} {}", crate::words::ANSWER_NOT_SENT).trim_start().to_owned();
+        }
+        self.composer.outbox.keep_unsent(&account, unsent);
+        self.not_done_and(account, crate::words::NOT_REMOVED, f, &then);
+    }
+    fn may_remove(&self) -> bool {
+        self.engine.as_ref().is_none_or(Mailer::may_remove)
+    }
     /// A change to an account that didn't work, and why: in Settings where it was asked for (its
     /// sheet covers a notice, which then came long after), elsewhere a notice.
     fn not_done(&mut self, account: String, what: &str, f: Fault) {
-        let line = format!("{what} {}", crate::mail::dir::sentence(f));
+        self.not_done_and(account, what, f, "");
+    }
+    /// The same, with what else there is to know of it at the end.
+    fn not_done_and(&mut self, account: String, what: &str, f: Fault, then: &str) {
+        let line = format!("{what} {} {then}", crate::mail::dir::sentence(f)).trim_end().to_owned();
         let here = match &self.accounts.detail {
             Some(open) => *open == account,
             None => self.settings_section == crate::parts::settings::Section::Accounts,
@@ -2431,7 +2495,8 @@ impl App {
         self.accounts.other = None;
         if matches!(self.mail.overlay(), Overlay::AddAccount { .. }) {
             let before = self.mail.overlay().clone();
-            let fx = self.mail.step(Event::CloseOverlay, 0.0);
+            let now = self.mail.last_now();
+            let fx = self.mail.step(Event::CloseOverlay, now);
             self.run(fx, None);
             self.overlay_moved(&before);
         }
@@ -2835,18 +2900,80 @@ impl App {
         }
     }
 
+    /// How many emails that wait to be sent would go with an account: another one keeps them as drafts.
+    fn unsent_with(&self, account: &str) -> usize {
+        if self.other_account(account).is_none() { self.composer.outbox.unsent_of(account) } else { 0 }
+    }
+
+    /// Subjects of emails in doubt that would go with an account when no other account can keep them.
+    fn unsure_with(&self, account: &str) -> Vec<String> {
+        if self.other_account(account).is_none() { self.composer.outbox.unsure_of(account) } else { Vec::new() }
+    }
+
     /// The removal that waits for its Undo happens now.
     fn remove_held(&mut self) {
         let Some((account, _)) = self.accounts.held_remove.take() else { return };
         self.mail.removal_over();
-        // What it hadn't sent is taken back first: never sent by an account that comes back.
-        let (unsent, sends) = self.composer.outbox.take_unsent(&account);
-        self.unsent = unsent;
-        for id in sends {
-            let _sent = self.submit(Command::UndoSend(id), Pending::Discard);
+        // (The mail may have moved to another Mac meanwhile: nothing is taken back for a removal that is refused.)
+        if !self.may_remove() {
+            return self.not_done(account, crate::words::NOT_REMOVED, only_there());
         }
-        if self.submit(Command::Remove(account.clone()), Pending::Remove(account.clone())).is_some() {
-            self.accounts.removing.push(account);
+        // (Nor for one that can't take back everything: the email would go, called unsent.)
+        if self.composer.outbox.being_handed_over(&account) {
+            return self.not_done(account, crate::words::NOT_REMOVED, Fault::Full);
+        }
+        // Flush any uncollected keystrokes on an open elsewhere draft of this account so detach
+        // captures them before `take_sending` removes the draft from `outbox.drafts`.
+        if self
+            .composer
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.account == account && self.composer.outbox.sending_elsewhere(&d.id).is_some())
+        {
+            self.composer.save_now();
+        }
+        // What it hadn't sent is taken back first: never sent by an account that comes back. The engine
+        // says of each it has whether that was in time: this window may be behind.
+        let (sending, left) = self.composer.outbox.take_sending(&account, crate::compose::now_ms());
+        (self.unsent, self.unsure_left, self.may_have_left, self.asked_back, self.answer_unsent) =
+            (Vec::new(), Vec::new(), left, 0, false);
+        self.accounts.removing.push(account.clone());
+        // Separate in-doubt sends (`NotFound`, `Unclear`, `Maybe`: never UndoSend'd, kept as drafts
+        // with `went: true` if removed, left to ListOutgoing if removal fails), then what the engine
+        // has to take back, then what only the window has (including detached elsewhere drafts).
+        let (doubt, rest): (Vec<_>, Vec<_>) = sending.into_iter().partition(|s| s.in_doubt);
+        for s in doubt {
+            if s.answer {
+                self.may_have_left.push(s.draft);
+            } else {
+                self.unsure_left.push(s.draft);
+            }
+        }
+        let (asks, here): (Vec<_>, Vec<_>) = rest.into_iter().partition(|s| s.op.is_some());
+        self.unsent.extend(here.into_iter().map(|s| crate::compose::Draft {
+            went: s.draft.went || s.may_have_begun,
+            ..s.draft
+        }));
+        let mut asked = true;
+        for s in asks {
+            let Some(op) = s.op else { continue };
+            let back = if s.answer { Command::DiscardHeldSend(op) } else { Command::UndoSend(op) };
+            let draft = s.draft;
+            if asked && self.submit(back, Pending::TakenBack(Box::new(draft.clone()))).is_some() {
+                self.asked_back += 1;
+            } else {
+                asked = false;
+                if draft.pending() {
+                    self.unsent.push(crate::compose::Draft { went: true, ..draft });
+                }
+            }
+        }
+        if !asked || self.submit(Command::Remove(account.clone()), Pending::Remove(account.clone())).is_none() {
+            if self.asked_back == 0 {
+                self.not_removed(account, Fault::Closed);
+            } else {
+                self.not_begun = Some((account, Fault::Closed));
+            }
         }
         self.accounts.revision += 1;
     }
@@ -2874,7 +3001,9 @@ impl App {
             self.accounts.revision += 1;
             return;
         }
-        match self.submit(Command::SetImapPassword { account, password }, Pending::Password) {
+        // The sheet's title says which was asked for.
+        let outgoing = Some(f.outgoing);
+        match self.submit(Command::SetImapPassword { account, password, outgoing }, Pending::Password) {
             Some(id) => {
                 self.accounts.form.request = Some(id);
                 self.accounts.form.status = Status::Testing;
@@ -3443,6 +3572,7 @@ impl App {
             if *before == Overlay::Settings {
                 self.accounts.detail = None;
                 self.accounts.not_done = None;
+                self.accounts.removed_note = None;
                 if !matches!(now, Overlay::AddAccount { from_settings: true } | Overlay::Rule { from_settings: true }) {
                     self.settings_search = TextEdit::new("");
                     self.settings_section = crate::parts::settings::Section::default();
@@ -3510,7 +3640,8 @@ impl App {
     /// Steps the mail outside a handler (scenes, before the first frame).
     pub fn step(&mut self, event: Event) {
         let before = self.mail.overlay().clone();
-        let fx = self.mail.step(event, 0.0);
+        let now = self.mail.last_now();
+        let fx = self.mail.step(event, now);
         self.run(fx, None);
         self.overlay_moved(&before);
         self.pump();
@@ -3620,12 +3751,22 @@ impl App {
     /// The composer's draft is closed: kept, and said once if it has words in it.
     fn put_draft_away(&mut self, now: f64) {
         let Some(draft) = self.composer.draft.as_ref() else { return };
+        let id = draft.id.clone();
+        let account = draft.account.clone();
+        let was_elsewhere = self.composer.outbox.sending_elsewhere(&id).is_some();
         let waits = draft.engine && draft.pending();
         let kept = if draft.engine { crate::words::draft_put_away(crate::compose::on_server(draft), self.composer.saved_on.as_deref()) } else { "Draft saved".to_owned() };
         // A new message isn't in sight anywhere now: the way back to it. (A reply waits in its
         // conversation.)
         let back = if draft.thread.is_none() { UndoRef::Reopen(draft.id.clone()) } else { UndoRef::None };
         if !self.composer.close() {
+            return;
+        }
+        // A clean draft being sent, planned, or already sent elsewhere leaves Drafts quietly and
+        // refreshes ListOutgoing so Scheduled/Sending/Maybe is adopted without flashing "Draft saved".
+        if was_elsewhere && self.composer.outbox.drop_if_clean(&id) {
+            self.composer.outbox.refresh_outgoing(&account);
+            self.sync_drafts();
             return;
         }
         // Said only when it's true: the demo's file may not have been written, nor the words of one the
@@ -3782,6 +3923,19 @@ impl App {
                     }
                     return;
                 }
+                // Being sent or scheduled from another device: keep open with the truth, never send twice.
+                if let Some(d) = self.composer.draft.as_ref()
+                    && let Some(sending) = self.composer.outbox.sending_elsewhere(&d.id).cloned()
+                    && matches!(sending, crate::compose::ElsewhereSend::Sending | crate::compose::ElsewhereSend::Scheduled { .. })
+                {
+                    let line = self.elsewhere_line(&sending);
+                    self.composer.line = Some((line.clone(), false));
+                    self.composer.revision += 1;
+                    if let Some(tx) = tx.as_deref_mut() {
+                        tx.announce(&line, rune::LiveRegion::Assertive);
+                    }
+                    return;
+                }
                 // Sent from another device while open here: never a second time.
                 if self.composer.draft.as_ref().is_some_and(crate::compose::sent_elsewhere) {
                     self.composer.line = Some((crate::words::DRAFT_SENT_ELSEWHERE.to_owned(), true));
@@ -3884,13 +4038,24 @@ impl App {
                 self.composer.clear_send_ask();
                 self.composer.save_now();
                 self.composer.keep_body();
+                let gone_elsewhere = self.composer.draft.as_ref().is_some_and(|d| {
+                    d.went
+                        || matches!(
+                            self.composer.outbox.sending_elsewhere(&d.id),
+                            Some(crate::compose::ElsewhereSend::Gone | crate::compose::ElsewhereSend::Maybe)
+                        )
+                });
                 let Some(d) = self.composer.draft.take() else { return };
                 let subject = crate::compose::named(&d);
                 // Its conversation (or, in Drafts, the draft's own row) going is the app's doing.
                 self.mail.leaving_by_own(d.thread_key());
-                let out = match later {
-                    Some(at) => self.composer.outbox.send_later(&d.id, at, crate::compose::now_ms()),
-                    None => self.composer.outbox.send(&d.id, crate::compose::now_ms()),
+                let out = if gone_elsewhere {
+                    self.composer.outbox.send_as_new(&d.id, later, crate::compose::now_ms())
+                } else {
+                    match later {
+                        Some(at) => self.composer.outbox.send_later(&d.id, at, crate::compose::now_ms()),
+                        None => self.composer.outbox.send(&d.id, crate::compose::now_ms()),
+                    }
                 };
                 if let Some(out) = out {
                     // The words leave the card for their place in the conversation; the card itself
@@ -3926,14 +4091,26 @@ impl App {
                 // pause that saves hadn't come yet.
                 self.composer.save_now();
                 self.composer.keep_body();
-                if let Some(d) = self.composer.draft.take() {
-                    self.mail.leaving_by_own(d.thread_key());
-                    self.composer.outbox.discard(&d.id, crate::compose::now_ms());
-                    self.composer.revision += 1;
-                    self.mail.compose_closed();
-                    self.unfocus_compose(tx, was_new);
-                    let fx = self.mail.compose_notice(NoticeKind::Deleted, "Draft discarded".to_owned(), None, UndoRef::Discard, crate::mail::NOTICE_SECS, now);
-                    self.run(fx, None);
+                let Some(id) = self.composer.draft.as_ref().map(|d| d.id.clone()) else { return };
+                match self.composer.outbox.discard(&id, crate::compose::now_ms()) {
+                    Err(sending) => {
+                        let line = self.elsewhere_line(&sending);
+                        self.composer.line = Some((line.clone(), false));
+                        self.composer.revision += 1;
+                        if let Some(tx) = tx {
+                            tx.announce(&line, rune::LiveRegion::Assertive);
+                        }
+                    }
+                    Ok(()) => {
+                        if let Some(d) = self.composer.draft.take() {
+                            self.mail.leaving_by_own(d.thread_key());
+                            self.composer.revision += 1;
+                            self.mail.compose_closed();
+                            self.unfocus_compose(tx, was_new);
+                            let fx = self.mail.compose_notice(NoticeKind::Deleted, "Draft discarded".to_owned(), None, UndoRef::Discard, crate::mail::NOTICE_SECS, now);
+                            self.run(fx, None);
+                        }
+                    }
                 }
             }
             ComposeAct::UndoSend(id) => {
@@ -4056,9 +4233,9 @@ impl App {
     /// What became of a message that was to go: news waits behind an Undo, but not behind the "Sends
     /// in 10 s" or "Scheduled for…" of a message that isn't going any more. That one is untrue now,
     /// and its Undo does nothing.
-    fn say_of_a_send(&mut self, words: String, secs: f64, now: f64) {
+    fn say_of_a_send(&mut self, words: String, way_out: UndoRef, secs: f64, now: f64) {
         let over = matches!(self.mail.notice(), Notice::Shown { undo: UndoRef::Send(id), .. } if !self.composer.outbox.outgoing.iter().any(|o| o.id == *id));
-        let fx = if over { self.mail.compose_own_notice(NoticeKind::Failed, words, None, UndoRef::None, secs, now) } else { self.mail.compose_late_notice(NoticeKind::Failed, words, None, UndoRef::None, secs, now) };
+        let fx = if over { self.mail.compose_own_notice(NoticeKind::Failed, words, None, way_out, secs, now) } else { self.mail.compose_late_notice(NoticeKind::Failed, words, None, way_out, secs, now) };
         self.run(fx, None);
     }
 
@@ -4435,17 +4612,37 @@ impl App {
         }
         let mac = self.mac_name(&from);
         self.open_request = None;
+        // Asked of the other Mac's app: here it may not be for this window to do.
+        self.accounts.confirm = None;
         self.native.forget_foreground();
         let fx = self.mail.moved(Some(&from), &mac, &to, now);
         self.mail.say_scopes_again();
+        let open_elsewhere = self
+            .composer
+            .draft
+            .as_ref()
+            .is_some_and(|d| self.composer.outbox.sending_elsewhere(&d.id).is_some());
+        if open_elsewhere {
+            self.composer.save_now();
+        }
         self.composer.outbox.changed_server(Some(&from), &mac, &to);
+        for h in self.composer.outbox.take_began() {
+            self.happened(h, now);
+        }
+        if open_elsewhere
+            && let Some(d) = self.composer.draft.as_mut()
+            && self.composer.outbox.draft(&d.id).is_none()
+        {
+            d.went = true;
+        }
+        self.composer.refresh_server();
         // Where a draft is saved now: on the Mac read through, when it isn't this one.
         #[cfg(not(target_arch = "wasm32"))]
         {
             let own = self.engine.as_ref().and_then(|e| e.links()).and_then(|l| l.own());
             self.composer.saved_on = own.is_some_and(|own| own != to).then(|| self.mac_name(&to));
         }
-        if self.composer.draft.is_some() {
+        if self.composer.draft.is_some() && !open_elsewhere {
             self.composer.save_now();
         }
         self.sync_drafts();
@@ -4878,13 +5075,62 @@ impl App {
     /// as a new message of another account's, which is said and asked about before it's sent; its
     /// other drafts went with it, as removing said; nothing of its mail stays open.
     fn account_left(&mut self, account: &str, now: f64) {
+        // Adopt any pending `Happened::Began` from `remove_held` -> `take_sending` -> `detach`
+        // before taking the open draft, so `taken` matches `self.unsent` and keeps `went = true`.
+        for h in self.composer.outbox.take_began() {
+            self.happened(h, now);
+        }
         let name = self.account_name(account);
         let writing = self.composer.draft.as_ref().is_some_and(|d| d.account == account);
-        let taken = if writing { self.composer.take_ended() } else { None }.filter(|d| !d.is_empty());
+        let elsewhere_open = writing
+            && self.composer.draft.as_ref().is_some_and(|d| {
+                self.composer.outbox.sending_elsewhere(&d.id).is_some()
+                    || self.unsure_left.iter().any(|l| l.id == d.id)
+                    || self.may_have_left.iter().any(|l| l.id == d.id)
+            });
+        let mut taken = if writing { self.composer.take_ended() } else { None }
+            .filter(|d| !d.is_empty())
+            .map(|mut d| {
+                d.went |= elsewhere_open;
+                d
+            });
+        if let Some(t) = &taken
+            && self.composer.outbox.sending_elsewhere(&t.id).is_some()
+        {
+            self.composer.outbox.drop_local(&t.id);
+        }
         let other = self.other_account(account);
         let mut unsent = std::mem::take(&mut self.unsent);
-        unsent.extend(self.composer.outbox.take_unsent(account).0);
+        unsent.extend(std::mem::take(&mut self.unsure_left));
+        let mut left = std::mem::take(&mut self.may_have_left);
+        // (Removed by another program: nobody asked the engine, and what may have gone says so.)
+        let (sending, gone) = self.composer.outbox.take_sending(account, crate::compose::now_ms());
+        let answer_unsent = std::mem::take(&mut self.answer_unsent) || sending.iter().any(|s| s.answer && !s.in_doubt);
+        for s in sending {
+            if s.answer {
+                if s.in_doubt {
+                    left.push(s.draft);
+                }
+            } else {
+                unsent.push(crate::compose::Draft { went: s.draft.went || s.may_have_begun, ..s.draft });
+            }
+        }
+        left.extend(gone);
         unsent.retain(|d| d.account == account);
+        if let Some(t) = &mut taken
+            && let Some(pos) = unsent.iter().position(|u| u.id == t.id)
+        {
+            let u = unsent.remove(pos);
+            t.went |= u.went;
+        }
+        left.retain(|d| d.account == account);
+        left.extend(unsent.iter().filter(|d| d.went).cloned());
+        if let Some(t) = &taken
+            && t.went
+            && !left.iter().any(|l| l.id == t.id)
+        {
+            left.push(t.clone());
+        }
         self.composer.outbox.account_left(account);
         // What it hadn't sent is kept as the other's drafts, sent by no one.
         let kept = other.as_ref().map_or(0, |(to, _)| {
@@ -4909,9 +5155,27 @@ impl App {
             self.composer.focus(ComposeField::Body);
         }
         self.sync_drafts();
-        let fx = self.mail.compose_notice(NoticeKind::Deleted, crate::words::fill(if kept > 0 { "Removed {account}. What it hadn't sent is in Drafts." } else { "Removed {account}" }, &[("account", &name)]), None, UndoRef::None, crate::mail::NOTICE_SECS, now);
+        if self.accounts.detail.as_deref() == Some(account) {
+            self.accounts.detail = None;
+        }
+        let left: Vec<&str> = left.iter().map(|d| d.fields.subject.as_str()).collect();
+        let secs = crate::mail::NOTICE_SECS * if left.is_empty() { 1.0 } else { 2.0 };
+        let summary = crate::words::account_removed(&name, kept > 0, answer_unsent, &left);
+        if *self.mail.overlay() == Overlay::Settings {
+            self.accounts.removed_note = Some(summary.clone());
+        }
+        let fx = self.mail.compose_notice(NoticeKind::Deleted, summary, None, UndoRef::None, secs, now);
         self.run(fx, None);
         self.accounts.revision += 1;
+    }
+
+    fn elsewhere_line(&self, sending: &crate::compose::ElsewhereSend) -> String {
+        match sending {
+            crate::compose::ElsewhereSend::Sending => crate::words::DRAFT_SENDING_ELSEWHERE.to_owned(),
+            crate::compose::ElsewhereSend::Scheduled { due_ms } => crate::words::draft_scheduled_elsewhere(&self.mail.clock().when(*due_ms)),
+            crate::compose::ElsewhereSend::Maybe => crate::words::MAY_HAVE_GONE.to_owned(),
+            crate::compose::ElsewhereSend::Gone => crate::words::DRAFT_ALREADY_SENT_ELSEWHERE.to_owned(),
+        }
     }
 
     fn happened(&mut self, h: crate::compose::Happened, now: f64) {
@@ -5004,8 +5268,9 @@ impl App {
                     1 => subject.map_or_else(|| why.clone(), |s| format!("“{s}”: {why}")),
                     n => crate::words::not_sent(n),
                 };
-                let text = said.clone();
-                self.say_of_a_send(text, crate::mail::NOTICE_SECS * 2.0, now);
+                let (text, ids_said) = (said.clone(), ids.len());
+                let way_out = if why == crate::words::SIGN_IN_TO_SEND && ids_said == 1 { UndoRef::SignIn(d.account) } else { UndoRef::None };
+                self.say_of_a_send(text, way_out, crate::mail::NOTICE_SECS * 2.0, now);
             }
             Happened::StillNotSent(d, why) => {
                 self.mail.send_failed(d.id, why);
@@ -5027,7 +5292,7 @@ impl App {
                 late_notice(self, NoticeKind::Failed, &crate::words::answer_refused(&subject, &why), UndoRef::None, crate::mail::NOTICE_SECS * 2.0);
             }
             Happened::AnswerLost { subject } => late_notice(self, NoticeKind::Failed, &crate::words::answer_lost(&subject), UndoRef::None, crate::mail::NOTICE_SECS * 2.0),
-            Happened::Note(line) => self.say_of_a_send(line, crate::mail::NOTICE_SECS, now),
+            Happened::Note(line) => self.say_of_a_send(line, UndoRef::None, crate::mail::NOTICE_SECS, now),
             Happened::Gone(subject) => self.composer.said = Some(if subject.trim().is_empty() { "Sent".to_owned() } else { format!("Sent: {subject}") }),
             Happened::NeedsSignIn { account, subject } => {
                 let words = crate::words::fill("Couldn't send: sign in to {account} again. It's in Sent, under On its way.", &[("account", &self.account_name(&account))]);
@@ -5062,15 +5327,22 @@ impl App {
                         self.composer.revision += 1;
                     }
                     // Sent elsewhere (round 15): the engine ended the draft. Open here, the
-                    // composer closes on its conversation; open or not, words written only here
-                    // are kept as a new draft, and the notice says so.
+                    // composer closes on its conversation; not open, it is quietly removed
+                    // unless local-only words are kept.
                     Ds::SentElsewhere => {
                         let kept = self.composer.outbox.draft(&id).and_then(|d| d.other.clone());
                         let d = if open { self.composer.take_ended() } else { self.composer.outbox.draft(&id).cloned() };
                         if let Some(d) = d {
-                            let thread = d.thread.clone();
+                            let thread = if open { d.thread.clone() } else { None };
+                            if open {
+                                self.mail.compose_closed();
+                            }
                             let kept = self.composer.outbox.ended_elsewhere(d, kept).is_some();
-                            self.happened(crate::compose::Happened::SentElsewhere { thread, entry: None, kept }, now);
+                            if open || kept {
+                                self.happened(crate::compose::Happened::SentElsewhere { thread, entry: None, kept }, now);
+                            } else {
+                                self.sync_drafts();
+                            }
                         }
                     }
                     // Changed elsewhere: the account's other version fetched now, for the choice.
@@ -5101,6 +5373,38 @@ impl App {
                 let fx = self.mail.compose_late_notice(NoticeKind::Sent, words.to_owned(), None, UndoRef::None, crate::mail::NOTICE_SECS, now);
                 self.run(fx, None);
                 self.sync_drafts();
+            }
+            Happened::ElsewhereSend(id) => {
+                // If a simultaneous Send just returned to the composer, drop its stale countdown toast.
+                if matches!(self.mail.notice(), Notice::Shown { undo: UndoRef::Send(out), .. } if !self.composer.outbox.outgoing.iter().any(|o| o.id == *out)) {
+                    let fx = self.mail.step(Event::DismissNotice, now);
+                    self.run(fx, None);
+                }
+                let open = self.composer.draft.as_ref().is_some_and(|d| d.id == id);
+                if open {
+                    if self.composer.outbox.sending_elsewhere(&id).is_none()
+                        && self.composer.line.as_ref().is_some_and(|(l, _)| {
+                            l == crate::words::DRAFT_SENDING_ELSEWHERE
+                                || l == crate::words::DRAFT_ALREADY_SENT_ELSEWHERE
+                                || l == crate::words::MAY_HAVE_GONE
+                                || l.starts_with("Planned for ")
+                        })
+                    {
+                        self.composer.line = None;
+                    }
+                    self.composer.revision += 1;
+                } else if self.composer.outbox.sending_elsewhere(&id).is_some() {
+                    // Closed draft sent, planned, or in doubt elsewhere: drop if clean and ask
+                    // ListOutgoing again so Scheduled/Sending/Maybe is adopted into the outbox;
+                    // dirty drafts stay in `drafts` and show via `waiting_rows`.
+                    let account = self.composer.outbox.draft(&id).map(|d| d.account.clone());
+                    if self.composer.outbox.drop_if_clean(&id)
+                        && let Some(account) = account
+                    {
+                        self.composer.outbox.refresh_outgoing(&account);
+                    }
+                    self.sync_drafts();
+                }
             }
             Happened::KeptOther(_) => {
                 self.composer.line = Some((crate::words::DRAFT_KEPT_OTHER.to_owned(), false));
@@ -5850,7 +6154,15 @@ impl App {
             Pending::Password if form.request == Some(id) => {
                 form.request = None;
                 match result {
-                    Ok(_) => self.close_form(),
+                    Ok(_) => {
+                        // "Sign in again" about it has had its way.
+                        if let Some(account) = form.reauth_id.clone() {
+                            let now = self.mail.last_now();
+                            let fx = self.mail.trouble_gone(Some(&account), now);
+                            self.run(fx, None);
+                        }
+                        self.close_form();
+                    }
                     Err(f) => {
                         form.status = Status::Failed(f);
                         form.password.focused = true;
@@ -5959,13 +6271,26 @@ impl App {
                     self.mail.want_directory();
                 }
             }
+            Pending::TakenBack(d) => {
+                match result {
+                    // (One sent a second time: the first may have gone.)
+                    Ok(Answer::Draft(back)) => self.unsent.push(crate::compose::Draft { went: d.went || back.went.is_some(), ..*d }),
+                    // (An answer to an invitation: that offers its answers again.)
+                    Ok(Answer::Undone) => self.answer_unsent = true,
+                    Ok(_) | Err(_) if d.pending() => self.unsent.push(crate::compose::Draft { went: true, ..*d }),
+                    Ok(_) | Err(_) => self.may_have_left.push(*d),
+                }
+                self.asked_back = self.asked_back.saturating_sub(1);
+                if self.asked_back == 0
+                    && let Some((account, f)) = self.not_begun.take()
+                {
+                    self.not_removed(account, f);
+                }
+            }
             Pending::Remove(account) => {
                 self.accounts.removing.retain(|a| *a != account);
                 if let Err(f) = result {
-                    // Still here: what was taken back is its drafts again.
-                    self.unsent.clear();
-                    self.composer.outbox.relist_drafts();
-                    self.not_done(account, "Couldn't remove the account.", f);
+                    self.not_removed(account, f);
                 } else {
                     self.forget_addresses(&account);
                     // A Microsoft account's registration goes with it.
@@ -6875,6 +7200,7 @@ impl Host for App {
             self.accounts.confirm = None;
             self.accounts.renaming = None;
             self.accounts.not_done = None;
+            self.accounts.removed_note = None;
             self.focus_next = Some(format!("account-row-{account}"));
             self.accounts.revision += 1;
             return true;
@@ -6915,7 +7241,7 @@ impl Host for App {
         if !matches!(action, Action::CopyClientId(_) | Action::CopyLink(_)) && self.accounts.copied.take().is_some() {
             self.accounts.revision += 1;
         }
-        if self.accounts.not_done.take().is_some() {
+        if self.accounts.not_done.take().is_some() | self.accounts.removed_note.take().is_some() {
             self.accounts.revision += 1;
         }
         match action {
@@ -7114,7 +7440,7 @@ impl Host for App {
                 if a.info.kind != "google" {
                     // Its server, for what is said when that is the trouble.
                     let server = TextEdit::new(a.server.clone().unwrap_or_default());
-                    self.accounts.form = crate::accounts::Form { kind: crate::accounts::Kind::Imap, reauth: Some(name), reauth_id: id, reauth_address, server, step: crate::accounts::Step::Password, ..Default::default() };
+                    self.accounts.form = crate::accounts::Form { kind: crate::accounts::Kind::Imap, reauth: Some(name), reauth_id: id, reauth_address, server, outgoing: a.trouble.and_then(|t| t.reason) == Some("outgoingRefused"), step: crate::accounts::Step::Password, ..Default::default() };
                     self.send(Event::AddAccount, tx);
                     return;
                 }
@@ -7153,10 +7479,18 @@ impl Host for App {
                     self.accounts.busy.push(account);
                 }
             }
+            // Said before anything is asked or taken back.
+            Action::AskRemove(account) | Action::Remove(account) if !self.may_remove() => {
+                self.accounts.confirm = None;
+                self.not_done(account, crate::words::NOT_REMOVED, only_there());
+            }
             Action::AskRemove(account) => {
                 // The message being written goes too where no other account can take it on.
                 let d = self.composer.draft.as_ref().filter(|d| d.account == account && !d.is_empty());
-                self.accounts.confirm_writing = d.is_some() && self.other_account(&account).is_none();
+                let last = self.other_account(&account).is_none();
+                self.accounts.confirm_writing = d.is_some() && last;
+                self.accounts.confirm_unsent = self.unsent_with(&account);
+                self.accounts.confirm_unsure = self.unsure_with(&account);
                 self.accounts.confirm = Some(account);
             }
             Action::StartRename(account) => {
@@ -7465,6 +7799,7 @@ impl Host for App {
         self.settings_search = TextEdit::new("");
         self.accounts.detail = None;
         self.accounts.not_done = None;
+        self.accounts.removed_note = None;
         self.accounts.confirm = None;
         self.accounts.renaming = None;
         self.remote.leave();
@@ -8082,6 +8417,10 @@ const TOP_HOLD_SECS: f64 = 0.6;
 const SWALLOW_SECS: f64 = 0.8;
 /// How long a confirmed account removal waits, Undo in reach, before it happens.
 const REMOVE_HOLD_SECS: f64 = 8.0;
+/// As the service answers what only the app on its own computer may do.
+fn only_there() -> Fault {
+    Fault::Provider(inbox_api::ProviderFailure::local(inbox_api::FailureKind::Permission, "onlyOnTheMac"))
+}
 
 impl App {
     /// A letter command that can't run where the keys are: one line why when it would have

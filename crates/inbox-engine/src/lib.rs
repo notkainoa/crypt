@@ -17,6 +17,7 @@ pub async fn opencode_here() -> Option<(String, zeroize::Zeroizing<String>)> {
 mod impostor;
 mod shown;
 pub use api::*;
+pub use worker::same_server;
 /// The test-only environment readers (inbox-source), for the app.
 pub use inbox_source::{lab_var, lab_var_os};
 pub use inbox_source::html::catching as catching_decode;
@@ -1140,6 +1141,78 @@ mod adaptive_tests {
         assert!(!orig.header.unread, "seen message should be marked read");
         assert!(reply.header.unread, "newer unread reply must stay unread");
 
+        assert!(e.stop_within(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn removing_account_clears_refused_folder_backoffs() {
+        let prof = Profile::new("remove-clears-refused");
+        {
+            let mut st = Store::create(&prof.0, None, true).expect("create");
+            st.init_credentials().expect("creds");
+            st.init_google().expect("google");
+            st.init_outbox().expect("outbox");
+            st.init_submissions().expect("submissions");
+            st.init_attachments().expect("attachments");
+            st.init_search().expect("search");
+            st.enable_projection(0).expect("projection");
+            source_imap::secrets::open(&prof.0, "11111111-1111-4111-8111-111111111111", "127.0.0.1", true, true)
+                .expect("open secret")
+                .put("pw")
+                .expect("put secret");
+            let d = s::Discovery {
+                account: "imap1".into(),
+                name: "iCloud".into(),
+                source_kind: "imap".into(),
+                identity: s::Actor { name: "Owner".into(), endpoint: Some("owner@icloud.test".into()) },
+                mark_hue: 0.2,
+                filing: s::Filing::Folders,
+                capabilities: vec![],
+                stream: "imap1:INBOX".into(),
+                collections: vec![
+                    s::Collection { key: "imap1:INBOX".into(), name: "Inbox".into(), role: s::Role::Inbox },
+                    s::Collection { key: "imap1:Archive".into(), name: "Archive".into(), role: s::Role::All },
+                ],
+                label_colors: vec![],
+            };
+            let acct = inbox_store::ImapAccount {
+                name: "imap1".into(),
+                display: "iCloud".into(),
+                host: "127.0.0.1".into(),
+                port: 1143,
+                tls: "starttls".into(),
+                user: "owner@icloud.test".into(),
+                ca: None,
+                credential: "11111111-1111-4111-8111-111111111111".into(),
+                file: true,
+                caps: String::new(),
+                oauth: None,
+                writes: true,
+                imap_public: false,
+                smtp_public: false,
+            };
+            st.add_imap(&acct, &d).expect("add_imap");
+            st.checkpoint().expect("checkpoint");
+        }
+
+        let mut e = start_engine(&prof.0);
+        let meta = crate::worker::test_meta();
+        let poll = Duration::from_secs(60);
+        meta.folder_asked("imap1", "imap1:Archive", true, poll);
+        meta.folder_asked("imap1", "imap1:Archive", true, poll);
+        assert!(meta.folder_waiting("imap1", "imap1:Archive", Instant::now()));
+        assert!(meta.refused_in("imap1").contains("imap1:Archive"));
+
+        let res = ask(&mut e, Command::Remove("imap1".into()));
+        assert!(matches!(res, Answer::Removed), "expected Removed, got {res:?}");
+        assert!(
+            meta.refused_in("imap1").is_empty(),
+            "removing an account must clear its refused folders"
+        );
+        assert!(
+            !meta.folder_waiting("imap1", "imap1:Archive", Instant::now()),
+            "removing an account must clear its folder backoff timers"
+        );
         assert!(e.stop_within(Duration::from_secs(10)));
     }
 }

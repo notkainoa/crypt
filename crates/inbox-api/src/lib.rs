@@ -46,7 +46,7 @@ pub use inbox_mail::invite::{Point as EventPoint, over_ms as event_over_ms};
 /// Round 12: an answer to an invitation (Accepted, Tentative, Declined).
 pub use inbox_mail::invite::Partstat as InvitationAnswer;
 pub use inbox_mail::{AttachState, Draft, DraftAttachment, DraftServer, Fields as DraftFields, Mode as ComposeMode, TOO_LONG};
-pub use inbox_source::{FailureKind, PASSWORD_IS_FINE, ProviderFailure, SendFailure};
+pub use inbox_source::{FailureKind, PASSWORD_IS_FINE, PASSWORD_UNREAD, ProviderFailure, SendFailure};
 pub use inbox_source::{lab_var, lab_var_os};
 pub use list::*;
 /// The largest attachment the engine fetches, in decoded bytes (64 MiB). `FileInfo.too_large`
