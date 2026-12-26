@@ -399,16 +399,36 @@ fn continue_has_the_keys_once_the_practice_is_over() {
     assert_eq!((act(&ran), ran.rt.state.mail.open_key()), (Some(Act::Yours), None));
 }
 
-/// A sign-in code that came with the mail waits for the inbox: the setup has the window to itself.
+/// A login code that comes during the setup waits for the inbox, however long that takes: the setup has the
+/// window to itself. So it does behind Your iPhone in Settings. (The codes the demo's mail brings along were
+/// there before, and don't come up at all.)
 #[test]
 fn a_sign_in_code_waits_for_the_inbox() {
     let mut ran = window("setup-code");
-    let shown = |ran: &Ran| ran.rt.elements().iter().any(|e| e.key.as_deref() == Some(crate::parts::signin::TOAST_KEY));
-    assert!(crate::parts::signin::toast_room(&ran.rt.state.mail, 0.0) > 0.0, "the demo's mail has a code");
-    assert!(!shown(&ran));
+    let shown = |ran: &Ran| ran.rt.elements().iter().any(|e| e.key.as_deref() == Some("login-card"));
+    let code = crate::mail::login_card::Card::new(None, "Harbor".into(), Some("harbor.example".into()), None, "482913".into(), i64::MAX);
+    ran.rt.update(|s, _| s.mail.show_login_codes(|d| _ = d.arrive(code, Instant::now())));
+    ran.wait(0.4);
+    assert!(crate::parts::signin::toast_room(&ran.rt.state.mail, 0.0) > 0.0, "it has come");
+    let waits = |ran: &Ran| ran.rt.state.mail.login_cards().is_covered();
+    assert!(!shown(&ran) && waits(&ran));
     ran.rt.update(|s, tx| s.setup_done(tx));
     ran.wait(1.0);
-    assert!(shown(&ran));
+    assert!(shown(&ran) && !waits(&ran));
+    key(&mut ran, rune::Key::Command(','), true);
+    ran.rt.state.settings_section = crate::parts::settings::Section::Phone;
+    ran.wait(1.0);
+    assert!(!shown(&ran) && waits(&ran));
+    key(&mut ran, rune::Key::Escape, false);
+    ran.wait(1.0);
+    assert!(shown(&ran) && !waits(&ran));
+    // Nor under the question of a phone.
+    ran.rt.state.phone = crate::phone::Phone::sample("asking");
+    ran.wait(1.0);
+    assert!(ran.rt.state.phone.over_mail() && !shown(&ran) && waits(&ran));
+    ran.rt.state.phone = crate::phone::Phone::sample("phones");
+    ran.wait(1.0);
+    assert!(shown(&ran) && !waits(&ran));
 }
 
 fn found(ran: &mut Ran, here: inbox_api::OpenCodeHere, connected: bool) {

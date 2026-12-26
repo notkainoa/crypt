@@ -38,6 +38,8 @@ pub trait Host: 'static {
     /// settings; whether there was something to leave.
     fn remote_act(&mut self, act: crate::remote::Act, tx: &mut Tx);
     fn remote_back(&mut self) -> bool;
+    /// Settings › Your iPhone: a press on it.
+    fn phone_act(&mut self, _act: crate::phone::Act, _tx: &mut Tx) {}
     /// Settings › Servers: a press on the page, and the invitation as typed.
     fn servers_act(&mut self, act: crate::servers::Act, tx: &mut Tx);
     fn invite_edit(&mut self) -> &mut TextEdit;

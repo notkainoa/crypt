@@ -4,6 +4,9 @@
 //! - Compact bottom floating sign-in toast pill (`toast`) floats calmly at the pane's foot across
 //!   all other views (stacking cleanly above any Undo notice and hiding automatically on the
 //!   `Sign-ins` tab).
+//! - A code that's surely one comes on the login code card instead (`code_card`), here while the app
+//!   is in front and over other apps while it isn't (`native::code_card`); the pill is what's left
+//!   once the card has gone.
 //! - Global `⇧⌘C` / `⇧⌘O` shortcuts and `⌘K` work from anywhere outside the composer.
 
 use std::time::Instant;
@@ -20,7 +23,7 @@ use crate::icons;
 use crate::mail::signin::{Found, HOME_SIGNINS, Kind, SignIn, when_words};
 use crate::mail::smart::Act;
 use crate::mail::{Event, Mail, Overlay};
-use crate::parts::{notice, tooltip};
+use crate::parts::{code_card, notice, tooltip};
 use crate::theme::{self, frame as f, ty, weight};
 
 /// A code in a line of UI type: crisp bold monospace with tabular figures.
@@ -156,7 +159,7 @@ const CLEAR: f32 = 8.0;
 /// reply's buttons while one is written, and in a conversation of the bar with its suggestions and
 /// Done. That bar holds to the pane's foot under a long conversation (on two lines with large
 /// text) and stands under the last message of a short one, where the toast has room below it.
-fn stands_over(mail: &Mail, window: f32, rest: f32) -> f32 {
+fn stands_over(mail: &Mail, window: f32, rest: f32, tall: f32) -> f32 {
     if *mail.overlay() != Overlay::None {
         // What's behind a sheet isn't what it stands beside.
         0.0
@@ -167,7 +170,7 @@ fn stands_over(mail: &Mail, window: f32, rest: f32) -> f32 {
         // Layout says where the bar would be with no sticking: under a long conversation, past the
         // window's end. It's drawn no lower than this (`sticky_bottom` in thread.rs).
         let floor = window - theme::depth::outer_gutter() - crate::parts::thread::BAR_FOOT - f::safe()[2];
-        rune::memo::window_layout_with(crate::parts::thread::REPLY_BAR, move |[_, y, _, h]| over_bar(foot, y.min(floor - h), h)).unwrap_or(0.0)
+        rune::memo::window_layout_with(crate::parts::thread::REPLY_BAR, move |[_, y, _, h]| over_bar(foot, tall, y.min(floor - h), h)).unwrap_or(0.0)
     } else {
         0.0
     }
@@ -175,28 +178,35 @@ fn stands_over(mail: &Mail, window: f32, rest: f32) -> f32 {
 
 /// Where the toast rests over a notice and the bar at the foot (`lift`), and how much higher it
 /// stands for what's under it.
-fn stands(mail: &Mail, lift: f32) -> (f32, f32) {
+fn stands(mail: &Mail, lift: f32, tall: f32) -> (f32, f32) {
     let rest = crate::shell::dock::notice_foot() + lift;
     let window = rune::memo::layout_size("window").map_or(0.0, |[_, h]| h);
-    (rest, stands_over(mail, window, rest))
+    (rest, stands_over(mail, window, rest, tall))
 }
 
 /// The room the toast takes over `lift`, for what stacks on it; none while it isn't up.
 pub fn toast_room(mail: &Mail, lift: f32) -> f32 {
-    if toast_visible(mail) { notice::HEIGHT + CLEAR + stands(mail, lift).1 } else { 0.0 }
+    toast_mode(mail).map_or(0.0, |mode| tall(mail, &mode) + CLEAR + stands(mail, lift, tall(mail, &mode)).1)
 }
 
-/// How far a toast resting with its foot at `foot` moves up for a bar `h` tall at `y`: clear over it
+/// How tall the toast is: the card's height, or the pill's.
+fn tall(mail: &Mail, mode: &ToastMode) -> f32 {
+    if matches!(mode, ToastMode::Card) { code_card::height(mail.login_cards()) } else { notice::HEIGHT }
+}
+
+/// How far a toast `tall` resting with its foot at `foot` moves up for a bar `h` tall at `y`: clear over it
 /// where they'd meet, else not at all. A bar that ends just over it leaves it where it rests: moving
 /// for that would put it over a message instead.
-fn over_bar(foot: f32, y: f32, h: f32) -> f32 {
-    let top = foot - notice::HEIGHT;
+fn over_bar(foot: f32, tall: f32, y: f32, h: f32) -> f32 {
+    let top = foot - tall;
     if y + h <= top || y >= foot + CLEAR { 0.0 } else { (foot - y + CLEAR).max(0.0).round() }
 }
 
 /// Which phase the bottom floating sign-in toast is currently presenting.
 #[derive(Clone, Debug)]
 pub enum ToastMode {
+    /// The login code card, wherever the person is in the app.
+    Card,
     /// Phase 1: a newly arrived sign-in within the 8-second arrival window.
     /// Visible even on Inbox tabs (hidden only when already inside the `Sign-ins` tab itself).
     Arrival { found: Found, dismiss_keys: Vec<inbox_api::Key> },
@@ -215,6 +225,9 @@ pub enum ToastMode {
 ///   own button) or a message is being written, and under Settings, whose sheet it would cover the
 ///   foot of; shown in the lists without that tab: Search and the sidebar's places.
 pub fn toast_mode_at(mail: &Mail, now: Instant) -> Option<ToastMode> {
+    if !mail.login_cards().is_empty() {
+        return Some(ToastMode::Card);
+    }
     if !matches!(mail.overlay(), Overlay::None | Overlay::Settings) || mail.in_signins_tab() {
         return None;
     }
@@ -246,7 +259,7 @@ pub fn toast_mode(mail: &Mail) -> Option<ToastMode> {
 pub fn open_button(mail: &Mail, key: &inbox_api::Key) -> Option<&'static str> {
     match toast_mode(mail)? {
         ToastMode::Arrival { found, .. } | ToastMode::Single { found } => (found.key == *key && found.sign.code.is_none()).then_some(OPEN_BUTTON),
-        ToastMode::Summary { .. } => None,
+        ToastMode::Summary { .. } | ToastMode::Card => None,
     }
 }
 
@@ -264,6 +277,13 @@ pub fn toast_visible_at(mail: &Mail, now: Instant) -> bool {
 /// Expire any finished fresh-arrival window and schedule `tx.wake_at(...)` while one is active so
 /// `view()` automatically reverts Phase 1 → Phase 2 once 8 seconds elapse.
 pub fn tend_arrival(mail: &mut Mail, now: Instant, tx: &mut Tx) -> Option<f64> {
+    let (next, changed) = mail.login_card_tick(now);
+    if changed {
+        tx.animated();
+    }
+    if let Some(next) = next {
+        tx.wake_after(next);
+    }
     if mail.clear_expired_signin_arrival(now) {
         tx.animated();
     }
@@ -285,7 +305,8 @@ pub(crate) fn toast_for<S: Host>(mail: &Mail, k: &Kit, region: (f32, f32), lift:
 
 pub(crate) fn toast_for_at<S: Host>(mail: &Mail, k: &Kit, region: (f32, f32), lift: f32, now: Instant) -> Option<El> {
     let (x, w) = region;
-    let (rest, over) = stands(mail, lift);
+    let mode = toast_mode_at(mail, now);
+    let (rest, over) = stands(mail, lift, mode.as_ref().map_or(notice::HEIGHT, |m| tall(mail, m)));
     let layer = col()
         .key(TOAST_LAYER)
         .role("region")
@@ -296,7 +317,11 @@ pub(crate) fn toast_for_at<S: Host>(mail: &Mail, k: &Kit, region: (f32, f32), li
         .justify_end()
         .items_center()
         .pb(rest + over);
-    let Some(mode) = toast_mode_at(mail, now) else {
+    // The cards' place is there with or without one, so that the last one has somewhere to leave from.
+    let on = |s: &mut S, press, tx: &mut Tx| s.send(Event::Glance(Act::Card(press)), tx);
+    let cards = code_card::view::<S>(k, mail.login_cards(), now, on).pin(Some(((w - code_card::WIDTH) / 2.0).round()), None, None, Some(rest + over));
+    let layer = layer.child(cards);
+    let Some(mode) = mode.filter(|m| !matches!(m, ToastMode::Card)) else {
         return Some(layer);
     };
     let i = theme::ink(k.dark);
@@ -311,6 +336,8 @@ pub(crate) fn toast_for_at<S: Host>(mail: &Mail, k: &Kit, region: (f32, f32), li
     };
 
     let (status_label, body, action, divider, dismiss_keys) = match mode {
+        // Drawn above.
+        ToastMode::Card => return Some(layer),
         ToastMode::Arrival { found, dismiss_keys } => {
             let (status, body, action) = specific_toast_parts::<S>(mail, k, &found, open_signins);
             (status, body, Some(action), None, dismiss_keys)
@@ -652,10 +679,8 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn test_mail() -> Mail {
-        let clock = inbox_core::LocalClock::new(NOW_MS, 0);
-        let mut mail = Mail::new(inbox_core::Settings::default(), clock, &std::collections::HashMap::new());
-        let dir = inbox_api::DirectoryPage {
+    fn test_directory() -> inbox_api::DirectoryPage {
+        inbox_api::DirectoryPage {
             repairing: false,
             network: inbox_api::NetworkPath::default(),
             download_anyway: false, leaves_replies: true,
@@ -711,7 +736,13 @@ pub(crate) mod tests {
             provider_inbox: None, needs_you: vec![],
             provider_starred: None,
             starred: Count::default(),
-        };
+        }
+    }
+
+    pub(crate) fn test_mail() -> Mail {
+        let clock = inbox_core::LocalClock::new(NOW_MS, 0);
+        let mut mail = Mail::new(inbox_core::Settings::default(), clock, &std::collections::HashMap::new());
+        let dir = test_directory();
         mail.engine_ready();
         let _ = mail.answer(crate::mail::Req::Directory, Ok(Answer::Directory(dir)), 0.0);
         if let Some(view_req) = mail.pump().into_iter().find(|r| matches!(r, crate::mail::Req::View { .. })) {
@@ -740,6 +771,10 @@ pub(crate) mod tests {
 
     pub(crate) fn feed_signins(mail: &mut Mail, summaries: Vec<Summary>) {
         let clock = *mail.clock();
+        feed_signins_at(mail, summaries, clock);
+    }
+
+    fn feed_signins_at(mail: &mut Mail, summaries: Vec<Summary>, clock: inbox_core::LocalClock) {
         let rows: Vec<Row> = summaries.into_iter().map(Row::Thread).collect();
         let page = ListPage {
             first_ordinal: 0,
@@ -805,6 +840,42 @@ pub(crate) mod tests {
         feed_signins(&mut mail, vec![row.clone()]);
         assert_eq!(mail.signins().iter().map(|f| f.sign.code.as_deref()).collect::<Vec<_>>(), [Some("482913")]);
         assert_eq!(crate::mail::smart::fresh_code(&mail, &row).as_deref(), Some("482913"));
+    }
+
+    /// A security warning marked by the engine (even when its subject says "Sign in to Acme")
+    /// does not appear under Sign-ins or in the toast, while a real sign-in code with security
+    /// small print keeps its Copy offer.
+    #[test]
+    fn security_warning_hides_link_in_of_row_but_keeps_real_codes() {
+        let mut mail = test_mail();
+        let mut alert = code_summary("alert-1", "Acme", "000000", 60_000, true);
+        (alert.facts.subject, alert.facts.preview) = ("Sign in to Acme".into(), "Sign in to Acme to review.".into());
+        alert.signin = Some(SignInFacts { security_alert: true, ..SignInFacts::default() });
+        assert_eq!(crate::mail::signin::of_row(&alert), None, "marked security warning must not be offered by of_row");
+        feed_signins(&mut mail, vec![alert.clone()]);
+        assert!(mail.signins().is_empty() && mail.signin_of_row(&alert.key).is_none());
+
+        let mut code_with_security_footer = code_summary("code-footer-1", "Inkwell Notes", "482-917", 60_000, true);
+        code_with_security_footer.facts.subject = "Your Inkwell sign-in code: 482-917".into();
+        code_with_security_footer.facts.preview = "Enter this 6-digit code: 482-917. Security alert: Never share this code if you suspect unauthorized access.".into();
+        code_with_security_footer.signin = Some(SignInFacts { code_to_copy: Some("482-917".into()), ..SignInFacts::default() });
+        assert_eq!(crate::mail::signin::of_row(&code_with_security_footer).and_then(|s| s.code).as_deref(), Some("482-917"));
+        feed_signins(&mut mail, vec![code_with_security_footer.clone()]);
+        assert_eq!(mail.signins().iter().map(|f| f.sign.code.as_deref()).collect::<Vec<_>>(), [Some("482-917")]);
+
+        // A real requested sign-in link with "Your new login link" / "stay signed in on this device" stays offered.
+        let mut real_link = code_summary("real-link", "Harbor", "000000", 60_000, true);
+        real_link.facts.subject = "Your new login link".into();
+        real_link.facts.preview = "You'll stay signed in on this device for 30 days.".into();
+        real_link.signin = Some(SignInFacts { link: Some("https://harbor.example/auth?t=1".into()), ..SignInFacts::default() });
+        assert!(crate::mail::signin::of_row(&real_link).is_some_and(|s| s.link.is_some()));
+
+        // A warning subject with a real code still keeps Copy in the app (only the quiet-hours notice is suppressed).
+        let mut subj_warn_code = code_summary("warn-code", "Acme", "482913", 60_000, true);
+        subj_warn_code.facts.subject = "Security alert".into();
+        subj_warn_code.facts.preview = "The verification code 482913 was used on a new device in Oslo.".into();
+        subj_warn_code.signin = Some(SignInFacts { code_to_copy: Some("482913".into()), ..SignInFacts::default() });
+        assert_eq!(crate::mail::signin::of_row(&subj_warn_code).and_then(|s| s.code).as_deref(), Some("482913"));
     }
 
     #[test]
@@ -1222,17 +1293,311 @@ pub(crate) mod tests {
         assert!(open_link.rect[2] > 50.0);
     }
 
+    /// "Didn't get it? Send again": the second code comes in the first one's conversation.
+    /// A row comes before its email's text, and the engine reads a code only in the whole of it.
+    #[test]
+    fn a_code_that_comes_after_its_row_still_brings_the_card() {
+        let mut mail = test_mail();
+        feed_signins(&mut mail, vec![]);
+        let row = |code: Option<&str>| {
+            let mut s = code_summary("s-1", "Harbor", "482913", 60_000, true);
+            s.signin = Some(SignInFacts { code: code.map(str::to_owned), ..SignInFacts::default() });
+            s
+        };
+        let came = |mail: &mut Mail| mail.take_login_codes().into_iter().map(|c| c.code).collect::<Vec<_>>();
+        feed_signins(&mut mail, vec![row(None)]);
+        assert!(came(&mut mail).is_empty());
+        feed_signins(&mut mail, vec![row(Some("482913"))]);
+        assert_eq!(came(&mut mail), ["482913"]);
+        feed_signins(&mut mail, vec![row(Some("482913"))]);
+        assert!(came(&mut mail).is_empty(), "once");
+        // What was here at the start stays quiet, whenever its text comes.
+        let mut mail = test_mail();
+        feed_signins(&mut mail, vec![row(None)]);
+        feed_signins(&mut mail, vec![row(Some("482913"))]);
+        assert!(came(&mut mail).is_empty());
+    }
+
+    /// An old one is no news: neither when its text comes after the list, nor with an account added now.
+    #[test]
+    fn an_old_code_that_is_found_late_did_not_just_arrive() {
+        let quiet = |mail: &mut Mail| mail.take_login_codes().is_empty() && mail.fresh_signin_arrival().is_none();
+        for code in [None, Some("482913")] {
+            let whole = |age_ms: i64| {
+                let mut s = code_summary("s-1", "Harbor", "482913", age_ms, true);
+                // With a card's code, or only one to copy.
+                s.signin = Some(SignInFacts { code: code.map(str::to_owned), code_to_copy: Some("482913".into()), ..SignInFacts::default() });
+                s
+            };
+            // At the start its row says nothing of a code: that is all in the text.
+            let mut row = whole(30_000);
+            (row.facts.subject, row.facts.preview, row.signin) = ("Harbor".into(), String::new(), None);
+            let mut mail = test_mail();
+            feed_signins(&mut mail, vec![row]);
+            assert!(mail.signins().is_empty(), "not known for one yet, or this tests nothing");
+            feed_signins(&mut mail, vec![whole(30_000)]);
+            assert_eq!(mail.signins().len(), 1, "it's offered in Sign-ins");
+            assert!(quiet(&mut mail), "{code:?}: it was here at the start");
+
+            // Not here at the start, and from before it.
+            let mut mail = test_mail();
+            feed_signins(&mut mail, vec![]);
+            feed_signins(&mut mail, vec![whole(5 * 60_000)]);
+            assert_eq!(mail.signins().len(), 1);
+            assert!(quiet(&mut mail), "{code:?}: it came minutes before");
+            // One that comes now is told of as ever.
+            let mut mail = test_mail();
+            feed_signins(&mut mail, vec![]);
+            feed_signins(&mut mail, vec![whole(5_000)]);
+            assert!(!quiet(&mut mail), "{code:?}");
+        }
+    }
+
+    /// The app's clock stands still while nothing happens. The answer that brings a code has its own.
+    #[test]
+    fn a_code_after_a_long_rest_still_brings_the_card() {
+        const REST: i64 = 20 * 60_000;
+        let came = |mail: &mut Mail| mail.take_login_codes().into_iter().map(|c| c.code).collect::<Vec<_>>();
+        let code = |account: &str, id: &str, at_ms: i64| {
+            let mut s = code_summary(id, "Harbor", "482913", 0, true);
+            (s.key, s.facts.account, s.facts.date) = (inbox_api::Key::new(account, id), account.into(), at_ms);
+            s.signin = Some(SignInFacts { code: Some("482913".into()), code_to_copy: Some("482913".into()), ..SignInFacts::default() });
+            s
+        };
+        let mut mail = test_mail();
+        feed_signins(&mut mail, vec![]);
+        let later = inbox_core::LocalClock { now_ms: mail.clock().now_ms + REST, ..*mail.clock() };
+        feed_signins_at(&mut mail, vec![code("acct", "s-1", later.now_ms - 5_000)], later);
+        assert_eq!(came(&mut mail), ["482913"]);
+        assert_eq!(mail.clock().now_ms, later.now_ms);
+
+        // An account added after such a rest brings its old codes along, and they are no news.
+        let mut dir = test_directory();
+        let mut more = dir.accounts[0].clone();
+        more.info.id = "more".into();
+        dir.accounts.push(more);
+        dir.revision += 1;
+        let _ = mail.answer(crate::mail::Req::Directory, Ok(Answer::Directory(dir)), 1.0);
+        let last = inbox_core::LocalClock { now_ms: later.now_ms + REST, ..later };
+        let old = code("more", "s-2", last.now_ms - 6 * 60_000);
+        feed_signins_at(&mut mail, vec![old.clone()], last);
+        assert!(came(&mut mail).is_empty() && mail.fresh_signin_arrival().is_none());
+        feed_signins_at(&mut mail, vec![code("more", "s-3", last.now_ms - 1_000), old], last);
+        assert_eq!(came(&mut mail).len(), 1, "one that comes now is");
+    }
+
+    /// "Send again" while mail is slow: both emails come in one go, and the newer one's text is here first.
+    #[test]
+    fn an_older_code_never_takes_the_newer_ones_place() {
+        use crate::mail::login_card::Press;
+        let row = |id: &str, code: Option<&str>, age_ms: i64| {
+            let mut s = code_summary(id, "Harbor", code.unwrap_or("482913"), age_ms, true);
+            s.signin = Some(SignInFacts { code: code.map(str::to_owned), ..SignInFacts::default() });
+            s
+        };
+        let came = |mail: &mut Mail| {
+            let cards = mail.take_login_codes();
+            let codes: Vec<String> = cards.iter().map(|c| c.code.clone()).collect();
+            mail.show_login_codes(|d| cards.into_iter().for_each(|c| _ = d.arrive(c, Instant::now())));
+            codes
+        };
+        for used in [false, true] {
+            let mut mail = test_mail();
+            feed_signins(&mut mail, vec![]);
+            feed_signins(&mut mail, vec![row("newer", None, 1_000), row("older", None, 3_000)]);
+            assert!(came(&mut mail).is_empty());
+            feed_signins(&mut mail, vec![row("newer", Some("222222"), 1_000), row("older", None, 3_000)]);
+            assert_eq!(came(&mut mail), ["222222"]);
+            if used {
+                let _ = mail.step(Event::Glance(Act::Card(Press::Copy(0))), 1.0);
+                let _ = mail.step(Event::Glance(Act::Card(Press::Done(0))), 1.1);
+                assert!(mail.login_cards().is_empty());
+            }
+            feed_signins(&mut mail, vec![row("newer", Some("222222"), 1_000), row("older", Some("111111"), 3_000)]);
+            assert!(came(&mut mail).is_empty(), "used: {used}");
+            assert_eq!(mail.login_cards().cards().iter().map(|c| c.code.as_str()).collect::<Vec<_>>(), if used { vec![] } else { vec!["222222"] });
+            // Nor where its row comes with its text; and one that is newer still comes up.
+            feed_signins(&mut mail, vec![row("oldest", Some("333333"), 4_000)]);
+            assert!(came(&mut mail).is_empty(), "used: {used}");
+            feed_signins(&mut mail, vec![row("newest", Some("444444"), 0)]);
+            assert_eq!(came(&mut mail), ["444444"], "used: {used}");
+        }
+    }
+
+    /// From the email to what's shown: it comes while something covers the window (Settings, Your iPhone), for
+    /// longer than anything stays, on a card or in the small pill.
+    #[test]
+    fn a_code_that_comes_under_a_cover_shows_once_that_is_gone() {
+        // (By the real clock: a card goes with its code.)
+        let wall = inbox_core::time::now_ms();
+        for sure in [true, false] {
+            let mut mail = test_mail();
+            let clock = inbox_core::LocalClock { now_ms: wall, ..*mail.clock() };
+            feed_signins_at(&mut mail, vec![], clock);
+            let t = Instant::now();
+            mail.cover_login_cards(true, t);
+            let mut row = code_summary("s-1", "Harbor", "482913", 1_000, true);
+            row.facts.date = wall - 1_000;
+            row.signin = Some(SignInFacts { code: sure.then(|| "482913".into()), code_to_copy: Some("482913".into()), expires: Some(wall + 600_000), ..SignInFacts::default() });
+            feed_signins_at(&mut mail, vec![row], clock);
+            // What the app does with those that are sure (`native::code_card::tend`).
+            let cards = mail.take_login_codes();
+            assert_eq!(cards.len(), usize::from(sure));
+            if sure {
+                mail.show_login_codes(|d| cards.into_iter().for_each(|c| _ = d.arrive(c, t)));
+            }
+            // Looked after as it goes on, and then not for a while, as with a window at rest.
+            for s in [5, 20] {
+                let now = t + std::time::Duration::from_secs(s);
+                mail.cover_login_cards(true, now);
+                let _ = mail.login_card_tick(now);
+                assert!(!mail.clear_expired_signin_arrival(now), "sure: {sure}");
+            }
+            let seen = t + std::time::Duration::from_secs(63);
+            mail.cover_login_cards(false, seen);
+            let _ = mail.login_card_tick(seen);
+            assert!(!mail.clear_expired_signin_arrival(seen), "sure: {sure}");
+            let mode = toast_mode_at(&mail, seen);
+            assert!(matches!((&mode, sure), (Some(ToastMode::Card), true) | (Some(ToastMode::Arrival { .. }), false)), "sure: {sure}: {mode:?}");
+            // And then it goes as ever.
+            let after = seen + std::time::Duration::from_secs(31);
+            mail.cover_login_cards(false, after);
+            let _ = mail.login_card_tick(after);
+            let _ = mail.clear_expired_signin_arrival(after);
+            assert!(!matches!(toast_mode_at(&mail, after), Some(ToastMode::Card | ToastMode::Arrival { .. })), "sure: {sure}");
+        }
+    }
+
+    /// The same in the small pill, for codes that go on no card.
+    #[test]
+    fn an_older_code_never_takes_the_newer_ones_place_in_the_pill() {
+        let row = |id: &str, code: &str, age_ms: i64| code_summary(id, "Harbor", code, age_ms, true);
+        let shown = |mail: &Mail| mail.fresh_signin_arrival().map(|f| f.key.id);
+        let mut mail = test_mail();
+        feed_signins(&mut mail, vec![]);
+        feed_signins(&mut mail, vec![row("newer", "222222", 1_000)]);
+        assert!(mail.take_login_codes().is_empty(), "on no card, or this tests nothing");
+        assert_eq!(shown(&mail).as_deref(), Some("newer"));
+        feed_signins(&mut mail, vec![row("newer", "222222", 1_000), row("older", "111111", 60_000)]);
+        assert_eq!(shown(&mail).as_deref(), Some("newer"));
+        assert_eq!(mail.signins().len(), 2, "it's in Sign-ins all the same");
+        // Another sender's, and a newer one, still come up.
+        let mut other = row("other", "333333", 30_000);
+        other.facts.sender_address = Some("login@kestrel.example".into());
+        feed_signins(&mut mail, vec![row("newer", "222222", 1_000), other]);
+        assert_eq!(shown(&mail).as_deref(), Some("other"));
+        feed_signins(&mut mail, vec![row("newest", "444444", 0)]);
+        assert_eq!(shown(&mail).as_deref(), Some("newest"));
+    }
+
+    /// An account is removed with its code still up, and added again later.
+    #[test]
+    fn an_account_that_is_removed_takes_its_codes_along() {
+        let sure = |id: &str, code: &str, age_ms: i64| {
+            let mut s = code_summary(id, "Harbor", code, age_ms, true);
+            s.signin = Some(SignInFacts { code: Some(code.into()), ..SignInFacts::default() });
+            s
+        };
+        let mut mail = test_mail();
+        feed_signins(&mut mail, vec![]);
+        feed_signins(&mut mail, vec![sure("s-1", "111111", 1_000)]);
+        let cards = mail.take_login_codes();
+        assert_eq!(cards.len(), 1);
+        mail.show_login_codes(|d| cards.into_iter().for_each(|c| _ = d.arrive(c, Instant::now())));
+        mail.forget_codes_of_gone_accounts();
+        assert!(!mail.login_cards().is_empty() && !mail.account_is_gone("acct"), "it's still there");
+        let dir = |revision: u64, with: bool| {
+            let mut d = test_directory();
+            d.accounts.retain(|_| with);
+            d.revision = revision;
+            Ok(Answer::Directory(d))
+        };
+        let mut repair = test_directory();
+        (repair.accounts, repair.repairing, repair.revision) = (vec![], true, 2);
+        let _ = mail.answer(crate::mail::Req::Directory, Ok(Answer::Directory(repair)), 1.0);
+        mail.forget_codes_of_gone_accounts();
+        assert!(!mail.login_cards().is_empty(), "nobody can say while the mailbox is repaired");
+        let _ = mail.answer(crate::mail::Req::Directory, dir(3, false), 1.0);
+        mail.forget_codes_of_gone_accounts();
+        assert!(mail.login_cards().is_empty());
+        // Added again: an older code than the one that was up counts for itself.
+        let _ = mail.answer(crate::mail::Req::Directory, dir(4, true), 1.0);
+        feed_signins(&mut mail, vec![]);
+        feed_signins(&mut mail, vec![sure("s-2", "222222", 5_000)]);
+        assert_eq!(mail.take_login_codes().iter().map(|c| c.code.as_str()).collect::<Vec<_>>(), ["222222"]);
+    }
+
+    /// Switched off in Settings, or by another program: the cards in this window go at once.
+    #[test]
+    fn switched_off_the_cards_here_go() {
+        use crate::mail::login_card::Card;
+        let mut mail = test_mail();
+        mail.set_login_cards(true, false);
+        let card = Card::new(None, "Harbor".into(), Some("harbor.example".into()), None, "482913".into(), i64::MAX);
+        mail.show_login_codes(|d| _ = d.arrive(card, Instant::now()));
+        mail.set_login_cards(true, false);
+        assert!(!mail.login_cards().is_empty());
+        mail.set_login_cards(false, false);
+        assert!(mail.login_cards().is_empty());
+    }
+
+    #[test]
+    fn a_second_code_in_the_same_conversation_is_a_new_one() {
+        use crate::mail::login_card::Press;
+        let sure = |code: &str, age_ms: i64| {
+            let mut row = code_summary("s-1", "Harbor", code, age_ms, true);
+            row.signin.as_mut().expect("facts").code = Some(code.into());
+            row
+        };
+        let mut mail = test_mail();
+        feed_signins(&mut mail, Vec::new());
+        let now = Instant::now();
+        let came = |mail: &mut Mail| mail.take_login_codes().into_iter().map(|c| c.code).collect::<Vec<_>>();
+
+        // The first, with its card still open when the second comes.
+        feed_signins(&mut mail, vec![sure("111111", 90_000)]);
+        let cards = mail.take_login_codes();
+        assert_eq!(cards.len(), 1);
+        mail.show_login_codes(|d| cards.into_iter().for_each(|c| _ = d.arrive(c, now)));
+        feed_signins(&mut mail, vec![sure("222222", 60_000)]);
+        let cards = mail.take_login_codes();
+        assert_eq!(cards.iter().map(|c| c.code.as_str()).collect::<Vec<_>>(), ["222222"]);
+        mail.show_login_codes(|d| cards.into_iter().for_each(|c| _ = d.arrive(c, now)));
+        assert_eq!(mail.login_cards().cards().iter().map(|c| c.code.as_str()).collect::<Vec<_>>(), ["222222"], "it takes the first one's place");
+
+        // Copied and marked Done, which takes the conversation out of the list: the third still comes.
+        let _ = mail.step(Event::Glance(Act::Card(Press::Copy(0))), 1.0);
+        assert!(mail.signins().is_empty());
+        let _ = mail.step(Event::Glance(Act::Card(Press::Done(0))), 1.1);
+        assert!(mail.login_cards().is_empty());
+        feed_signins(&mut mail, vec![sure("222222", 60_000)]);
+        assert!(came(&mut mail).is_empty() && mail.signins().is_empty(), "the used one isn't offered again");
+        feed_signins(&mut mail, vec![sure("333333", 30_000)]);
+        assert_eq!(came(&mut mail), ["333333"]);
+        assert_eq!(mail.signins().len(), 1, "and it's in Sign-ins");
+
+        // Closed with the X, it stays in Sign-ins; the fourth comes all the same.
+        let _ = mail.step(Event::Glance(Act::DismissToast(vec![inbox_api::Key::new("acct", "s-1")])), 2.0);
+        assert_eq!(mail.signins().len(), 1);
+        feed_signins(&mut mail, vec![sure("444444", 5_000)]);
+        assert_eq!(came(&mut mail), ["444444"]);
+        assert_eq!(mail.toast_signins().len(), 1);
+    }
+
     #[test]
     fn the_toast_moves_only_for_a_bar_it_would_meet() {
         let foot = 740.0;
         // Under a short conversation's bar there's room: it rests where it does everywhere.
-        assert_eq!(over_bar(foot, 600.0, 46.0), 0.0);
+        let pill = notice::HEIGHT;
+        assert_eq!(over_bar(foot, pill, 600.0, 46.0), 0.0);
         // One that ends 4 points over it (a conversation at rest a little short of its end).
-        assert_eq!(over_bar(foot, foot - notice::HEIGHT - 4.0 - 46.0, 46.0), 0.0);
+        assert_eq!(over_bar(foot, pill, foot - pill - 4.0 - 46.0, 46.0), 0.0);
         // The bar at the pane's foot, on one line and on two: over it, clear by the same air.
         for h in [46.0, 82.0] {
             let y = 748.0 - h;
-            assert_eq!(foot - over_bar(foot, y, h), y - CLEAR);
+            assert_eq!(foot - over_bar(foot, pill, y, h), y - CLEAR);
+            // The card is taller, and its foot rests in the same place.
+            assert_eq!(foot - over_bar(foot, 118.0, y, h), y - CLEAR);
         }
     }
 

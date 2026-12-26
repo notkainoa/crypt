@@ -2605,6 +2605,11 @@ fn modal_close_button<S: Host>(k: &Kit) -> El {
     k.interactive(b)
 }
 
+/// All of Settings goes, from a sheet in its place (`parts::phone`).
+pub(super) fn close_all<S: Host>(s: &mut S) {
+    pages::close(s);
+}
+
 /// Mounts the Settings modal (or the Add Account / Rule editor sheet) in `layer` while open.
 #[allow(clippy::too_many_arguments)]
 pub fn settings_dialog<S: AiSettingsHost>(
@@ -2614,6 +2619,7 @@ pub fn settings_dialog<S: AiSettingsHost>(
     mac: &MacState,
     composer: &crate::compose::Composer,
     remote: &crate::remote::Remote,
+    phone: &crate::phone::Phone,
     servers: &crate::servers::Servers,
     section: Section,
     search: &TextEdit,
@@ -2627,7 +2633,7 @@ pub fn settings_dialog<S: AiSettingsHost>(
     }
     match mail.overlay() {
         Overlay::Settings => {
-            pages::sheet::<S>(k, mail, accounts, mac, composer, remote, servers, section, search, width, height, layer, agents);
+            pages::sheet::<S>(k, mail, accounts, mac, composer, remote, phone, servers, section, search, width, height, layer, agents);
         }
         Overlay::AddAccount { .. } => {
             let tint = accounts

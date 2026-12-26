@@ -42,6 +42,8 @@ pub struct Lab {
     pub name: String,
     /// The same person's other computers.
     pub others: std::sync::Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+    /// What Tailscale would serve here: a name, its port, and the port of this computer it leads to.
+    pub serves: std::sync::Arc<std::sync::Mutex<Vec<(String, u16, u16)>>>,
 }
 
 impl Place {
@@ -56,6 +58,7 @@ impl Place {
                 machine: said(inbox_engine::lab_var!("INBOX_TEST_MESH_MACHINE"), "lab"),
                 name: said(inbox_engine::lab_var!("INBOX_TEST_MESH_NAME"), "Lab Mac"),
                 others: std::sync::Arc::new(std::sync::Mutex::new(others.split(',').filter_map(|a| a.parse().ok()).collect())),
+                serves: std::sync::Arc::default(),
             });
         }
         Place::System
@@ -137,6 +140,54 @@ impl Place {
             Place::System => (0..4).map(|n| SocketAddr::from((computer, PORT + n))).collect(),
             #[cfg(feature = "lab")]
             Place::Lab(lab) => lab.others.lock().unwrap_or_else(|p| p.into_inner()).iter().copied().filter(|a| a.ip() == IpAddr::V4(computer)).collect(),
+        }
+    }
+
+    /// Whether it is the system's own, not a test's.
+    pub fn is_system(&self) -> bool {
+        matches!(self, Place::System)
+    }
+
+    /// How Tailscale stands here, for the page that connects a phone.
+    pub async fn tailscale(&self) -> Tailscale {
+        match self {
+            Place::System => tailscale().await,
+            #[cfg(feature = "lab")]
+            Place::Lab(_) => Tailscale { state: "on", account: None, phone: None },
+        }
+    }
+
+    /// Where Tailscale serves the program at this port of this computer. Only read, never changed.
+    pub async fn served_at(&self, port: u16) -> Vec<(String, u16)> {
+        match self {
+            Place::System => served_at(port).await,
+            #[cfg(feature = "lab")]
+            Place::Lab(lab) => lab.serves.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|(_, _, to)| *to == port).map(|(name, at, _)| (name.clone(), *at)).collect(),
+        }
+    }
+
+    /// Takes away what Tailscale serves of the program at this port, and nothing else: an address that
+    /// leads anywhere else, or to anything besides, stays. Whether none is left.
+    pub async fn serve_no_more(&self, port: u16) -> bool {
+        match self {
+            Place::System => serve_no_more(port).await,
+            #[cfg(feature = "lab")]
+            Place::Lab(lab) => {
+                lab.serves.lock().unwrap_or_else(|p| p.into_inner()).retain(|(_, _, to)| *to != port);
+                true
+            }
+        }
+    }
+
+    pub async fn power(&self) -> Power {
+        match self {
+            // A test's laptop, for the page that says what closing it means: INBOX_TEST_MESH_LID=1.
+            #[cfg(feature = "lab")]
+            Place::Lab(_) if inbox_engine::lab_var!("INBOX_TEST_MESH_LID").is_ok_and(|v| v == "1") => Power { on_battery: false, sleeps_when_closed: Some(true) },
+            #[cfg(target_os = "macos")]
+            Place::System => power().await,
+            #[allow(unreachable_patterns, reason = "a test's, and every other system's")]
+            _ => Power::default(),
         }
     }
 
@@ -390,6 +441,131 @@ fn ipconfig(text: &str) -> Vec<Ipv4Addr> {
     all
 }
 
+/// How Tailscale stands: "missing", "off", "signed_out" or "on"; whose it is; and whether an iPhone or
+/// iPad of the same person is there ("none", "offline", "online").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tailscale {
+    pub state: &'static str,
+    pub account: Option<String>,
+    pub phone: Option<&'static str>,
+}
+
+/// On battery, and whether a closed lid puts it to sleep; None when the system doesn't say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Power {
+    pub on_battery: bool,
+    pub sleeps_when_closed: Option<bool>,
+}
+
+async fn tailscale() -> Tailscale {
+    let mut installed = false;
+    for program in TAILSCALE {
+        if tokio::fs::try_exists(program).await.unwrap_or(false) {
+            installed = true;
+            if let Some(found) = say(program, &["status", "--json"]).await.as_deref().and_then(read_tailscale) {
+                return found;
+            }
+        }
+    }
+    // There, and its own service doesn't answer.
+    Tailscale { state: if installed { "off" } else { "missing" }, account: None, phone: None }
+}
+
+async fn served_at(port: u16) -> Vec<(String, u16)> {
+    served_by().await.map(|(_, text)| read_served(&text, port, false)).unwrap_or_default()
+}
+
+/// Tailscale's command here, and what it says it serves.
+async fn served_by() -> Option<(&'static str, String)> {
+    for program in TAILSCALE {
+        if tokio::fs::try_exists(program).await.unwrap_or(false)
+            && let Some(text) = say(program, &["serve", "status", "--json"]).await
+        {
+            return Some((program, text));
+        }
+    }
+    None
+}
+
+async fn serve_no_more(port: u16) -> bool {
+    // Read just before: only what leads here at this moment is taken away.
+    let Some((program, text)) = served_by().await else {
+        // Not installed: nothing serves. Installed and silent: nobody can say so.
+        return tailscale().await.state == "missing";
+    };
+    // The command goes by the port alone, so the port has to be this Mac's present name's and no other's.
+    let name = say(program, &["status", "--json"]).await.as_deref().and_then(own_name);
+    let ours: Vec<u16> = name.map(|name| may_go(&text, port, &name)).unwrap_or_default();
+    for at in ours {
+        let _said = say(program, &["serve", &format!("--https={at}"), "off"]).await;
+    }
+    // By what it says afterwards, not by what the command answered.
+    served_by().await.is_some_and(|(_, text)| read_served(&text, port, false).is_empty())
+}
+
+/// This Mac's present name in the tailnet.
+fn own_name(status: &str) -> Option<String> {
+    let all: serde_json::Value = serde_json::from_str(status).ok()?;
+    let name = all.pointer("/Self/DNSName")?.as_str()?.trim_end_matches('.');
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// The ports of `name` that serve this service and nothing else, and that no other site has.
+fn may_go(text: &str, port: u16, name: &str) -> Vec<u16> {
+    let all: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    let sites = |at: u16| all.get("Web").and_then(serde_json::Value::as_object).map_or(0, |web| web.keys().filter(|site| site.rsplit_once(':').is_some_and(|(_, p)| p == at.to_string())).count());
+    read_served(text, port, true).into_iter().filter(|(site, at)| site.eq_ignore_ascii_case(name) && sites(*at) == 1).map(|(_, at)| at).collect()
+}
+
+/// The addresses whose page is this service's; with `alone`, those that serve nothing besides.
+fn read_served(text: &str, port: u16, alone: bool) -> Vec<(String, u16)> {
+    use serde_json::Value;
+    let Ok(all) = serde_json::from_str::<Value>(text) else { return vec![] };
+    let here = format!("http://127.0.0.1:{port}");
+    let sites = all.get("Web").and_then(Value::as_object);
+    let single = |site: &Value| site.get("Handlers").and_then(Value::as_object).is_some_and(|all| all.len() == 1);
+    let ours = |site: &Value| (!alone || single(site)) && site.pointer("/Handlers/~1/Proxy").and_then(Value::as_str).is_some_and(|to| to.trim_end_matches('/') == here);
+    // Over https: a link says so.
+    let https = |at: u16| all.get("TCP").and_then(|t| t.get(at.to_string())).and_then(|t| t.get("HTTPS")).and_then(Value::as_bool) == Some(true);
+    sites.into_iter().flatten().filter(|(_, site)| ours(site)).filter_map(|(at, _)| at.rsplit_once(':').and_then(|(name, port)| Some((name.to_owned(), port.parse().ok()?)))).filter(|(_, at)| https(*at)).collect()
+}
+
+fn read_tailscale(text: &str) -> Option<Tailscale> {
+    use serde_json::Value;
+    let all: Value = serde_json::from_str(text).ok()?;
+    let state = match all.get("BackendState")?.as_str()? {
+        "Running" => "on",
+        "NeedsLogin" | "NeedsMachineAuth" => "signed_out",
+        _ => "off",
+    };
+    if state != "on" {
+        return Some(Tailscale { state, account: None, phone: None });
+    }
+    let user = all.get("Self").and_then(|me| me.get("UserID")).and_then(Value::as_u64).filter(|id| *id != 0);
+    let account = user.and_then(|id| all.get("User")?.get(id.to_string())?.get("LoginName")?.as_str().map(clean));
+    let phone = user.map(|id| {
+        let peers = all.get("Peer").and_then(Value::as_object);
+        let own = |p: &&Value| p.get("UserID").and_then(Value::as_u64) == Some(id) && p.get("OS").and_then(Value::as_str) == Some("iOS");
+        let online = |p: &Value| p.get("Online").and_then(Value::as_bool) == Some(true);
+        let there: Vec<bool> = peers.into_iter().flat_map(|p| p.values()).filter(own).map(online).collect();
+        if there.contains(&true) { "online" } else if there.is_empty() { "none" } else { "offline" }
+    });
+    Some(Tailscale { state, account, phone })
+}
+
+#[cfg(target_os = "macos")]
+async fn power() -> Power {
+    let (battery, lid) = tokio::join!(say("/usr/bin/pmset", &["-g", "batt"]), say("/usr/sbin/ioreg", &["-r", "-k", "AppleClamshellState", "-d", "1"]));
+    Power { on_battery: battery.is_some_and(|b| b.contains("'Battery Power'")), sleeps_when_closed: lid.as_deref().and_then(lid_sleeps) }
+}
+
+/// What ioreg says of the lid: nothing on a Mac without one.
+#[cfg(target_os = "macos")]
+fn lid_sleeps(text: &str) -> Option<bool> {
+    let line = text.lines().find(|l| l.contains("\"AppleClamshellCausesSleep\""))?;
+    Some(line.split_once('=')?.1.trim() == "Yes")
+}
+
 /// What the tailnet says of this computer and the same person's others.
 struct Tailnet {
     own: Vec<Ipv4Addr>,
@@ -460,4 +636,60 @@ fn read_tailnet(text: &str) -> Option<Tailnet> {
         peers.into_iter().flat_map(|p| p.values()).filter(same).flat_map(addresses).take(64).collect()
     };
     Some(Tailnet { own, others })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(state: &str, peers: &str) -> String {
+        format!(r#"{{"BackendState":"{state}","Self":{{"UserID":7}},"User":{{"7":{{"LoginName":"jordan@example.com"}}}},"Peer":{{{peers}}}}}"#)
+    }
+
+    #[test]
+    fn how_tailscale_stands() {
+        let of = |text: &str| read_tailscale(text).map(|t| (t.state, t.account.is_some(), t.phone));
+        assert_eq!(of(&status("Running", "")), Some(("on", true, Some("none"))));
+        assert_eq!(of(&status("NeedsLogin", "")), Some(("signed_out", false, None)));
+        assert_eq!(of(&status("Stopped", "")), Some(("off", false, None)));
+        assert_eq!(of("not json"), None);
+        let phone = |user: u32, online: bool| format!(r#""k{user}{online}":{{"UserID":{user},"OS":"iOS","Online":{online}}}"#);
+        assert_eq!(of(&status("Running", &phone(7, false))), Some(("on", true, Some("offline"))));
+        assert_eq!(of(&status("Running", &format!("{},{}", phone(7, false), phone(7, true)))), Some(("on", true, Some("online"))));
+        // Somebody else's, shared into this network, isn't the person's.
+        assert_eq!(of(&status("Running", &phone(8, true))), Some(("on", true, Some("none"))));
+    }
+
+    #[test]
+    fn where_tailscale_leads_here() {
+        let text = r#"{"TCP":{"443":{"HTTPS":true},"8449":{"HTTPS":true}},"Web":{"mac.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3773"}}},"mac.example.ts.net:8449":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:49731"}}}}}"#;
+        assert_eq!(read_served(text, 49731, true), [("mac.example.ts.net".to_owned(), 8449)]);
+        // One that serves something else beside it is linked to, and never taken away.
+        let shared = r#"{"TCP":{"8449":{"HTTPS":true}},"Web":{"mac.example.ts.net:8449":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:49731"},"/x":{"Proxy":"http://127.0.0.1:1"}}}}}"#;
+        assert_eq!((read_served(shared, 49731, false).len(), read_served(shared, 49731, true).len()), (1, 0));
+        assert!(read_served(text, 49732, false).is_empty() && read_served("{}", 49731, false).is_empty() && read_served("", 49731, false).is_empty());
+    }
+
+    /// The command takes a port away whoever's it is: only one that is surely ours alone.
+    #[test]
+    fn only_our_own_entry_may_go() {
+        let site = |name: &str, at: u16, to: u16| format!(r#""{name}:{at}":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{to}"}}}}}}"#);
+        let web = |sites: &[String]| format!(r#"{{"TCP":{{"443":{{"HTTPS":true}},"8449":{{"HTTPS":true}}}},"Web":{{{}}}}}"#, sites.join(","));
+        let plain = web(&[site("mac.example.ts.net", 8449, 49731)]).replace("HTTPS", "HTTP");
+        assert!(read_served(&plain, 49731, false).is_empty(), "not over https: no link says so");
+        let me = "mac.example.ts.net";
+        assert_eq!(may_go(&web(&[site(me, 443, 3773), site(me, 8449, 49731)]), 49731, me), [8449]);
+        assert!(may_go(&web(&[site("old.example.ts.net", 8449, 49731)]), 49731, me).is_empty(), "the Mac was renamed");
+        assert!(may_go(&web(&[site(me, 8449, 49731), site("old.example.ts.net", 8449, 3773)]), 49731, me).is_empty(), "another program has the port, too");
+        assert_eq!(own_name(r#"{"Self":{"DNSName":"mac.example.ts.net."}}"#).as_deref(), Some(me));
+        assert_eq!(own_name(r#"{"Self":{"DNSName":""}}"#), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn whether_the_lid_matters() {
+        assert_eq!(lid_sleeps("  \"AppleClamshellCausesSleep\" = Yes\n"), Some(true));
+        assert_eq!(lid_sleeps("  \"AppleClamshellCausesSleep\" = No\n"), Some(false));
+        assert_eq!(lid_sleeps(""), None);
+    }
 }

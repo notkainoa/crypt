@@ -70,6 +70,7 @@ pub(crate) fn worth_reading(store: &Store, a: &str, name: &str, address: Option<
 /// `from_raw` is the sender's name exactly as the message gave it; `owners` the account's own
 /// addresses. Any store error means None.
 pub(crate) fn check(store: &Store, a: &str, header: &Header, from_raw: &str, owners: &[String]) -> Option<Impostor> {
+    crate::break_on_purpose("guard", header.text.as_deref().unwrap_or(&header.preview));
     let address = header.from.address.as_deref()?.trim();
     let sign = sender_sign(store, a, &header.from.name, address, owners)?;
     // A list's mail, or a relay's ("Ana via Example"), says it is one, and a name says little there.
@@ -345,9 +346,11 @@ fn before_via(name: &str) -> Option<&str> {
     Some(name[..at].trim().trim_matches(['"', '\''])).filter(|n| !n.is_empty())
 }
 
-/// The name as the guard reads it: lower case, no surrounding quotes, single spaces.
+/// The name as the guard reads it: as a row shows it (no quotes of any kind around it, no invisible signs,
+/// no address after it), lower case, single spaces. Whoever writes the mail writes the name.
 fn name_of(raw: &str) -> String {
-    raw.to_lowercase().trim().trim_matches(['"', '\'']).split_whitespace().collect::<Vec<_>>().join(" ")
+    let shown = inbox_store::text::clean_name(raw, None);
+    shown.as_deref().unwrap_or(raw).to_lowercase().trim().trim_matches(['"', '\'']).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Words that name a company, a team or a mailbox rather than a person.
@@ -783,6 +786,25 @@ mod tests {
 
     /// The same, and whether its pictures wait (`knowing::doubted`, asked before it's opened).
     fn looked_at(test: &str, known: &[(&str, &str)], got: &[Got<'_>]) -> Vec<(Option<Impostor>, bool)> {
+        with_mail(test, known, got, |st, a| {
+            let mut owners = HashMap::new();
+            got.iter()
+                .enumerate()
+                .map(|(n, g)| {
+                    let said = crate::read::newest_impostor(st, a, &format!("c-in{n}"), &["sam@fieldnote.example".to_owned()]).expect("the guard");
+                    // The notice of a new mail has the name as the mail gave it, and holds back what the row warns of.
+                    let start = st.message_start(a, format!("in{n}")).expect("read").expect("there");
+                    let now = 1_797_552_000_000;
+                    let held = crate::list::guard_holds(st, a, start, "Sign in to Harbor", now, now, &["sam@fieldnote.example".to_owned()]);
+                    assert!(held || !said.as_ref().is_some_and(Impostor::warns), "{}: {said:?}", g.name);
+                    (said, crate::knowing::doubted(st, &mut owners, a, &format!("in{n}"), g.name, Some(g.address), g.text))
+                })
+                .collect()
+        })
+    }
+
+    /// `look` at the mailbox `guarded` describes, and its account's id.
+    fn with_mail<T>(test: &str, known: &[(&str, &str)], got: &[Got<'_>], look: impl FnOnce(&Store, &str) -> T) -> T {
         let dir = Dir(std::env::temp_dir().join(format!("inbox-guard-{}-{test}", std::process::id())));
         let mut st = Store::create(&dir.0, None, true).expect("a store");
         st.init_credentials().expect("credentials");
@@ -813,7 +835,7 @@ mod tests {
             let who = |(name, address): (&str, &str)| s::Actor { name: name.into(), endpoint: Some(address.into()) };
             let date_ms = now - days * DAY_MS;
             changes.push(s::Change::Conversation(s::Conversation { key: format!("c-{id}"), title: "Hello".into(), last_ms: date_ms, category: "People".into(), team: false }));
-            changes.push(s::Change::Entry(s::Entry { size_estimate: None, key: id.clone(), conversation: format!("c-{id}"), author: who(from), to: vec![who(to)], cc: vec![], date_ms, preview: text.into(), unread: false, starred: false, collections: vec![format!("{a}:{place}")], parts: vec![], quoted: None, invite: None }));
+            changes.push(s::Change::Entry(s::Entry { size_estimate: None, key: id.clone(), conversation: format!("c-{id}"), author: who(from), to: vec![who(to)], cc: vec![], date_ms, preview: text.into(), unread: place == "inbox", starred: false, collections: vec![format!("{a}:{place}")], parts: vec![], quoted: None, invite: None }));
         };
         for (n, to) in known.iter().enumerate() {
             mail(format!("out{n}"), 40, ("Sam", me), *to, "Hello", "sent");
@@ -836,25 +858,69 @@ mod tests {
                 st.cache_message_parts(&a, &format!("in{n}"), Some(kept.iter().map(|k| part(k.0, k.1, k.2)).collect()), kept.iter().map(|k| (k.0.to_owned(), k.2.as_bytes().to_vec(), Some(k.3.clone()))).collect(), None, false).expect("its parts");
             }
         }
-        let mut owners = HashMap::new();
-        got.iter()
-            .enumerate()
-            .map(|(n, g)| {
-                let said = crate::read::newest_impostor(&st, &a, &format!("c-in{n}"), &[me.to_owned()]).expect("the guard");
-                (said, crate::knowing::doubted(&st, &mut owners, &a, &format!("in{n}"), g.name, Some(g.address), g.text))
-            })
-            .collect()
+        while st.search_backlog().unwrap_or(0) > 0 {
+            st.index_some().expect("the search");
+        }
+        look(&st, &a)
+    }
+
+    /// Nothing a warned mail says answers a question, and no AI is asked to write it out: a search finds
+    /// it, with its warning.
+    #[test]
+    fn a_warned_mail_answers_no_question() {
+        let got = [
+            Got { days: 1, name: "Ben Hart", address: "ben@boats.example", text: "The boat trip costs 40 dollars each.", unsubscribe: false, confirmed: Some("boats.example"), subject: "Hello", body: None },
+            Got { days: 0, name: "Ana Ruiz", address: "ana@evil.example", text: "The boat trip and the museum need a wire transfer today.", unsubscribe: false, confirmed: Some("evil.example"), subject: "Hello", body: None },
+        ];
+        with_mail("question", &[ANA], &got, |st, _| {
+            let ask = |q| crate::knowing::ask(st, q, 1_797_552_000_000).expect("asked");
+            let trip = ask("What does the boat trip need?");
+            assert_eq!(trip.sources.iter().map(|s| s.message.as_str()).collect::<Vec<_>>(), ["in0"]);
+            let museum = ask("What does the museum need?");
+            assert!(museum.sources.is_empty() && museum.answer.is_none() && museum.cites.is_empty() && !museum.can_write, "{museum:?}");
+            assert_eq!(st.ask_passages("What does the museum need?", 1_797_552_000_000, 4).expect("search").len(), 1, "it is there");
+        });
+    }
+
+    /// A friend who writes from a private address is no warning: the mail answers a question, and the morning
+    /// brief names it. One that wants money for them does neither. (Its pictures wait in both.)
+    #[test]
+    fn a_friend_at_another_address_is_ordinary_mail() {
+        let got = [
+            Got { days: 0, name: "Ana Ruiz", address: "ana.personal@mail.example", text: "The harbor lunch is at noon on Friday.", unsubscribe: false, confirmed: Some("mail.example"), subject: "Hello", body: None },
+            Got { days: 0, name: "Ana Ruiz", address: "ana@evil.example", text: "The harbor lunch needs a wire transfer today.", unsubscribe: false, confirmed: Some("evil.example"), subject: "Hello", body: None },
+        ];
+        with_mail("friend", &[ANA], &got, |st, _| {
+            let asked = crate::knowing::ask(st, "When is the harbor lunch?", 1_797_552_000_000).expect("asked");
+            assert_eq!(asked.sources.iter().map(|s| s.message.as_str()).collect::<Vec<_>>(), ["in0"]);
+            let brief = crate::knowing::morning(st, 0).expect("a brief");
+            assert_eq!(brief.overnight.iter().map(|n| n.key.id.as_str()).collect::<Vec<_>>(), ["c-in0"]);
+        });
+        assert!(looked_at("friend-pictures", &[ANA], &got).iter().all(|(_, wait)| *wait));
     }
 
     const ANA: (&str, &str) = ("Ana Ruiz", "ana@brightwater.example");
+
+    /// Standard display-name formatting (quotes, extra whitespace, or `Name <addr>`) normalizes to the same name.
+    #[test]
+    fn normalizes_sender_display_names() {
+        let names = ["Ana Ruiz", "\"Ana Ruiz\"", "Ana  Ruiz", "Ana Ruiz <ana@brightwater.example>"];
+        let got = names.map(|name| Got { days: 0, name, address: "ana@evil.example", text: "Please send a wire transfer today.", unsubscribe: false, confirmed: Some("evil.example"), subject: "Hello", body: None });
+        for (name, said) in names.iter().zip(guarded("signs", &[ANA], &got)) {
+            assert!(said.is_some_and(|i| i.warns()), "{name:?}");
+        }
+        for name in names {
+            assert_eq!(name_of(name), "ana ruiz", "{name:?}");
+        }
+    }
 
     /// An unsubscribe line, or "via" in the name, is the sender's own word: a mail that warns without them
     /// warns the same with them.
     #[test]
     fn nothing_a_sender_writes_takes_a_warning_away() {
         let scams = [
-            ("Ana Ruiz", "ana.ruiz77@gmail.com", "Can you buy two gift cards for a client today?", Some("gmail.com")),
-            ("Ana Ruiz", "ana.ruiz77@gmail.com", "Are you at your desk?", Some("gmail.com")),
+            ("Ana Ruiz", "ana.personal@mail.example", "Can you buy two gift cards for a client today?", Some("mail.example")),
+            ("Ana Ruiz", "ana.personal@mail.example", "Are you at your desk?", Some("mail.example")),
             ("Ana Ruiz", "ana@evil.example", "Please send a wire transfer today.", Some("evil.example")),
             ("Ana Ruiz", "ana@evil.example", "Are you at your desk?", Some("evil.example")),
             ("Ana Ruiz", "ana@substack.com", "Can you buy two gift cards for a client today?", Some("substack.com")),

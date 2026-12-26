@@ -89,6 +89,15 @@ impl Basis {
     }
 }
 
+/// How a device came, written down with its session in one step.
+#[derive(Clone, Debug, Default)]
+struct Came {
+    /// By the window's code: its model, "" when it didn't say.
+    phone: Option<String>,
+    /// At this computer's own address.
+    here: bool,
+}
+
 /// One signed-in device: its sessions belong to it, so revoking it ends them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Device {
@@ -115,6 +124,12 @@ pub struct Device {
     /// It signed in by its key, paired by another Mac: only the others' list vouches for it here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_key: bool,
+    /// It was let in with a code the Mac's window showed (mesh::phones): its model, "" when it didn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    /// It signed in at this computer's own address: a program here (the app itself), not a phone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub here: bool,
     /// Digest of the installer link redeemed by this browser. A loopback cookie alone is insufficient.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) setup: Option<String>,
@@ -353,6 +368,20 @@ impl Auth {
         state.generation
     }
 
+    /// Whether the session that was just made is still the one here: not signed out since, nor made
+    /// anew by the device's key in between. `made`: when it was (Device::created_ms); None: any that
+    /// wasn't made by the key alone.
+    pub fn still_signed_in(&self, id: &str, made: Option<u64>) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.file.devices.iter().any(|d| d.id == id && !d.by_key && made.is_none_or(|at| d.created_ms == at))
+    }
+
+    /// Whether a device signed in at this computer's own address, and so is let in at that alone.
+    pub fn is_here(&self, id: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.file.devices.iter().any(|d| d.id == id && d.here)
+    }
+
     /// How a device's session was made.
     pub fn kind(&self, id: &str) -> Option<SessionKind> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -378,17 +407,24 @@ impl Auth {
     /// whose sessions are over go, and then the least recently seen, with those it paired: never the one
     /// that asks, or one it was paired through, so no session outlives the one it came from; and for a
     /// device that may sign out itself alone, only one it paired, or its code makes no session.
-    pub fn issue(&self, device_name: &str, kind: SessionKind, basis: &Basis) -> io::Result<Option<Session>> {
-        self.issue_as(device_name, kind, basis, None)
+    /// `here`: it signs in at this computer's own address, and is let in at that alone.
+    pub fn issue(&self, device_name: &str, kind: SessionKind, basis: &Basis, here: bool) -> io::Result<Option<Session>> {
+        self.issue_as(device_name, kind, basis, None, Came { phone: None, here })
     }
 
     /// As `issue`, for a device that pairs with its key: under the id its key derives, in place of
     /// whatever record of that key was here (one that came by its key, or an earlier pairing).
-    pub fn issue_keyed(&self, id: &DeviceId, key: &str, device_name: &str, kind: SessionKind, basis: &Basis) -> io::Result<Option<Session>> {
-        self.issue_as(device_name, kind, basis, Some((id, key)))
+    pub fn issue_keyed(&self, id: &DeviceId, key: &str, device_name: &str, kind: SessionKind, basis: &Basis, here: bool) -> io::Result<Option<Session>> {
+        self.issue_as(device_name, kind, basis, Some((id, key)), Came { phone: None, here })
     }
 
-    fn issue_as(&self, device_name: &str, kind: SessionKind, basis: &Basis, keyed: Option<(&DeviceId, &str)>) -> io::Result<Option<Session>> {
+    /// The same for a phone let in by the window's code, which is written down as one in the same step:
+    /// whoever signs all of them out meanwhile finds it. `model`: "" when it didn't say.
+    pub fn issue_phone(&self, id: &DeviceId, key: &str, name: &str, model: String, basis: &Basis) -> io::Result<Option<Session>> {
+        self.issue_as(name, SessionKind::Token, basis, Some((id, key)), Came { phone: Some(model), here: false })
+    }
+
+    fn issue_as(&self, device_name: &str, kind: SessionKind, basis: &Basis, keyed: Option<(&DeviceId, &str)>, came: Came) -> io::Result<Option<Session>> {
         let now = now_ms();
         let mut expires_s = now / 1000 + kind.seconds();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -425,7 +461,7 @@ impl Auth {
             Some((id, key)) => (id.clone(), Some(key.to_owned())),
             None => (random_hex(&self.rng)?, None),
         };
-        let device = Device { id, name: clean_name(device_name), created_ms: now, seen_ms: now, expires_s, kind, by: basis.by.clone(), key, password: basis.password, by_key: false, setup: basis.setup.clone().filter(|_| kind != SessionKind::Token) };
+        let device = Device { id, name: clean_name(device_name), created_ms: now, seen_ms: now, expires_s, kind, by: basis.by.clone(), key, password: basis.password, by_key: false, phone: came.phone, here: came.here, setup: basis.setup.clone().filter(|_| kind != SessionKind::Token) };
         let signed = format!("{}.{expires_s}", device.id);
         let token = format!("{signed}.{}", sign(&session_key(&file), &signed));
         file.devices.push(device.clone());
@@ -459,9 +495,10 @@ impl Auth {
         let expires_s = device.expires_s;
         let signed = format!("{}.{expires_s}", device.id);
         let token = format!("{signed}.{}", sign(&session_key(&file), &signed));
-        self.save(&file)?;
+        // In force whether or not it can be written, as a sign-out is: the key is in the list already, and
+        // the device must not be here under two names.
         state.file = file;
-        state.unsaved = false;
+        let _tried_later = self.keep(&mut state);
         Ok(Some(Session { token, device, expires_s, gone: Vec::new() }))
     }
 
@@ -500,7 +537,7 @@ impl Auth {
                 if file.devices.len() >= DEVICES {
                     return Ok(None);
                 }
-                let made = Device { id: device.clone(), name: clean_name(name), created_ms: now, seen_ms: now, expires_s, kind: SessionKind::Token, by: None, key: Some(key.to_owned()), password: false, by_key: true, setup: None };
+                let made = Device { id: device.clone(), name: clean_name(name), created_ms: now, seen_ms: now, expires_s, kind: SessionKind::Token, by: None, key: Some(key.to_owned()), password: false, by_key: true, phone: None, here: false, setup: None };
                 file.devices.push(made.clone());
                 made
             }
@@ -547,6 +584,18 @@ impl Auth {
             let _ignored = self.save(&state.file).map(|()| state.unsaved = false);
         }
         Some(id.to_owned())
+    }
+
+    /// Says that a device signed in at this computer's own address. Best effort: it only says what it is.
+    pub fn set_here(&self, id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(device) = state.file.devices.iter_mut().find(|d| d.id == id) {
+            if device.here {
+                return;
+            }
+            device.here = true;
+        }
+        let _tried_later = self.keep(&mut state);
     }
 
     /// Writes what is in force and couldn't be written before (a full disk).

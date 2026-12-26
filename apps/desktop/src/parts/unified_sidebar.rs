@@ -1835,7 +1835,9 @@ fn citations_strip<S: UnifiedHost>(k: &Kit, mail: &Mail, key_prefix: &str, citat
                     .color(i.faint)
                     .a11y_hidden()
             }));
-        let line2 = (!subtitle.is_empty()).then(|| {
+        // One with a warning says it where its subject stood, as its row does.
+        let subtitle = summary_opt.and_then(|s| s.warning.as_ref()).map_or(subtitle, |w| format!("Warning: {w}"));
+        let line2 = summary_opt.and_then(|s| crate::parts::impostor::on_row(k, s)).or_else(|| (!subtitle.is_empty()).then(|| {
             text(subtitle.clone())
                 .font(ty::META)
                 .color(i.muted)
@@ -1843,7 +1845,7 @@ fn citations_strip<S: UnifiedHost>(k: &Kit, mail: &Mail, key_prefix: &str, citat
                 .w_full()
                 .min_w(0.0)
                 .a11y_hidden()
-        });
+        }));
         let r = row()
             .key(format!("{key_prefix}-cite-{}", cite.index))
             .role("button")

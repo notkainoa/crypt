@@ -132,6 +132,12 @@ async fn outer(State(served): State<Arc<Served>>, mut request: Request, next: Ne
     if !served.guard.credential_transport(&host, request.headers()) {
         return answered(error(StatusCode::FORBIDDEN, "Remote access requires HTTPS on an allowed host."));
     }
+    // The password with every request is a device nobody was asked about and no list shows: from
+    // elsewhere it signs a device out, and nothing more. (Signing in with it asks the person.)
+    let signs_out = *request.method() == Method::DELETE && request.uri().path().starts_with("/api/devices/");
+    if !matches!(host, Host::Loopback(_)) && !signs_out && basic(request.headers()) {
+        return answered(error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
     if over_limit(request.method(), request.uri().path(), request.headers()) {
         return answered(empty(StatusCode::PAYLOAD_TOO_LARGE));
     }
@@ -141,6 +147,35 @@ async fn outer(State(served): State<Arc<Served>>, mut request: Request, next: Ne
         Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
     };
     answered(response)
+}
+
+/// Whether any Authorization header is the password's kind.
+fn basic(headers: &HeaderMap) -> bool {
+    headers.get_all(header::AUTHORIZATION).iter().any(|v| v.as_bytes().get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"basic")))
+}
+
+/// A new device is in: the page that shows the phones hears of one from elsewhere.
+fn came(served: &Served, at: &Arrival, device: &str) {
+    if !matches!(at.host, Host::Loopback(_)) {
+        served.mesh.phones.came(device);
+    }
+}
+
+/// The person's yes, on this Mac, for a device that signs in from elsewhere: every new one needs it,
+/// however it came. This computer's own programs need none: they could say yes themselves.
+#[allow(clippy::result_large_err, reason = "a refusal is one built response, not a stored error")]
+async fn person_says(served: &Served, at: &Arrival, name: &str, basis: &auth::Basis, password: bool) -> Result<(), Response> {
+    use mesh::phones::Person;
+    if matches!(at.host, Host::Loopback(_)) {
+        return Ok(());
+    }
+    match served.mesh.phones.ask_person(name, basis, password).await {
+        Person::Yes => Ok(()),
+        Person::No => Err(error_words(StatusCode::FORBIDDEN, "refused", &inbox_api::connect::said(inbox_api::connect::REFUSED, name))),
+        Person::Nothing => Err(error_words(StatusCode::FORBIDDEN, "unanswered", inbox_api::connect::RAN_OUT)),
+        Person::Busy => Err(error_words(StatusCode::CONFLICT, "busy", inbox_api::connect::BUSY)),
+        Person::Rests => Err(error_words(StatusCode::TOO_MANY_REQUESTS, "later", inbox_api::connect::LATER)),
+    }
 }
 
 /// Where a request arrived: the name it came for, and its connection's place.
@@ -257,6 +292,16 @@ pub(crate) fn error(status: StatusCode, word: &'static str) -> Response {
     json(status, &Error { error: word })
 }
 
+/// The same with a finished sentence for the person: a client shows it as it is.
+pub(crate) fn error_words(status: StatusCode, word: &'static str, words: &str) -> Response {
+    #[derive(Serialize)]
+    struct Error<'a> {
+        error: &'static str,
+        words: &'a str,
+    }
+    json(status, &Error { error: word, words })
+}
+
 /// A JSON answer. Serialising this service's own types cannot fail in practice; a failure is a
 /// 500 rather than a panic.
 pub(crate) fn json<T: Serialize>(status: StatusCode, value: &T) -> Response {
@@ -314,6 +359,12 @@ fn large(headers: &HeaderMap) -> Result<Option<tokio::sync::SemaphorePermit<'sta
 pub struct Streams(Mutex<(u64, BTreeMap<u64, Standing>)>);
 
 impl Streams {
+    /// The devices with one open now.
+    pub(crate) fn devices(&self) -> std::collections::BTreeSet<String> {
+        let open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        open.1.values().filter_map(|s| if let Principal::Device(id) = s.principal() { Some(id.clone()) } else { None }).collect()
+    }
+
     /// A place among them, or None when there is none for this client. One whose device was signed
     /// out since takes none: it is about to end.
     fn take(self: &Arc<Streams>, guard: &Guard, standing: &Standing) -> Option<Slot> {
@@ -413,9 +464,8 @@ struct PairAnswer {
     expires_in: u64,
 }
 
-/// A one-use code another device signs in with, linked at this service's addresses. Not for a
-/// browser's session on loopback, whose cookie another program here can be sent: it lasts a day, and
-/// must not become one that lasts longer, elsewhere.
+/// A one-use code another device signs in with, linked at this service's addresses: made by this
+/// computer's own programs, never for a device that is signed in.
 async fn pair(State(served): State<Arc<Served>>, method: Method, headers: HeaderMap, Extension(at): Extension<Arrival>, uri: Uri) -> Response {
     // Before the asker is checked: a code asked for as its device is signed out rests on it.
     let setup = uri.query() == Some("setup=1");
@@ -423,11 +473,8 @@ async fn pair(State(served): State<Arc<Served>>, method: Method, headers: Header
     let basis = match allow(&served, &method, &headers, &at).await {
         Ok(Principal::Local) if setup => now,
         Ok(_) if setup => return empty(StatusCode::FORBIDDEN),
-        Ok(Principal::Device(id)) => match served.auth.kind(&id) {
-            Some(SessionKind::RemoteCookie | SessionKind::Token) => now.asked_by(id),
-            Some(SessionKind::LoopbackCookie) => return error(StatusCode::FORBIDDEN, "A page opened on this computer can't add a device: use Aplos Mail's window."),
-            None => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
-        },
+        // No device lets another in: a stolen phone would, and what it let in stayed.
+        Ok(Principal::Device(_)) => return error(StatusCode::FORBIDDEN, "A device is added in Aplos Mail on the Mac."),
         Ok(Principal::Local | Principal::Password) => now,
         // No credential a request carries is one.
         Ok(Principal::Peer(_)) => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
@@ -441,7 +488,10 @@ async fn pair(State(served): State<Arc<Served>>, method: Method, headers: Header
         _ => None,
     };
     let path = format!("/auth/connect/{}", code.code);
-    let urls = crate::pairing::urls(served.port, tunnel.as_deref(), &served.auth.allowed_hosts(), &code.code);
+    // Asked only where a link would need it.
+    let hosts = served.auth.allowed_hosts();
+    let led = if hosts.iter().any(|h| h.ends_with(".ts.net")) { served.mesh.served_at(served.port).await } else { vec![] };
+    let urls = crate::pairing::urls(served.port, tunnel.as_deref(), &crate::pairing::reachable(hosts, &led), &code.code);
     json(StatusCode::OK, &PairAnswer { code: code.code, path, urls, expires_in: code.expires_in })
 }
 
@@ -608,6 +658,7 @@ async fn password_set(State(served): State<Arc<Served>>, method: Method, headers
     }
     let made = served.auth.new_password();
     served.pairing.clear();
+    served.mesh.phones.new_password();
     served.mesh.own_devices_gone();
     match made {
         Ok(password) => json(StatusCode::OK, &PasswordSet { password }),
@@ -1072,9 +1123,13 @@ async fn login_post(State(served): State<Arc<Served>>, headers: HeaderMap, Exten
         return refused();
     };
     let name = if login.device.is_empty() { browser_name(user_agent(&headers)) } else { login.device };
-    match served.auth.issue(&name, session_kind(&headers, &at.host), &basis) {
+    if let Err(response) = person_says(&served, &at, &name, &basis, true).await {
+        return response;
+    }
+    match served.auth.issue(&name, session_kind(&headers, &at.host), &basis, matches!(at.host, Host::Loopback(_))) {
         Ok(Some(session)) => {
             served.mesh.devices_gone(&session.gone);
+            came(&served, &at, &session.device.id);
             signed_in(&served, &headers, &at, &session)
         }
         // The password changed meanwhile.
@@ -1213,6 +1268,19 @@ async fn connect_post(
         Some(Some(_)) if session_kind(&headers, &at.host) != SessionKind::Token => return empty(StatusCode::BAD_REQUEST),
         key => key.flatten(),
     };
+    let here = matches!(at.host, Host::Loopback(_));
+    // A key goes into the list this person's Macs share, and signs in at all of them. At this computer's
+    // own address only a program that shows the service's secret gives one: the app, for reading through
+    // a linked Mac. Anything else there, a plain forward from elsewhere too, gets a session without: good
+    // at this address alone. A wrong secret is refused before the code is spent.
+    let key = match key {
+        Some(key) if here && headers.contains_key(header::AUTHORIZATION) => match served.guard.principal(&Method::POST, &headers, &at.host, false).await {
+            Ok(Principal::Local) => Some(key),
+            Ok(_) | Err(_) => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
+        },
+        Some(_) if here => None,
+        key => key,
+    };
     // It holds that key: it signed this Mac's id, the code and the Host it came to. Before the code is
     // spent, so a key that isn't the sender's spends nothing.
     if let Some(key) = &key {
@@ -1229,15 +1297,25 @@ async fn connect_post(
         *response.status_mut() = StatusCode::GONE;
         response
     };
+    let name = if device.is_empty() { browser_name(user_agent(&headers)) } else { device };
+    // Another is being asked about: said before this code is spent, which is good for the next try.
+    if !matches!(at.host, Host::Loopback(_)) && served.pairing.known(&code, Instant::now()) && served.mesh.phones.busy() {
+        return error_words(StatusCode::CONFLICT, "busy", inbox_api::connect::BUSY);
+    }
+    // Spent before anybody is asked: whoever hangs up, or hears a no, has no second try with it.
     let Some(basis) = served.pairing.redeem(&code, Instant::now()) else {
         return gone();
     };
-    let name = if device.is_empty() { browser_name(user_agent(&headers)) } else { device };
+    if let Err(response) = person_says(&served, &at, &name, &basis, false).await {
+        return response;
+    }
     let kind = session_kind(&headers, &at.host);
     // One with a key is the device of that key: the id it derives, here and on every Mac.
+    // (Another Mac's phone may have connected here, too: its key is in the list already.)
+    let before = key.as_ref().is_some_and(|key| served.mesh.device(&inbox_mesh::device_id(key)).is_some());
     let issued = match &key {
-        Some(key) => served.auth.issue_keyed(&inbox_mesh::device_id(key), &key.text(), &name, kind, &basis),
-        None => served.auth.issue(&name, kind, &basis),
+        Some(key) => served.auth.issue_keyed(&inbox_mesh::device_id(key), &key.text(), &name, kind, &basis, here),
+        None => served.auth.issue(&name, kind, &basis, here),
     };
     match issued {
         Ok(Some(session)) => {
@@ -1245,7 +1323,11 @@ async fn connect_post(
             // Best effort: one whose key can't be taken is signed in here all the same.
             if let Some(key) = key {
                 let _here_alone = served.mesh.add_device(&session.device.name, key);
+                if !served.mesh.still_there(&served, &session.device.id, Some(session.device.created_ms), before) {
+                    return gone();
+                }
             }
+            came(&served, &at, &session.device.id);
             let mut response = signed_in(&served, &headers, &at, &session);
             if session.device.setup.is_some() && let Ok(url) = HeaderValue::from_str(&format!("/auth/setup/{code}")) {
                 response.headers_mut().insert(header::LOCATION, url);

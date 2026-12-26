@@ -1,5 +1,7 @@
 //! "Are these yours too?" as the last step of adding an account: the app and its engine as they are, with
-//! a made-up mail server (inbox-engine's), and no window.
+//! a made-up mail server (inbox-engine's), and no window. They wait for what comes, not for a time: many
+//! run at once on a busy computer (`Accounts::patience`). Only the two about a server that is too slow keep
+//! the app's own time, from the moment it looks for the lines.
 
 use super::*;
 use rune::{Env, Runtime};
@@ -9,6 +11,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command as Program, Stdio};
 
 const USER: &str = "bea@mail.test";
 const ALIAS: &str = "bea@fieldnote.example";
+/// Longer than anything here takes, or else it hangs.
+const LONG: Duration = Duration::from_secs(120);
 
 struct Server {
     child: Child,
@@ -73,6 +77,7 @@ fn opened(server: &Server, profile: &str) -> App {
     let mut app = App::new(Saved::default(), Store::memory(), Profile { path: server.folder.join(profile), fixture: true, disposable: true }, true, Instant::now());
     // (The first minutes' coach goes first, and needs a window.)
     app.coached = true;
+    app.accounts.patience = LONG;
     app.settle(Duration::from_secs(20));
     app
 }
@@ -102,7 +107,7 @@ fn fill_in(app: &mut App, server: &Server) {
     app.accounts.form.status = Status::Testing;
 }
 /// The app goes on by itself until `done`.
-fn until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) -> Duration {
+fn until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
     let began = Instant::now();
     // When its lines were asked for, and how long that was waited for.
     let (mut looked, mut waited) = (None, None);
@@ -111,13 +116,12 @@ fn until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) -> Duration {
         if waited.is_none() && app.accounts.asking.is_none() {
             waited = looked.map(|at| at.elapsed());
         }
-        assert!(began.elapsed() < Duration::from_secs(40), "{what} (its lines were waited for {waited:?}): {:?}, asking {:?}, asked {:?}, found {:?}, note {:?}", app.accounts.form.status, app.accounts.asking, app.accounts.asked, app.accounts.found, app.accounts.note);
+        assert!(began.elapsed() < LONG, "{what} (its lines were waited for {waited:?}): {:?}, asking {:?}, asked {:?}, found {:?}, note {:?}", app.accounts.form.status, app.accounts.asking, app.accounts.asked, app.accounts.found, app.accounts.note);
         app.settle(Duration::from_millis(20));
         app.added_tick();
         app.addresses_tick();
         std::thread::sleep(Duration::from_millis(2));
     }
-    began.elapsed()
 }
 fn asks(app: &App) -> bool {
     app.accounts.asking.as_ref().is_some_and(|a| a.shown)
@@ -216,8 +220,9 @@ fn a_slow_server_is_asked_about_later_until_it_is_answered() {
     server.ask(json!({"do": "hold", "asked": "LIST-ID", "in": "Sent"}));
     let mut app = adding(&server);
     until(&mut app, "looking", |app| app.accounts.asking.is_some());
-    let waited = until(&mut app, "goes on", |app| app.accounts.asking.is_none());
-    assert!(waited < crate::accounts::ASK_GIVEN_UP + Duration::from_secs(1), "{waited:?}");
+    // From here with the app's own time. The server never lets go of the lines, so it is the app that goes on.
+    app.accounts.patience = Duration::ZERO;
+    until(&mut app, "goes on", |app| app.accounts.asking.is_none());
     assert!(!sheet(&app));
     until(&mut app, "asked later", |app| app.accounts.note.is_some());
     assert!(app.accounts.asked.is_empty());
@@ -281,26 +286,17 @@ impl FirstRun {
         let began = Instant::now();
         while !done(&self.rt.state) {
             let s = &self.rt.state;
-            assert!(began.elapsed() < Duration::from_secs(40), "{what}: {:?}, page {:?} {:?}, asking {:?}", s.accounts.form.status, s.onboard.shown, s.onboard.stage, s.accounts.asking);
+            assert!(began.elapsed() < LONG, "{what}: {:?}, page {:?} {:?}, asking {:?}", s.accounts.form.status, s.onboard.shown, s.onboard.stage, s.accounts.asking);
             self.frame();
         }
     }
-    /// Asked, on the page. False: the computer was too busy for the lines to be read within the time an
-    /// account waits for them, and it went on without, as it should.
-    fn asked_in_time(&mut self) -> bool {
-        let looked = std::cell::Cell::new(None);
+    /// Asked, on the page.
+    fn until_asked(&mut self) {
         self.until("asked", |app| {
-            looked.set(looked.get().or(app.accounts.asking.as_ref().map(|a| a.since)));
-            asks(app) || app.onboard.setup.is_some()
+            assert!(app.onboard.setup.is_none(), "the setup came without the question: can send {:?}", app.mail.directory().accounts.first().map(|a| a.rights.can_send));
+            asks(app)
         });
-        let s = &self.rt.state;
-        if asks(s) && s.onboard.shown {
-            return true;
-        }
-        let waited = looked.get().map(|at| at.elapsed());
-        assert!(waited.is_some_and(|w| w >= crate::accounts::ASK_WITHIN), "the setup came without the question: looked for {waited:?}, can send {:?}", s.mail.directory().accounts.first().map(|a| a.rights.can_send));
-        eprintln!("SKIPPED: the lines took {waited:?}");
-        false
+        assert!(self.rt.state.onboard.shown);
     }
     fn at(&self, key: &str) -> Vec<(f32, f32)> {
         self.rt.elements().into_iter().filter(|e| !e.exiting && e.key.as_deref() == Some(key)).map(|e| (e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0)).collect()
@@ -314,9 +310,7 @@ fn the_first_run_asks_on_its_own_page() {
     server.sent_from(ALIAS, 2);
     let mut run = FirstRun::new(&server);
     // The page never gives way to the inbox before that.
-    if !run.asked_in_time() {
-        return;
-    }
+    run.until_asked();
     for _ in 0..5 {
         run.frame();
     }
@@ -339,9 +333,7 @@ fn the_first_runs_page_stays_when_everything_comes_at_once() {
     server.sent_from(ALIAS, 2);
     let mut run = FirstRun::new(&server);
     until(&mut run.rt.state, "set up, with no frame drawn", |app| app.accounts.asking.is_some() && app.accounts.added.is_none());
-    if !run.asked_in_time() {
-        return;
-    }
+    run.until_asked();
     // (The page's parts come in one after another.)
     for _ in 0..50 {
         run.frame();
@@ -359,6 +351,8 @@ fn the_first_run_goes_on_without_an_answer() {
     server.ask(json!({"do": "hold", "asked": "LIST-ID", "in": "Sent"}));
     let mut run = FirstRun::new(&server);
     run.until("looking", |app| app.accounts.asking.is_some());
+    // From here with the app's own time.
+    run.rt.state.accounts.patience = Duration::ZERO;
     run.frame();
     let due = run.rt.wake_deadline().expect("it wakes by itself");
     assert!(due <= run.now + crate::accounts::ASK_GIVEN_UP.as_secs_f64() + 0.1, "{due}");
@@ -507,9 +501,14 @@ fn an_account_that_is_only_listed_begins_no_setup() {
     let mut app = restarted(app, None);
     (app.onboard.expected, app.onboard.shown) = (true, true);
     let mut run = FirstRun { rt: Runtime::new(app, crate::shell::view, (1180.0, 760.0), Env::new(true, 1.0)), now: 0.0 };
+    let none = |app: &App| assert!(app.onboard.setup.is_none(), "a setup for an account that was here");
+    run.until("the inbox", |app| {
+        none(app);
+        app.mail.directory().own() && !app.onboard.shown
+    });
     for _ in 0..80 {
         run.frame();
-        assert!(run.rt.state.onboard.setup.is_none(), "a setup for an account that was here");
+        none(&run.rt.state);
     }
     let s = &run.rt.state;
     assert!(s.mail.directory().own(), "the account is listed: ready {}, {:?}", s.mail.directory().ready, s.mail.directory().accounts.iter().map(|a| (&a.info.id, &a.info.kind)).collect::<Vec<_>>());

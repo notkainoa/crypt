@@ -702,6 +702,15 @@ impl Store {
         Ok(self.db.execute("UPDATE thread_triage SET state='stale',updated_ms=?1 WHERE state='seeded' AND model IS NULL AND prompt_injection=0", params![now_ms])?)
     }
 
+    /// What stands where it does for this reason (`why`) is due as mail sorted by older rules is
+    /// (`outdated_triage_targets`), and is written anew even where nothing changes. Answers how many.
+    pub fn sort_again_what(&self, why: &str) -> Result<usize> {
+        if !self.has_table("thread_triage")? {
+            return Ok(0);
+        }
+        Ok(self.db.execute("UPDATE thread_triage SET prompt_version=0,content_hash='' WHERE why=?1 AND model IS NULL", params![why])?)
+    }
+
     /// When a new non-me message arrives on a conversation currently in `HomeSection::WaitingOn`,
     /// transition it out of `WaitingOn` into `HomeSection::NeedsYou`, clear `awaiting_reply` and
     /// `waiting_overdue`, and mark it `Stale` for fresh triage. Answers whether anything changed.

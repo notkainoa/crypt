@@ -12,6 +12,7 @@ pub mod inbox;
 pub mod keybindings;
 pub mod know_text;
 pub mod list;
+pub mod login_code;
 pub mod mailbox;
 pub mod model;
 pub mod promise;
@@ -28,6 +29,7 @@ pub mod themes;
 pub mod time;
 pub mod views;
 
+pub use inbox_domain::caught;
 pub use commands::{COMMAND_MENU, Command, Group, Hotkey, Key};
 pub use keybindings::{KeybindingsConfig, KeymapPreset};
 pub use html_text::html_to_text;

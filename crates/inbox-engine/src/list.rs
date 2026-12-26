@@ -174,18 +174,31 @@ fn names_code(s: &str) -> bool {
             w == "otp" || w.ends_with("code") || w.ends_with("codes") || w.contains("password")
         })
 }
+/// The person's own addresses in a row's account.
+fn own_of(c: &Card, owners: &Owners) -> Vec<String> {
+    owners.get(&c.account).map(|o| o.iter().cloned().collect()).unwrap_or_default()
+}
 /// The impostor guard's verdict on a row, as the reader has it (read.rs), its stored text
 /// included, so the list and the reader agree; a store error fails the list as any other read
 /// does. Any row can carry a warning, so the sender alone is looked at first, and the message read
 /// only for the few it says something about. A sign too weak to warn with (`Impostor::warns`) is
 /// kept to the rows that could show a sign-in code, which it still keeps from being offered.
 fn impostor_of(st: &Store, c: &Card, now_ms: i64, owners: &Owners) -> Result<Option<Impostor>, Fault> {
-    let own: Vec<String> = owners.get(&c.account).map(|o| o.iter().cloned().collect()).unwrap_or_default();
-    let code = CODE_FRESH.contains(&now_ms.saturating_sub(c.date)) && (says_code(&c.subject) || says_code(&c.preview));
+    let own = own_of(c, owners);
+    let code = could_show_a_code(&c.subject, &c.preview, c.date, now_ms);
     if !code && !crate::impostor::worth_reading(st, &c.account, &c.sender, c.sender_address.as_deref(), &own) {
         return Ok(None);
     }
     Ok(crate::read::newest_impostor(st, &c.account, &c.id, &own)?.filter(|i| code || i.warns()))
+}
+fn could_show_a_code(subject: &str, preview: &str, date_ms: i64, now_ms: i64) -> bool {
+    CODE_FRESH.contains(&now_ms.saturating_sub(date_ms)) && (says_code(subject) || says_code(preview))
+}
+/// `impostor_of` for one message that just came, whatever its conversation's newest is: whether nothing of a
+/// sign-in in it may be offered.
+pub(crate) fn guard_holds(st: &Store, a: &str, m: inbox_store::projection::NewestMessage, subject: &str, date_ms: i64, now_ms: i64, own: &[String]) -> bool {
+    let code = could_show_a_code(subject, &m.preview, date_ms, now_ms);
+    (code || crate::impostor::worth_reading(st, a, &m.from.name, m.from.address.as_deref(), own)) && crate::read::impostor_in(st, a, m, own).is_some_and(|i| code || i.warns())
 }
 /// The age range a row's newest message is read for a sign-in in: up to the longest a sign-in
 /// counts (an hour), and a few minutes ahead (a sender's clock).
@@ -195,17 +208,42 @@ const SIGNIN_FRESH: Range<i64> = -inbox_core::signin::AHEAD_MS..inbox_core::sign
 pub(crate) fn may_hold_a_code(subject: &str, preview: &str, date_ms: i64, now_ms: i64) -> bool {
     SIGNIN_FRESH.contains(&(now_ms - date_ms)) && (says_code(subject) || says_code(preview) || inbox_core::signin::intent(subject, preview))
 }
+/// Whether a row is read for a sign-in at all: for its own code and link, or for a card's code.
+fn may_sign_in(c: &Card, now_ms: i64) -> bool {
+    may_hold_a_code(&c.subject, &c.preview, c.date, now_ms) || SIGNIN_FRESH.contains(&(now_ms - c.date)) && inbox_core::login_code::may_hold(&c.subject, &c.preview)
+}
 /// What a row's newest message holds of a sign-in beyond the row's own words (its link, when it
-/// stops working): read only while it's fresh and its subject or preview says sign in, and never
-/// for mail the impostor guard flags. None for every other row.
-fn signin_of(st: &Store, c: &Card, now_ms: i64, flagged: bool) -> Result<Option<SignInFacts>, Fault> {
-    if flagged || !may_hold_a_code(&c.subject, &c.preview, c.date, now_ms) {
+/// stops working, its codes): read only while it's fresh and its subject or preview says sign in or
+/// speaks of a code, and never for mail the impostor guard flags. None for every other row.
+///
+/// A code found here takes no sign of an impostor at all, the weak ones too: `impostor_of` drops those
+/// on a row whose own words don't say "code", and a look-alike domain can prove itself.
+fn signin_of(st: &Store, c: &Card, now_ms: i64, flagged: bool, owners: &Owners) -> Result<Option<SignInFacts>, Fault> {
+    if flagged || !may_sign_in(c, now_ms) {
         return Ok(None);
     }
-    let signs_in = inbox_core::signin::intent(&c.subject, &c.preview);
-    let facts = crate::read::newest_signin(st, &c.account, &c.id, &c.subject, &inbox_store::text::preview(&c.preview, 300), c.date)?;
-    // "Your code is 4417", in a mail that doesn't speak of signing in: its code alone.
-    Ok(facts.and_then(|f| if signs_in { Some(f) } else { f.code_to_copy.map(|code| SignInFacts { code_to_copy: Some(code), ..SignInFacts::default() }) }))
+    let Some(mut facts) = crate::read::newest_signin(st, &c.account, &c.id, &c.subject, &inbox_store::text::preview(&c.preview, 300), c.date)? else { return Ok(None) };
+    if facts.held_back {
+        return Ok(Some(facts));
+    }
+    if facts.code.is_some() || facts.code_to_copy.is_some() {
+        let guard = || crate::read::newest_impostor(st, &c.account, &c.id, &own_of(c, owners));
+        match inbox_core::caught::once(|| ("code", &c.account, &c.id, c.date, crate::read::seen_newest(st, &c.account, &c.id)), guard) {
+            None => return Ok(Some(SignInFacts { held_back: true, ..SignInFacts::default() })),
+            Some(said) => if said?.is_some() {
+                (facts.code, facts.code_to_copy) = (None, None);
+            },
+        }
+    }
+    // "Your code is 4417", or "valid for 10 minutes" from a shop, in a mail that doesn't speak of signing
+    // in: its code or nothing.
+    if !inbox_core::signin::intent(&c.subject, &c.preview) {
+        if facts.code.is_none() && facts.code_to_copy.is_none() {
+            return Ok(None);
+        }
+        facts = SignInFacts { expires: facts.expires.filter(|_| facts.code.is_some()), code: facts.code, code_to_copy: facts.code_to_copy, ..SignInFacts::default() };
+    }
+    Ok((facts != SignInFacts::default()).then_some(facts))
 }
 fn summary(st: &Store, c: Card, now_ms: i64, fresh: bool, a: p::Addresses, owners: &Owners) -> Result<Summary, Fault> {
     summary_in(st, c, now_ms, fresh, a, owners, false)
@@ -288,14 +326,19 @@ fn summary_in(st: &Store, mut c: Card, now_ms: i64, fresh: bool, a: p::Addresses
         .join(", ");
     c.sender = text::best_name(&c.sender, c.sender_address.as_deref());
     c.preview = text::preview(&c.preview, 300);
-    let impostor = impostor_of(st, &c, now_ms, owners)?;
+    // Where the guard can't read it, it warns of nothing, and nothing of a sign-in is offered.
+    let guard = inbox_core::caught::once(|| ("guard", &c.account, &c.id, &c.subject, &c.preview, c.date, crate::read::seen_newest(st, &c.account, &c.id)), || impostor_of(st, &c, now_ms, owners));
+    let unread = guard.is_none() && inbox_core::caught::caught(|| may_sign_in(&c, now_ms)).unwrap_or(true);
+    let impostor = guard.unwrap_or(Ok(None))?;
     let mut triage = a.triage;
     let borrowed = triage.as_mut().and_then(|t| crate::impostor::pay_on_row(st, &c.account, &c.id, &mut t.row_actions));
     if let Some(t) = triage.as_mut() {
         crate::impostor::rsvp_on_row(st, &c.account, &c.id, &mut t.row_actions, now_ms, false);
     }
     let warning = impostor.as_ref().and_then(|i| i.warning(&lead)).or(borrowed);
-    let signin = signin_of(st, &c, now_ms, impostor.is_some())?;
+    let held_back = || Ok(Some(SignInFacts { held_back: true, ..SignInFacts::default() }));
+    let read = || signin_of(st, &c, now_ms, impostor.is_some(), owners);
+    let signin = if unread { held_back() } else { inbox_core::caught::once(|| ("sign-in", &c.account, &c.id, &c.subject, &c.preview, c.date), read).unwrap_or_else(held_back) }?;
     let pinned = st.is_pinned(&c.account, &c.id)?;
     let watched = st.is_watched(&c.account, &c.id)?;
     Ok(Summary {
@@ -475,7 +518,9 @@ fn folded(st: &Store, sc: p::ListScope<'_>, f: Option<&[Facet]>, clock: &LocalCl
     let ahead = crate::ahead::ahead(st, &slots, |_| f.is_some(), clock)?;
     for s in &mut slots {
         s.ahead = ahead.get(&s.key).copied();
-        s.alone |= CODE_FRESH.contains(&(clock.now_ms - s.date)) && (names_code(&s.subject) || names_code(&s.preview) || inbox_core::signin::intent(&s.subject, &s.preview));
+        // (One that can't be read may be one: it isn't put behind its sender's row.)
+        let signs_in = || names_code(&s.subject) || names_code(&s.preview) || inbox_core::signin::intent(&s.subject, &s.preview);
+        s.alone |= CODE_FRESH.contains(&(clock.now_ms - s.date)) && inbox_core::caught::once(|| ("alone", &s.key.0, &s.key.1, &s.subject, &s.preview), signs_in).unwrap_or(true);
     }
     // Asked once a sender, and only of those whose company (or mail service) is there twice.
     let company = |address: &str| {
@@ -491,7 +536,11 @@ fn folded(st: &Store, sc: p::ListScope<'_>, f: Option<&[Facet]>, clock: &LocalCl
         if from.get(&company(&s.address)).is_some_and(|n| *n > 1) {
             s.alone = *odd.entry((s.key.0.clone(), s.address.clone(), s.name.clone())).or_insert_with(|| {
                 let own: Vec<String> = owners.get(&s.key.0).map(|o| o.iter().cloned().collect()).unwrap_or_default();
-                crate::impostor::worth_reading(st, &s.key.0, &s.name, Some(&s.address), &own)
+                let odd = || {
+                    crate::break_on_purpose("odd", &s.name);
+                    crate::impostor::worth_reading(st, &s.key.0, &s.name, Some(&s.address), &own)
+                };
+                inbox_core::caught::once(|| ("odd", &s.key.0, &s.name, &s.address), odd).unwrap_or(true)
             });
         }
     }

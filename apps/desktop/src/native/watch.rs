@@ -136,12 +136,84 @@ pub struct Watch {
     unanswered: Option<Instant>,
     /// Each conversation on the page last time: its bundle, unread state, and sign-in facts.
     seen: HashMap<Key, PageRow>,
-    /// Notifications posted and still shown, by conversation.
-    posted: HashMap<Key, String>,
-    /// The date of the mail each of those shows: what the person saw, when they press a button on it.
-    shows: HashMap<Key, i64>,
+    /// Notifications posted and still shown, by conversation: each with its email's date, which is what the
+    /// person saw when they press a button on it.
+    posted: HashMap<Key, (i64, String, Notice)>,
     /// Newest message ID already notified per conversation (prevents double notifications).
     notified_messages: HashMap<Key, String>,
+    /// Notifications for login codes that go on a card over other apps (`code_card`): posted if
+    /// the card never comes, or is left alone.
+    /// Each with its email's date.
+    held: HashMap<Key, (i64, Instant, String, Notice)>,
+}
+
+/// How long a login code's notification waits for its card to come up.
+const CARD_WITHIN: Duration = Duration::from_secs(3);
+
+/// A login code's card was used or closed: no notification for it.
+pub(super) fn forget(s: &mut App, key: &Key, date_ms: i64) {
+    // A newer email's in the same conversation waits for its own card.
+    s.native.watch.held.retain(|k, (d, ..)| k != key || *d > date_ms);
+}
+
+impl Watch {
+    /// A code whose text came late is on its card now: the notification that already stands for the same
+    /// email waits in its place again, and its id to take back.
+    fn take_back(&mut self, key: &Key, date_ms: i64) -> Option<String> {
+        // An earlier or later email's in the same conversation stays.
+        self.posted.get(key).filter(|(d, ..)| *d == date_ms)?;
+        let (_, id, notice) = self.posted.remove(key)?;
+        self.held.insert(key.clone(), (date_ms, Instant::now(), id.clone(), notice));
+        Some(id)
+    }
+}
+
+/// A login code is on its card: only one of the two is there.
+pub(super) fn on_card(s: &mut App, key: &Key, date_ms: i64) {
+    if let Some(id) = s.native.watch.take_back(key, date_ms) {
+        remove_notices(&[id]);
+    }
+}
+
+/// Nobody touched a login code's card: its notification after all.
+pub(super) fn instead(s: &mut App, key: &Key) {
+    let Some((date_ms, _, id, notice)) = s.native.watch.held.remove(key) else { return };
+    let posted = post_notice(&notice);
+    if std::env::var_os("INBOX_METRICS").is_some() {
+        eprintln!("inbox: notification {id} in its card's place: {}", if posted { "posted" } else { "not posted (no notifications here)" });
+    }
+    if posted {
+        s.native.watch.posted.insert(key.clone(), (date_ms, id, notice));
+    }
+}
+
+/// Opens a login code's email from its card, bringing the app forward as a notification's click does.
+pub(super) fn open(s: &mut App, key: Key, date_ms: i64, tx: &mut Tx) {
+    forget(s, &key, date_ms);
+    #[cfg(target_os = "macos")]
+    let front = mac_notify::bring_to_front;
+    #[cfg(target_os = "linux")]
+    let front = || {};
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let front = rune_mac::notify::bring_to_front;
+    // (The setup has the window to itself: the email would open behind it.)
+    if s.onboard.shown {
+        return front();
+    }
+    apply_click_outcome(s, ClickOutcome::OpenThread(key), front, tx);
+}
+
+/// Posts what waited for a card that never came; how long until the next is due.
+fn held_due(s: &mut App) -> Option<Duration> {
+    let (cards, watch) = (&s.native.code_cards, &mut s.native.watch);
+    watch.held.retain(|key, (d, ..)| !cards.had(key, *d));
+    let waiting = |key: &Key, d: i64| !cards.has(key, d);
+    let late: Vec<Key> = watch.held.iter().filter(|(k, (d, at, ..))| waiting(k, *d) && at.elapsed() >= CARD_WITHIN).map(|(k, _)| k.clone()).collect();
+    let next = watch.held.iter().filter(|(k, (d, ..))| waiting(k, *d)).map(|(_, (_, at, ..))| CARD_WITHIN.saturating_sub(at.elapsed())).filter(|d| !d.is_zero()).min();
+    for key in late {
+        instead(s, &key);
+    }
+    next
 }
 
 impl Watch {
@@ -153,7 +225,7 @@ impl Watch {
 }
 
 /// Whether the app's window is in front.
-fn in_front(s: &App) -> bool {
+pub(super) fn in_front(s: &App) -> bool {
     #[cfg(target_os = "macos")]
     let front = mac_notify::app_focused();
     #[cfg(target_os = "linux")]
@@ -203,7 +275,8 @@ pub(crate) fn should_notify_arrival(notify: Notify, category: &str, watched: boo
 /// Extracts a fresh, verified sign-in code or magic link from a newly arrived message.
 ///
 /// Safety guarantees:
-/// - Returns `None` for any message flagged by the impostor guard (`row.impostor`).
+/// - Returns `None` for any message the impostor guard flags or couldn't read (`arrival.held_back`, whether
+///   its row is known or not, and `row.impostor`).
 /// - Returns `None` for security alerts, password-change notices, or new-device login alerts.
 /// - Returns `None` for mail that asks for a device code (`signin::asks_for_device_code`).
 /// - Returns `None` if the message lacks sign-in intent or is expired / not fresh at `now_ms`.
@@ -224,7 +297,7 @@ pub(crate) fn is_signin(arrival: &Arrival, row: Option<&PageRow>, now_ms: i64) -
 
 /// `code`: the arrival's, from its subject and preview.
 fn signin_notice(arrival: &Arrival, row: Option<&PageRow>, now_ms: i64, code: impl Fn(&str, &str) -> Option<String>) -> Option<SignInNotice> {
-    if row.is_some_and(|r| r.impostor) {
+    if arrival.held_back || row.is_some_and(|r| r.impostor) {
         return None;
     }
     let subject = if arrival.subject.trim().is_empty() {
@@ -237,27 +310,47 @@ fn signin_notice(arrival: &Arrival, row: Option<&PageRow>, now_ms: i64, code: im
     } else {
         arrival.preview.as_str()
     };
-    if inbox_core::signin::is_security_alert(subject, preview) {
-        return None;
-    }
-    if row.is_some_and(|r| inbox_core::signin::is_security_alert(&r.subject, &r.preview)) {
-        return None;
+    // A row still from before this message has the last one's code, link and date.
+    let row = row.filter(|r| r.date_ms >= arrival.date_ms);
+    // The whole message was read for it, and its sender proven (`SignInFacts::code`).
+    if !inbox_core::signin::is_security_warning_subject(subject)
+        && !row.is_some_and(|r| inbox_core::signin::is_security_warning_subject(&r.subject))
+        && let Some((r, code)) = row.and_then(|r| Some((r, r.signin.as_ref()?.code.clone()?)))
+    {
+        let expires = r.signin.as_ref().and_then(|f| f.expires);
+        let fresh = inbox_core::signin::fresh(r.date_ms, expires, now_ms);
+        return fresh.then(|| SignInNotice::Code { shown: inbox_core::signin::shown(&code), code });
     }
     if !inbox_core::signin::intent(subject, preview) || inbox_core::signin::asks_for_device_code(subject, preview) {
         return None;
     }
     let date_ms = row.map_or(arrival.date_ms, |r| r.date_ms);
     let facts = row.and_then(|r| r.signin.as_ref());
-    if facts.is_some_and(|f| f.device_code) {
+    if facts.is_some_and(SignInFacts::offers_none) {
         return None;
     }
     let expires = facts.and_then(|f| f.expires).or_else(|| inbox_core::signin::lasts(preview).map(|ms| date_ms + ms));
     if !inbox_core::signin::fresh(date_ms, expires, now_ms) {
         return None;
     }
+    // Do not notify as a sign-in (or pierce quiet hours) when the subject or preview itself reads
+    // as a security warning: proven card codes (`SignInFacts::code`) already returned above unless
+    // the subject itself is a warning, and small-print disclaimers ("Never share...", "If this
+    // wasn't you...") do not match `is_security_warning`, so real codes keep notifying.
+    if inbox_core::signin::is_security_warning(subject, preview)
+        || row.is_some_and(|r| inbox_core::signin::is_security_warning(&r.subject, &r.preview))
+    {
+        return None;
+    }
     if let Some(code) = code(subject, preview) {
         let shown = inbox_core::signin::shown(&code);
         return Some(SignInNotice::Code { code, shown });
+    }
+    if arrival.security_alert
+        || arrival.body_incomplete
+        || facts.is_some_and(|f| f.security_alert)
+    {
+        return None;
     }
     let candidate = facts
         .and_then(|f| f.link.as_deref())
@@ -390,6 +483,9 @@ pub(crate) fn resolve_click_action(
 pub(super) fn tend(s: &mut App, tx: &mut Tx) {
     if s.native.headless {
         return;
+    }
+    if let Some(next) = held_due(s) {
+        tx.wake_after(next + Duration::from_millis(50));
     }
     // By default one number everywhere: Needs you's (its tab, the menu bar's item), the
     // inboxes' where the inbox isn't split, not set until the engine has said which; or every
@@ -578,6 +674,23 @@ type Notice = inbox_platform::NotifyMessage;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 type Notice = rune_mac::notify::Notification;
 
+/// Takes notifications off the screen and out of the system's list.
+fn remove_notices(ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let all: Vec<&str> = ids.iter().map(String::as_str).collect();
+    #[cfg(target_os = "macos")]
+    mac_notify::remove(&all);
+    #[cfg(target_os = "linux")]
+    inbox_platform::linux_notify_remove(&all);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    rune_mac::notify::remove(&all);
+    if std::env::var_os("INBOX_METRICS").is_some() {
+        eprintln!("inbox: notifications taken back: {}", ids.join(", "));
+    }
+}
+
 fn post_notice(n: &Notice) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -613,6 +726,30 @@ fn summary_notice(id: &str, title: &str, body: String) -> Notice {
     }
 }
 
+/// A phone asks to be let in while Aplos isn't in front: said once, whatever mail notifies of (it's
+/// about who reads the mail), and taken back when it's answered or gone.
+pub(crate) fn phone_asks(s: &mut App) {
+    const ID: &str = "phone-asks";
+    let asks = s.phone.question().map(|a| a.id.clone());
+    if s.native.headless || asks == s.native.phone_told {
+        return;
+    }
+    if asks.is_some() && !in_front(s) {
+        let (title, body) = crate::parts::phone::ASKS;
+        let _shown = post_notice(&summary_notice(ID, title, body.to_owned()));
+    }
+    if asks.is_none() {
+        // Too late: it says so in the question's place. Answered: nothing is left of it.
+        if s.phone.problem == Some(crate::phone::Problem::RanOut) && !in_front(s) {
+            let _shown = post_notice(&summary_notice(ID, crate::parts::phone::ASKED, crate::parts::phone::RAN_OUT.to_owned()));
+        } else {
+            #[cfg(target_os = "macos")]
+            mac_notify::remove(&[ID]);
+        }
+    }
+    s.native.phone_told = asks;
+}
+
 fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, page_ok: bool, feed: Option<(Vec<Arrival>, i64)>) {
     let dir = s.mail.directory();
     let notify = s.native.prefs.notify;
@@ -633,17 +770,8 @@ fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, page_ok: bool, fe
     if page_ok {
         let w = &mut s.native.watch;
         let gone: Vec<Key> = w.posted.keys().filter(|k| !page.get(*k).is_some_and(|row| row.unread)).cloned().collect();
-        let ids: Vec<String> = gone.iter().filter_map(|k| w.posted.remove(k)).collect();
-        w.shows.retain(|k, _| !gone.contains(k));
-        #[cfg(target_os = "macos")]
-        mac_notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
-        #[cfg(target_os = "linux")]
-        inbox_platform::linux_notify_remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        rune_mac::notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
-        if metrics && !ids.is_empty() {
-            eprintln!("inbox: notifications taken back: {}", ids.join(", "));
-        }
+        let ids: Vec<String> = gone.iter().filter_map(|k| w.posted.remove(k)).map(|(_, id, _)| id).collect();
+        remove_notices(&ids);
     }
 
     let mut primed = false;
@@ -715,6 +843,9 @@ fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, page_ok: bool, fe
         }
         return;
     }
+    let cards = super::code_card::on(s);
+    let w = &mut s.native.watch;
+    let mut held = Vec::new();
     let mut posts = Vec::new();
     for (key, a) in newest {
         if !a.message.is_empty() && w.notified_messages.get(&key).is_some_and(|m| m == &a.message) {
@@ -837,13 +968,28 @@ fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, page_ok: bool, fe
             n
         };
 
-        posts.push((key, a.message, a.arrived_ms, id, n, a.date_ms));
+        // Its card says it, over whatever is on screen; or is up already, its text newer than this page.
+        // By the email's own date, as the card has it: the page can still have the one before.
+        let date_ms = a.date_ms;
+        let coded = signin.is_some() && row.is_some_and(|r| r.date_ms >= date_ms && r.signin.as_ref().is_some_and(|f| f.code.is_some()));
+        let card = &s.native.code_cards;
+        if cards && (coded || card.has(&key, date_ms) || card.had(&key, date_ms)) {
+            held.push((key, a.message, date_ms, id, n));
+            continue;
+        }
+        posts.push((key, a.message, a.arrived_ms, date_ms, id, n));
+    }
+    for (key, message, date_ms, id, n) in held {
+        if !message.is_empty() {
+            w.notified_messages.insert(key.clone(), message);
+        }
+        w.held.insert(key, (date_ms, Instant::now(), id, n));
     }
     // Newest first; past a few, one summary says how many more.
     posts.sort_by_key(|(_, _, at, ..)| std::cmp::Reverse(*at));
     let more = posts.len().saturating_sub(AT_ONCE);
     posts.truncate(AT_ONCE);
-    let mut out: Vec<(Option<(Key, String, i64)>, String, Notice)> = posts.into_iter().map(|(k, msg, _, id, n, date)| (Some((k, msg, date)), id, n)).collect();
+    let mut out: Vec<(Option<(Key, String, i64)>, String, Notice)> = posts.into_iter().map(|(k, msg, _, date_ms, id, n)| (Some((k, msg, date_ms)), id, n)).collect();
     if more > 0 {
         let words = if more == 1 { "1 more new conversation".to_owned() } else { format!("{more} more new conversations") };
         out.push((None, SUMMARY.to_owned(), summary_notice(SUMMARY, "Aplos Mail", words)));
@@ -855,9 +1001,8 @@ fn look(s: &mut App, page: HashMap<Key, PageRow>, now_ms: i64, page_ok: bool, fe
             eprintln!("inbox: notification {id} {}", if posted { "posted" } else { "not posted (no notifications here)" });
         }
         // The summary stays until the person dismisses it; a conversation's goes once it's read.
-        if posted && let Some((key, msg, date)) = target {
-            w.posted.insert(key.clone(), id);
-            w.shows.insert(key.clone(), date);
+        if posted && let Some((key, msg, date_ms)) = target {
+            w.posted.insert(key.clone(), (date_ms, id, n));
             if !msg.is_empty() {
                 if w.notified_messages.len() >= NOTIFIED_CAP {
                     w.notified_messages.clear();
@@ -891,7 +1036,7 @@ pub(super) fn banner_body(subject: &str, preview: &str) -> String {
 
 fn apply_click_outcome(s: &mut App, outcome: ClickOutcome, bring_to_front: fn(), tx: &mut Tx) {
     if let ClickOutcome::Archive(key) | ClickOutcome::MarkRead(key) | ClickOutcome::CopyCode { key, .. } = &outcome {
-        s.mail.saw_notification(s.native.watch.shows.get(key).map(|date| (key.clone(), *date)));
+        s.mail.saw_notification(s.native.watch.posted.get(key).map(|(date, ..)| (key.clone(), *date)));
     }
     do_click(s, outcome, bring_to_front, tx);
     s.mail.saw_notification(None);
@@ -988,10 +1133,43 @@ mod tests {
     use super::*;
     use inbox_core::HeldArrival;
 
+    /// "Send again": the page can still have the first email when the second one arrives.
+    #[test]
+    fn a_second_code_is_never_told_with_the_first_ones_number() {
+        let now = 1_700_000_000_000_i64;
+        let a = sample_arrival("Your Harbor login code", "Your login code is 222222.", Some("login@harbor.example"), now - 1_000);
+        let facts = |code: &str| Some(SignInFacts { code: Some(code.into()), ..SignInFacts::default() });
+        let told = |date_ms, code| match extract_signin_notice(&a, Some(&sample_row("Updates", date_ms, false, facts(code))), now) {
+            Some(SignInNotice::Code { code, .. }) => code,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(told(now - 60_000, "111111"), "222222");
+        assert_eq!(told(now - 1_000, "222222"), "222222");
+    }
+
+    /// A code whose text came after its notification: the notification goes for the card, and waits in
+    /// case nobody touches that. Another email's in the same conversation stays.
+    #[test]
+    fn a_late_card_takes_its_own_notification_back_and_keeps_it() {
+        let key = Key::new("work", "t1");
+        let mut w = Watch::default();
+        w.posted.insert(key.clone(), (20, "inbox:work:t1".into(), summary_notice("inbox:work:t1", "Harbor", "Your login code".into())));
+        assert_eq!(w.take_back(&key, 30), None, "a newer email's card");
+        assert_eq!(w.take_back(&Key::new("work", "t2"), 20), None, "another conversation's");
+        assert!(w.posted.contains_key(&key) && w.held.is_empty());
+        assert_eq!(w.take_back(&key, 20).as_deref(), Some("inbox:work:t1"));
+        assert!(w.posted.is_empty(), "only one of the two is there");
+        assert!(w.held.get(&key).is_some_and(|(date, _, id, _)| *date == 20 && id == "inbox:work:t1"), "for a card left alone");
+        assert_eq!(w.take_back(&key, 20), None, "once");
+    }
+
     fn sample_arrival(subject: &str, preview: &str, address: Option<&str>, date_ms: i64) -> Arrival {
         Arrival {
+            held_back: false,
             // As the engine reads it, once all of the message is here.
             code_to_copy: crate::mail::glance::code(subject, preview),
+            security_alert: false,
+            body_incomplete: false,
             seq: 1,
             key: Key::new("acc".to_owned(), "t1".to_owned()),
             message: "m1".to_owned(),
@@ -1130,6 +1308,25 @@ mod tests {
     }
 
     /// Whoever types a device code signs somebody else's device in.
+    /// What the guard flags, or couldn't read, comes as any mail does: with nothing to copy or open, and not
+    /// in quiet hours. Whether the notice knows its row or not.
+    #[test]
+    fn what_is_held_back_is_no_sign_in() {
+        let now = 1_700_000_000_000_i64;
+        for (subject, preview) in [("Your Harbor login code", "Your login code is 482913."), ("Sign in to Harbor", "Use the link below to sign in to Harbor: https://harbor.example/auth?token=tok123")] {
+            let mut a = sample_arrival(subject, preview, Some("login@harbor.example"), now - 10_000);
+            a.code_to_copy = crate::mail::glance::code(subject, preview);
+            assert!(is_signin(&a, None, now) && extract_signin_notice(&a, None, now).is_some(), "one it is, or this tests nothing");
+            let held = sample_row("Updates", now - 10_000, false, Some(SignInFacts { held_back: true, ..SignInFacts::default() }));
+            assert!(!is_signin(&a, Some(&held), now) && extract_signin_notice(&a, Some(&held), now).is_none(), "{subject}: by its row");
+            a.held_back = true;
+            let plain = sample_row("Updates", now - 10_000, false, None);
+            for row in [None, Some(&plain)] {
+                assert!(!is_signin(&a, row, now) && extract_signin_notice(&a, row, now).is_none(), "{subject}: by itself");
+            }
+        }
+    }
+
     #[test]
     fn a_device_code_comes_as_any_mail_does() {
         let now = 1_700_000_000_000_i64;
@@ -1385,5 +1582,212 @@ mod tests {
             evaluate_quiet_hours(&on, &mut hold_all_read, ms("2026-06-16T07:05:00Z"), &utc, true, &page);
         assert!(changed);
         assert_eq!(decision, QuietDecision::FlushSummary(None));
+    }
+
+    #[test]
+    fn security_warning_blocks_link_notice_even_with_preview_url_but_keeps_code_notice() {
+        let now = 1_700_000_000_000_i64;
+        // Plain text has a sign-in link, while the warning appeared only in the HTML:
+        // engine marked `security_alert: true`, so neither link notice nor quiet-hours bypass fires.
+        let alert_with_url = sample_arrival(
+            "Sign in to Acme",
+            "Sign in to Acme to review: https://acme.example/login?t=1",
+            Some("security@acme.example"),
+            now - 20_000,
+        );
+        let marked_row = sample_row(
+            "Updates",
+            now - 20_000,
+            false,
+            Some(SignInFacts { security_alert: true, ..SignInFacts::default() }),
+        );
+        assert_eq!(extract_signin_notice(&alert_with_url, Some(&marked_row), now), None);
+        assert!(!is_signin(&alert_with_url, Some(&marked_row), now));
+
+        // Real sign-in code whose small print says "Security alert: Never share..." and "unauthorized access":
+        // the code notice must still be offered.
+        let mut code_with_security_footer = sample_arrival(
+            "Your Inkwell sign-in code: 482-917",
+            "Enter this 6-digit code to finish signing in to Inkwell Notes: 482-917. This code expires in 10 minutes. Security alert: Never share this code with anyone if you suspect unauthorized access.",
+            Some("login@inkwellnotes.example"),
+            now - 20_000,
+        );
+        code_with_security_footer.code_to_copy = Some("482-917".into());
+        let code_row = sample_row(
+            "Updates",
+            now - 20_000,
+            false,
+            Some(SignInFacts { code_to_copy: Some("482-917".into()), ..SignInFacts::default() }),
+        );
+        assert!(matches!(
+            extract_signin_notice(&code_with_security_footer, Some(&code_row), now),
+            Some(SignInNotice::Code { code, .. }) if code == "482-917"
+        ));
+        assert!(is_signin(&code_with_security_footer, Some(&code_row), now));
+
+        // Pre-HTML `View` row has `security_alert: false` and a preview link, while post-HTML
+        // `Arrival` carries `security_alert: true`: notification must still be suppressed.
+        let mut post_html_alert = sample_arrival(
+            "Sign in to Acme",
+            "Sign in to Acme to review: https://acme.example/login?t=1",
+            Some("security@acme.example"),
+            now - 20_000,
+        );
+        post_html_alert.security_alert = true;
+        let stale_pre_html_row = sample_row(
+            "Updates",
+            now - 20_000,
+            false,
+            Some(SignInFacts { link: Some("https://acme.example/login?t=1".into()), ..SignInFacts::default() }),
+        );
+        assert_eq!(extract_signin_notice(&post_html_alert, Some(&stale_pre_html_row), now), None);
+        assert!(!is_signin(&post_html_alert, Some(&stale_pre_html_row), now));
+        assert_eq!(extract_signin_notice(&post_html_alert, None, now), None);
+
+        // While HTML is still missing (`body_incomplete: true`), do not notify with a preview link.
+        let mut waiting_html = sample_arrival(
+            "Sign in to Acme",
+            "Sign in to Acme to review: https://acme.example/login?t=1",
+            Some("security@acme.example"),
+            now - 20_000,
+        );
+        waiting_html.body_incomplete = true;
+        assert_eq!(extract_signin_notice(&waiting_html, None, now), None);
+        assert!(!is_signin(&waiting_html, None, now));
+
+        // If the subject itself is a warning, no sign-in notice fires even with a code in the body.
+        let mut subj_warning_with_code = sample_arrival(
+            "Security alert",
+            "The verification code 482913 was used on a new device in Oslo.",
+            Some("security@acme.example"),
+            now - 20_000,
+        );
+        subj_warning_with_code.code_to_copy = Some("482913".into());
+        assert_eq!(extract_signin_notice(&subj_warning_with_code, None, now), None);
+        assert!(!is_signin(&subj_warning_with_code, None, now));
+
+        // Real sign-in link with "Your new login link" / "stay signed in on this device" still notifies.
+        let real_link = sample_arrival(
+            "Your new login link",
+            "Sign in: https://harbor.example/auth?token=abc You'll stay signed in on this device for 30 days.",
+            Some("auth@harbor.example"),
+            now - 20_000,
+        );
+        assert!(matches!(extract_signin_notice(&real_link, None, now), Some(SignInNotice::Link { .. })));
+
+        // "New sign-in verification code: 482913" is a real code request and must still notify.
+        let mut new_code_req = sample_arrival(
+            "New sign-in verification code: 482913",
+            "Enter 482913 to finish signing in on your new device.",
+            Some("auth@harbor.example"),
+            now - 20_000,
+        );
+        new_code_req.code_to_copy = Some("482913".into());
+        assert!(matches!(
+            extract_signin_notice(&new_code_req, None, now),
+            Some(SignInNotice::Code { code, .. }) if code == "482913"
+        ));
+
+        // A card code on a row whose subject is a security warning must not notify either.
+        let mut warn_row = sample_row(
+            "Updates",
+            now - 20_000,
+            false,
+            Some(SignInFacts { code: Some("482913".into()), ..SignInFacts::default() }),
+        );
+        warn_row.subject = "Security alert".into();
+        let plain_arrival = sample_arrival("Sign in", "Code 482913", Some("security@acme.example"), now - 20_000);
+        assert_eq!(extract_signin_notice(&plain_arrival, Some(&warn_row), now), None);
+
+        // Non-sign-in security notices that mention a code number in the preview (expired code
+        // attempt, weekly security log, blocked login attempt, security training example) must not
+        // notify as a sign-in or pierce quiet hours.
+        let non_signins = [
+            (
+                "Expired verification code attempted",
+                "An attempt to sign in using expired code 748201 was rejected at 09:05 PST. Please request a new login code from https://app.redwood.example/login if you were trying to sign in.",
+                Some("accounts@redwood.example"),
+                Some("https://app.redwood.example/login"),
+            ),
+            (
+                "Weekly security log for your Harbor Mail account",
+                "Here is your security activity summary for the past 7 days: - Dec 22, 2026: Password updated - Dec 23, 2026: One-time code 309481 requested and consumed on Safari (macOS)",
+                Some("digest@harbor.example"),
+                None,
+            ),
+            (
+                "Blocked login attempt on your account",
+                "We blocked a suspicious sign-in attempt after an incorrect verification code (519302) was submitted three times. Your account remains protected.",
+                Some("fraud@pine.example"),
+                None,
+            ),
+            (
+                "Quarterly security awareness refresher",
+                "Hi team, In this quarter's phishing module, review this mock login alert: \"Your verification code is 628491. Click to cancel.\"",
+                Some("training@northbay.example"),
+                None,
+            ),
+        ];
+        for (subj, prev, addr, link) in non_signins {
+            let a = sample_arrival(subj, prev, addr, now - 20_000);
+            let r = sample_row(
+                "Updates",
+                now - 20_000,
+                false,
+                link.map(|u| SignInFacts { link: Some(u.into()), ..SignInFacts::default() }),
+            );
+            assert!(!is_signin(&a, None, now), "{subj} must not count as a sign-in without row");
+            assert!(!is_signin(&a, Some(&r), now), "{subj} must not count as a sign-in with row");
+            assert_eq!(extract_signin_notice(&a, Some(&r), now), None, "{subj} must not emit a sign-in notice");
+        }
+
+        // A real sign-in code with security-alert small print still notifies and pierces quiet
+        // hours — including before the whole message is here (without `SignInFacts::code` or
+        // `code_to_copy`), when small print says "If this wasn't you, someone tried to sign in...".
+        let mut real_with_footer = sample_arrival(
+            "Your Harbor sign-in code",
+            "Your sign-in code is 482917. This code expires in 10 minutes. Security alert: Never share this code with anyone if you suspect unauthorized access.",
+            Some("auth@harbor.example"),
+            now - 20_000,
+        );
+        real_with_footer.code_to_copy = Some("482917".into());
+        assert!(is_signin(&real_with_footer, None, now));
+        assert!(matches!(
+            extract_signin_notice(&real_with_footer, None, now),
+            Some(SignInNotice::Code { code, .. }) if code == "482917"
+        ));
+
+        let mut real_before_whole = sample_arrival(
+            "Your Harbor login code",
+            "Your login code is 482917. If this wasn't you, someone tried to sign in to your account from another device.",
+            Some("auth@harbor.example"),
+            now - 20_000,
+        );
+        real_before_whole.code_to_copy = None;
+        assert!(
+            is_signin(&real_before_whole, None, now),
+            "real code with conditional warning small print must still count as a sign-in before the whole text arrives"
+        );
+        real_before_whole.code_to_copy = Some("482917".into());
+        assert!(matches!(
+            extract_signin_notice(&real_before_whole, None, now),
+            Some(SignInNotice::Code { code, .. }) if code == "482917"
+        ));
+
+        // Even if deep HTML small print trips `arrival.security_alert` on an email whose subject
+        // and preview are an ordinary login code, the real code still notifies (only links stop).
+        let mut real_deep_html_alert = sample_arrival(
+            "Your Harbor login code",
+            "Your verification code is 482917. Enter it within 10 minutes.",
+            Some("auth@harbor.example"),
+            now - 20_000,
+        );
+        real_deep_html_alert.security_alert = true;
+        real_deep_html_alert.code_to_copy = Some("482917".into());
+        assert!(is_signin(&real_deep_html_alert, None, now));
+        assert!(matches!(
+            extract_signin_notice(&real_deep_html_alert, None, now),
+            Some(SignInNotice::Code { code, .. }) if code == "482917"
+        ));
     }
 }

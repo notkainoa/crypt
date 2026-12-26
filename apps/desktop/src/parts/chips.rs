@@ -312,7 +312,12 @@ pub fn collect_rail_items(mail: &Mail, key: &Key, in_summary: bool, can_reply: b
             rsvp_suppressed,
             unsub_suppressed,
         );
+        let row = mail.summary(key);
         for mut a in reader_actions {
+            // What its row holds back of a sign-in isn't offered here either.
+            if row.is_some_and(|t| crate::parts::rows::action_pill::is_held_back(&a, t)) {
+                continue;
+            }
             // With no AI to draft it, or nothing to answer but the person's own words, it's a reply
             // (triage_actions.rs opens one, empty).
             if a.kind == ActionKind::AiDraftReply && a.label == "Draft reply" && (answered || !mail.writes_with_ai()) {

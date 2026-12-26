@@ -330,3 +330,20 @@ pub static LAPTOP: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M3.5 3H12.5V10.5H3.5ZM1.5 13H14.5" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+pub static IPHONE: Icon = Icon {
+    name: "inbox-iphone",
+    view: 16.0,
+    body: r#"<rect x="4" y="1.5" width="8" height="13" rx="2" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M7 3.5H9" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+pub static MOON: Icon = Icon {
+    name: "inbox-moon",
+    view: 16.0,
+    body: r#"<path d="M13.5 9.6A5.9 5.9 0 0 1 6.4 2.5A5.9 5.9 0 1 0 13.5 9.6Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/>"#,
+};
+/// Devices joined to each other.
+pub static JOINED: Icon = Icon {
+    name: "inbox-joined",
+    view: 16.0,
+    body: r#"<path d="M6.8 4.6L8.3 3.1A3.2 3.2 0 0 1 12.9 7.7L11.4 9.2M9.2 11.4L7.7 12.9A3.2 3.2 0 0 1 3.1 8.3L4.6 6.8M6.2 9.8L9.8 6.2" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};

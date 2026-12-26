@@ -27,6 +27,16 @@ pub enum Error {
     /// Another list's.
     #[error("another mesh")]
     OtherMesh,
+    /// As many devices of this member's adding are there as may be: one has to go first.
+    #[error("too many devices")]
+    Full,
+    /// As many of this member's adding were removed as may be kept in mind. No old one is dropped for a new
+    /// one: its key would let it in again.
+    #[error("too many removed devices")]
+    Marks,
+    /// The list itself has no room for another, whoever filled it.
+    #[error("no room in the list")]
+    NoRoom,
 }
 
 /// Base64url without padding, as every key, nonce and signature is written.

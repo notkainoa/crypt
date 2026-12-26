@@ -11,6 +11,9 @@
 //! window the app opens. AppKit decides which click is the activating one, as it does for any
 //! app (a click that brings the app forward, or a click in a window that isn't key); a right
 //! click or a ⌘-click that does is answered the same way.
+//!
+//! A panel that never brings the app forward (the login code's card) is the exception: its first
+//! click is the only one it gets, and does what it says.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -73,8 +76,10 @@ mod mac {
     const LEFT_DOWN: u64 = 1;
     /// NSEventModifierFlagCommand | Control | Option | Shift.
     const MODIFIERS: u64 = (1 << 20) | (1 << 18) | (1 << 19) | (1 << 17);
+    /// NSWindowStyleMaskNonactivatingPanel.
+    const NEVER_ACTIVATES: u64 = 1 << 7;
 
-    /// winit's `acceptsFirstMouse:`, as this app answers it: never for the content. A plain left
+    /// winit's `acceptsFirstMouse:`, as this app answers it: never for a window's content. A plain left
     /// press in the band moves the window as it's dragged (AppKit's own window drag, which
     /// returns at the release); then AppKit brings the window forward, as for any first click.
     extern "C" fn first_mouse(view: Id, _cmd: Sel, event: Id) -> Bool {
@@ -86,6 +91,12 @@ mod mac {
             let kind: u64 = msg_send![event, type];
             let flags: u64 = msg_send![event, modifierFlags];
             let window: Id = msg_send![view, window];
+            if !window.is_null() {
+                let style: u64 = msg_send![window, styleMask];
+                if style & NEVER_ACTIVATES != 0 {
+                    return Bool::YES;
+                }
+            }
             if kind != LEFT_DOWN || flags & MODIFIERS != 0 || window.is_null() {
                 return Bool::NO;
             }

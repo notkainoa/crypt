@@ -208,7 +208,8 @@ impl Remote {
     /// opened.
     pub fn new(available: bool) -> Remote {
         #[cfg(target_arch = "wasm32")]
-        let pairs = !crate::web::same_machine();
+        // A device is added on the Mac itself (POST /api/pair refuses a browser's session).
+        let pairs = false;
         #[cfg(not(target_arch = "wasm32"))]
         let pairs = true;
         Remote { available, pairs, signs_out: !cfg!(target_arch = "wasm32"), ..Remote::default() }
@@ -423,7 +424,7 @@ impl Remote {
     pub fn sample(paired: bool) -> Remote {
         let device = |id: &str, name: &str, ago: i64| Device { id: id.to_owned(), name: name.to_owned(), seen_ms: Some(inbox_core::time::now_ms() - ago * 60_000), current: false };
         let url = "https://quiet-otter-4182.opentunnel.example".to_owned();
-        let devices = vec![device("a", "iPhone", 0), device("b", "Chrome on exonbook", 60 * 26)];
+        let devices = vec![device("a", "iPhone", 0), device("b", "Chrome on Windows", 60 * 26)];
         let pair = Pair { path: "/auth/connect/3mTq0n1yVYw5q0Zb2pJk8A".to_owned(), urls: vec![url.clone()], expires_in: 272 };
         Remote {
             available: true,

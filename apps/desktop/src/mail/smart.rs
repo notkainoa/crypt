@@ -15,6 +15,7 @@ use inbox_api::{ContentState, Key, ReaderMessage, Summary};
 use inbox_engine::ai::row_line;
 
 use super::glance::{self, Glance, Source};
+use super::login_card::{Card, Do, Press};
 use super::{Effect, Effects, Event, Item, Mail, NoticeKind, Selection, UndoRef};
 
 /// A sign-in code shows on its row this long after it came: codes last minutes, and an hour
@@ -32,6 +33,10 @@ pub enum Act {
     CopyCode(Key, String),
     /// The same from the sign-in's notice, with the date of the mail that it showed: that one was seen.
     CopyNotice(Key, String, i64),
+    /// A press on a login code card in the app's window (login_card.rs).
+    Card(Press),
+    /// What one over another app came to; its code is on the clipboard already.
+    CardDid(Do),
     /// Put a tracking number or a confirmation on the clipboard; the notice names it.
     Copy(String, &'static str),
     /// Open the card's link (https, checked by `glance`) in the browser.
@@ -136,7 +141,7 @@ pub fn of_message(mail: &Mail, m: &ReaderMessage) -> Option<Glance> {
         // Its plain part can be empty: then only the engine has read the HTML's words.
         read => m.code_to_copy.clone().map(|code| Glance::Code(glance::Code { code })).or(read.filter(|g| !matches!(g, Glance::Code(_)))),
     }
-    .filter(|g| !(matches!(g, Glance::Code(_)) && mail.reader().page.as_ref().and_then(|p| mail.summary(&p.key)).and_then(|t| t.signin.as_ref()).is_some_and(|s| s.device_code)))
+    .filter(|g| !(matches!(g, Glance::Code(_)) && mail.reader().page.as_ref().and_then(|p| mail.summary(&p.key)).and_then(|t| t.signin.as_ref()).is_some_and(inbox_api::SignInFacts::offers_none)))
 }
 
 /// A row's card, read from its subject and the start of its newest message alone (`row_line::card`), once for as long as
@@ -204,6 +209,20 @@ impl Mail {
     pub(crate) fn glance_step(&mut self, act: Act, now: f64) -> Effects {
         let mut fx = Effects::new();
         match act {
+            Act::Card(press) => {
+                for did in self.login_card_press(press, std::time::Instant::now()) {
+                    if let Do::Copy(card) = &did {
+                        fx.push(Effect::Copy(card.code.clone()));
+                    }
+                    self.card_did(did, now, &mut fx);
+                }
+            }
+            Act::CardDid(did) => self.card_did(did, now, &mut fx),
+            // On a card already: it says so itself.
+            Act::CopyCode(key, code) if self.login_cards().cards().iter().any(|c| c.key.as_ref() == Some(&key) && c.code == code) => {
+                let at = self.login_cards().cards().iter().position(|c| c.key.as_ref() == Some(&key)).unwrap_or_default();
+                fx.extend(self.glance_step(Act::Card(Press::Copy(at)), now));
+            }
             Act::CopyCode(key, code) => {
                 fx.push(Effect::Copy(code));
                 self.use_signins([key.clone()]);
@@ -242,6 +261,38 @@ impl Mail {
             Act::DismissToast(keys) => self.dismiss_signin_toast(keys),
         }
         fx
+    }
+
+    /// What a login code card came to. Closing one leaves its email as it is.
+    fn card_did(&mut self, did: Do, now: f64, fx: &mut Effects) {
+        // They saw this email on the card, and nothing that came in its conversation since.
+        if let Do::Copy(c) | Do::Done(c) = &did
+            && let Some(key) = &c.key
+        {
+            self.saw_notification(Some((key.clone(), c.date_ms)));
+        }
+        match did {
+            Do::Copy(Card { key: Some(key), date_ms, .. }) => {
+                // The first time only: after that it's in the archive, or stays by the person's choice.
+                let first = self.signin_fresh(&key).is_some_and(|f| f.date_ms <= date_ms);
+                self.use_signins_of([(key.clone(), date_ms)]);
+                if first && done_after_copy() && self.rights(&key).archive {
+                    fx.extend(self.step_inner(Event::ArchiveItem(Item::Thread(key)), now));
+                }
+            }
+            Do::Done(Card { key: Some(key), date_ms, .. }) => {
+                self.use_signins_of([(key.clone(), date_ms)]);
+                if !(done_after_copy() && self.rights(&key).archive) {
+                    fx.extend(self.step_inner(Event::ArchiveItem(Item::Thread(key)), now));
+                }
+            }
+            Do::Open(Card { key: Some(key), .. }) => fx.extend(self.step_inner(Event::ActivateNewest(key), now)),
+            Do::NotACode(Card { key: Some(key), date_ms, .. }) => self.use_signins_of([(key, date_ms)]),
+            Do::Closed(Card { key: Some(key), .. }) => self.dismiss_signin_toast([key]),
+            Do::Copy(_) | Do::Done(_) | Do::Open(_) | Do::NotACode(_) | Do::Closed(_) | Do::Stop | Do::LeftAlone(_) | Do::Gone(_) => {}
+        }
+        self.saw_notification(None);
+        self.sync_signins_view(fx);
     }
 
     /// The sign-in code the command menu's "Copy code" copies: in a conversation, its newest

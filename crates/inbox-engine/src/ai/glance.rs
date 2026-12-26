@@ -246,6 +246,10 @@ pub fn sender_authenticated(s: &Source<'_>) -> bool {
 /// sender's domain is authenticated (`sender_authenticated(s)`). Text-based extraction still
 /// runs over visible text and sender-owned links.
 pub fn read_for_triage(s: &Source<'_>) -> Option<(Glance, bool)> {
+    unbroken(|| facts_for_triage(s))
+}
+
+fn facts_for_triage(s: &Source<'_>) -> Option<(Glance, bool)> {
     let ld = if sender_authenticated(s) {
         json_ld(s)
     } else {
@@ -335,13 +339,17 @@ pub fn undone_by_phone(low: &str) -> bool {
 
 /// Whether a telephone number is written here: seven digits or more in one run, with its signs.
 fn phone_in(s: &str) -> bool {
-    s.split(|c: char| !(c.is_ascii_digit() || matches!(c, ' ' | '-' | '.' | '(' | ')' | '+'))).any(|run| run.chars().filter(char::is_ascii_digit).count() >= 7)
+    s.split(|c: char| !(c.is_ascii_digit() || is_blank(c) || matches!(c, '-' | '.' | '(' | ')' | '+'))).any(|run| run.chars().filter(char::is_ascii_digit).count() >= 7)
 }
 
 /// The message's one fact, or None. Priority when several are found: a marked-up flight or
 /// booking (a reservation the sender marked up wins over a code-looking confirmation), then a
 /// code, then a marked-up package or total, then a package or total read from the words.
 pub fn read(s: &Source<'_>) -> Option<Glance> {
+    unbroken(|| facts(s))
+}
+
+fn facts(s: &Source<'_>) -> Option<Glance> {
     let ld = json_ld(s);
     if let Some(flight) = ld.flight {
         return Some(Glance::Flight(flight));
@@ -369,25 +377,33 @@ pub fn read(s: &Source<'_>) -> Option<Glance> {
 /// anything ("the code ... now starts on line 1482"). Completed is only one that the preview's end cuts;
 /// one that goes on behind it stands there whole.
 pub(crate) fn completed(subject: &str, preview: &str, text: &str, html: Option<&str>) -> Option<String> {
+    unbroken(|| complete(subject, preview, text, html))
+}
+
+fn complete(subject: &str, preview: &str, text: &str, html: Option<&str>) -> Option<String> {
     let start = Source { subject, from: None, text: preview, html: None, authenticated: None, date_ms: 0 };
-    let code = Code { code: code(subject, preview)? };
+    let code = Code { code: plain_code(subject, preview)? };
     if !may_say(&start, &Glance::Code(code.clone()), true) {
         return None;
     }
     let cut = {
         let mut end = preview.trim_end().chars().rev();
-        code.code.chars().rev().all(|c| end.by_ref().find(|e| !matches!(e, ' ' | '-' | '\u{a0}')) == Some(c)) && preview.trim_end().ends_with(char::is_alphanumeric)
+        code.code.chars().rev().all(|c| end.by_ref().find(|e| !(is_blank(*e) || *e == '-')) == Some(c)) && preview.trim_end().ends_with(char::is_alphanumeric)
     };
     // As it is; or on one line, as the preview has it ("Your code to sign in is:", the code, and the next
     // sentence are three in the mail). There two lines' numbers would grow into one: "4829" over "2026".
     let lines: Vec<String> = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect();
     let on_a_line = |code: &String| lines.iter().any(|l| l.chars().filter(char::is_ascii_alphanumeric).collect::<String>().contains(code.as_str()));
-    let whole = code_to_copy(subject, text, html).or_else(|| code_to_copy(subject, &lines.join(", "), html)).or_else(|| code_to_copy(subject, &lines.join(" "), html).filter(on_a_line))?;
+    let whole = copyable(subject, text, html).or_else(|| copyable(subject, &lines.join(", "), html)).or_else(|| copyable(subject, &lines.join(" "), html).filter(on_a_line))?;
     (whole == code.code || cut && whole.starts_with(&code.code)).then_some(whole)
 }
 
 /// The code of a mail whose words are all here, where it may be offered.
 pub(crate) fn code_to_copy(subject: &str, text: &str, html: Option<&str>) -> Option<String> {
+    unbroken(|| copyable(subject, text, html))
+}
+
+fn copyable(subject: &str, text: &str, html: Option<&str>) -> Option<String> {
     let s = Source { subject, from: None, text, html, authenticated: None, date_ms: 0 };
     let code = Code { code: code_of(&s)? };
     may_say(&s, &Glance::Code(code.clone()), true).then_some(code.code)
@@ -396,24 +412,33 @@ pub(crate) fn code_to_copy(subject: &str, text: &str, html: Option<&str>) -> Opt
 /// The code of a whole mail. The sender writes both its parts: what only the HTML calls a device code is one.
 fn code_of(s: &Source<'_>) -> Option<String> {
     let for_a_device = || s.html.is_some_and(|h| inbox_core::signin::asks_for_device_code(s.subject, &inbox_core::html_to_text(cut(h, HTML_MAX))));
-    code(s.subject, s.text).filter(|_| !for_a_device())
+    plain_code(s.subject, s.text).filter(|_| !for_a_device())
 }
 
 /// A sign-in code alone, from a subject and a text (or a list row's preview): the same rule
 /// `read` uses for `Glance::Code`. Only one the mail itself calls a code, and only where nothing else
 /// in it could be the one: a wrong code with Copy beside it is worse than none. Never a device code.
 pub fn code(subject: &str, text: &str) -> Option<String> {
+    unbroken(|| plain_code(subject, text))
+}
+
+fn plain_code(subject: &str, text: &str) -> Option<String> {
     if inbox_core::signin::asks_for_device_code(subject, text) { None } else { written_code(subject, text) }
 }
 
-/// The same, of whatever kind the code is: for saying what a mail was, not for offering it.
-pub(crate) fn written_code(subject: &str, text: &str) -> Option<String> {
-    // Every email goes through here, in the engine's own thread: one that can't be read has no code, and
-    // the engine goes on.
-    std::panic::catch_unwind(|| find_written_code(subject, text)).unwrap_or_default()
+/// Every email is read here, in the engine's own thread, and again after each start: one that can't be
+/// read has nothing to show, and the engine goes on. The tests read without it, so that a fault shows.
+fn unbroken<T>(read: impl FnOnce() -> Option<T>) -> Option<T> {
+    inbox_core::caught::caught(read).flatten()
 }
 
-fn find_written_code(subject: &str, text: &str) -> Option<String> {
+/// A space within a line, of whatever width: a plain one, one that doesn't break the line, a wide one.
+fn is_blank(c: char) -> bool {
+    c.is_whitespace() && !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// A code of whatever kind: for saying what a mail was, not for offering it.
+pub(crate) fn written_code(subject: &str, text: &str) -> Option<String> {
     let subj = subject.to_ascii_lowercase();
     if VETO.iter().any(|word| has_word(&subj, word)) {
         return None;
@@ -761,7 +786,7 @@ fn account_near(low: &str, at: usize) -> bool {
         near.match_indices(w).any(|(i, _)| {
             let after = &near[i + w.len()..];
             let from = after.find(|c: char| c.is_ascii_digit()).filter(|n| *n <= 12);
-            from.is_some_and(|n| after[n..].chars().take_while(|c| c.is_ascii_digit() || matches!(c, ' ' | '-')).filter(char::is_ascii_digit).count() >= 5)
+            from.is_some_and(|n| after[n..].chars().take_while(|c| c.is_ascii_digit() || is_blank(*c) || *c == '-').filter(char::is_ascii_digit).count() >= 5)
         })
     })
 }
@@ -787,7 +812,7 @@ fn code_ok(s: &str, low: &str, start: usize, end: usize) -> bool {
     if !stands(s, start, end) || promo_token(&s[start..end]) {
         return false;
     }
-    if s[end..].trim_start_matches(' ').starts_with('%') {
+    if s[end..].trim_start_matches(is_blank).starts_with('%') {
         return false;
     }
     // Half of "4829-KTXW" or of "W3K9-4829". One to three capitals before digits are none ("G-482913").
@@ -843,17 +868,10 @@ fn promo_token(token: &str) -> bool {
 
 /// How many digits run on around a token, across the separators a phone number is written with.
 fn digits_near(s: &str, start: usize, end: usize) -> usize {
-    let b = s.as_bytes();
-    let sep = |c: u8| matches!(c, b' ' | b'-' | b'.' | b'/' | b'+' | b'(' | b')');
-    let mut from = start;
-    while from > 0 && (b[from - 1].is_ascii_digit() || sep(b[from - 1])) {
-        from -= 1;
-    }
-    let mut to = end;
-    while to < b.len() && (b[to].is_ascii_digit() || sep(b[to])) {
-        to += 1;
-    }
-    b[from..to].iter().filter(|c| c.is_ascii_digit()).count()
+    let runs = |c: &char| c.is_ascii_digit() || is_blank(*c) || matches!(c, '-' | '.' | '/' | '+' | '(' | ')');
+    let digits = |c: &char| c.is_ascii_digit();
+    let within = s[start..end].chars().filter(digits).count();
+    within + s[..start].chars().rev().take_while(runs).filter(digits).count() + s[end..].chars().take_while(runs).filter(digits).count()
 }
 
 /// Whether a month name is written within 12 bytes of a number.
@@ -922,7 +940,8 @@ fn token_at(s: &str, at: usize, mixed: bool) -> Option<(usize, usize, String)> {
 }
 
 /// The digits of a code at a position: four to eight, or two groups of three or four with one
-/// space or one '-' between ("482 913", "482-913").
+/// space or one '-' between ("482 913", "482-913"). Not a number in thousands ("250 000", "1 250 300"), but
+/// for one that is said to be the code and stands alone ("Your code is 482 000.").
 fn digits_at(s: &str, at: usize) -> Option<(usize, String)> {
     let b = s.as_bytes();
     let mut end = at;
@@ -931,18 +950,40 @@ fn digits_at(s: &str, at: usize) -> Option<(usize, String)> {
     }
     let run = end - at;
     if (3..=4).contains(&run)
-        && let Some(sep) = b.get(end)
-        && (*sep == b' ' || *sep == b'-')
+        && let Some(sep) = s[end..].chars().next()
+        && (is_blank(sep) || sep == '-')
     {
-        let mut second = end + 1;
+        let group = end + sep.len_utf8();
+        let mut second = group;
         while second < b.len() && b[second].is_ascii_digit() {
             second += 1;
         }
-        if (3..=4).contains(&(second - end - 1)) {
-            return Some((second, format!("{}{}", &s[at..end], &s[end + 1..second])));
+        if (3..=4).contains(&(second - group)) {
+            if is_blank(sep) && (&s[group..second] == "000" && !is_said_to_be_the_code(s, at, second) || (run, second - group) == (3, 3) && thousands_before(s, at)) {
+                return None;
+            }
+            return Some((second, format!("{}{}", &s[at..end], &s[group..second])));
         }
     }
     ((4..=8).contains(&run)).then(|| (end, s[at..end].to_owned()))
+}
+
+/// Whether the words right before a number call it the code, and nothing it could count comes after it: "Your
+/// login code is 482 000.", and not "The code now runs for 250 000 people".
+fn is_said_to_be_the_code(s: &str, at: usize, end: usize) -> bool {
+    let before = s[bound(s, at.saturating_sub(40))..at].to_ascii_lowercase();
+    let before = before.trim_end_matches(|c: char| c.is_whitespace() || c == ':');
+    let before = before.strip_suffix(" is").unwrap_or(before).trim_end();
+    let named = ["code", "passcode", "password", "pin", "otp"].iter().any(|w| before.strip_suffix(w).is_some_and(|b| !b.ends_with(|c: char| c.is_alphanumeric())));
+    let after = s[end..].trim_start_matches(is_blank);
+    named && (after.is_empty() || after.starts_with(['.', ',', '!', '\n', '\r', '<', ')']))
+}
+
+/// Whether one to three digits stand a space before a place, as the first group of a long number does.
+fn thousands_before(s: &str, at: usize) -> bool {
+    let Some(before) = s[..at].strip_suffix(is_blank) else { return false };
+    let rest = before.trim_end_matches(|c: char| c.is_ascii_digit());
+    (1..=3).contains(&(before.len() - rest.len())) && !rest.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '.' | ',' | ':' | '/' | '-'))
 }
 
 /// A code of capitals and digits at a position: five to eight, at least two digits and a letter.
@@ -2249,6 +2290,60 @@ mod tests {
         }
     }
 
+    /// The rest that's read of each new mail, as `heuristic::snapshot_thread` asks for it.
+    fn of_a_conversation(s: &Source<'_>) -> (usize, bool) {
+        use crate::ai::{asks, preextract as p};
+        let input = p::PreExtractInput { subject: s.subject, from_name: "Harbor", from_addr: "login@harbor.example", plain_text: s.text, html: s.html, attachments: &[], markup_facts: &[], authenticated_domain: s.authenticated, has_impostor: false, has_written_to: false, message_date_ms: s.date_ms };
+        let pre = p::preextract(&input);
+        let ask = asks::read(&asks::Message {
+            subject: s.subject, text: &pre.visible_text, whole: s.text, first_name: "Jordan", addressed: asks::Addressed::Directly, others: &[], human: true, known: true, bulk: false, threaded: false,
+            amount: !pre.amounts.is_empty(), due_ms: pre.due_date_ms, sent_ms: s.date_ms, code: false, invite: false, impostor_warns: false,
+        });
+        (pre.links.len(), ask == asks::Reading::default())
+    }
+
+    /// Mail put together at random from many scripts, spaces, code words and numbers: none may break the
+    /// reading (each read here without the net under it). GLANCE_RUNS and GLANCE_SEED ask for more.
+    #[test]
+    fn no_mail_in_any_script_breaks_the_reading() {
+        const PIECES: &[&str] = &[
+            "Your login code is", "verification code", "code:", "the code", "OTP", "passcode", "sort code", "promo code", "case", "order", "call", "phone", "account", "Tel", "http", "https://harbor.example/a?b=", "<a href=\"https://ups.com/track?n=1Z\">",
+            "482913", "482 913", "482-913", "4829", "K7Q2MX", "G-482913", "W3K9-QT2F", "1Z999AA10123456784", "$1,240.50", "€ 12,30", "£5", "CHF 20", "2026", "12 March 2026", "2026-12-25", "Total", "Invoice", "due", "tracking number", "shipped", "delivered",
+            "until", "expires in 10 minutes", "within", "sign in", "log in", "Bestätigungscode", "code de vérification", "código", "人民币", "確認コード", "验证码", "인증번호", "код", "κωδικός", "ΚΩΔΙΚΌΣ", "رمز", "קוד", "รหัส", "कोड", "İ", "ẞ", "ß", "ﬁ", "é", "e\u{301}", "👍🏽", "👩‍👩‍👧",
+            " ", "  ", "\u{a0}", "\u{3000}", "\u{2003}", "\u{202f}", "\u{2028}", "\u{85}", "\u{200b}", "\u{feff}", "\t", "\n", "\n\n", "\r\n", ".", ",", ":", "：", "-", "–", "—", "#", "%", "(", ")", "\"", "“", "<", ">", "&nbsp;", "\u{0}",
+            "<script type=\"application/ld+json\">", "{\"@type\":\"Order\",\"price\":\"", "\"}", "</script>", "<p>", "</p>",
+        ];
+        let of = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+        let (runs, mut state) = (of("GLANCE_RUNS").unwrap_or(1_000), 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(of("GLANCE_SEED").unwrap_or(1).max(1)));
+        let mut next = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let mut found = 0;
+        for _ in 0..runs {
+            let mut mail = |most: usize| (0..=next(most)).map(|_| PIECES[next(PIECES.len())]).collect::<String>();
+            let (subject, text, html, preview) = (mail(5), mail(26), mail(20), mail(10));
+            let s = Source { subject: &subject, from: Some("login@harbor.example"), text: &text, html: Some(&html), authenticated: Some("harbor.example"), date_ms: 1_766_600_000_000 };
+            let read = || {
+                use inbox_core::signin as g;
+                let _ = (facts(&s), facts_for_triage(&s).map(|(g, _)| may_say(&s, &g, true)), hush(&s, false));
+                let _ = (complete(&subject, &preview, &text, Some(&html)), complete(&subject, &text, &text, None), copyable(&subject, &text, Some(&html)));
+                let _ = (undone_by_phone(&text.to_ascii_lowercase()), plain_code(&subject, &preview), of_a_conversation(&s));
+                for t in [&text, &html, &preview, &subject] {
+                    let _ = (g::asks_for_device_code(&subject, t), g::device_code(&subject, t), g::intent(&subject, t), g::is_security_alert(&subject, t), g::life(t), g::lasts(t), g::link(Some(&html), t, Some("login@harbor.example")), inbox_core::html_to_text(t));
+                }
+                written_code(&subject, &text).is_some()
+            };
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
+                Ok(code) => found += usize::from(code),
+                Err(_) => panic!("broke on {subject:?} / {text:?} / {html:?} / {preview:?}"),
+            }
+        }
+        assert!(found * 60 > runs as usize, "too few hold a code to read: {found} of {runs}");
+    }
+
     /// The preview's end cuts a number, or it stands there whole.
     #[test]
     fn a_code_is_completed_only_where_the_preview_cuts_it() {
@@ -2538,14 +2633,14 @@ mod tests {
         assert_eq!(read(&source("", None, "Your code is 482913 ✅ — é", None)), code_glance("482913"));
     }
 
-    /// `find_written_code`, which nothing catches, so that a fault in it shows.
+    /// `written_code` is under no net, so a fault in it shows.
     #[test]
     fn a_code_is_read_after_every_kind_of_space() {
         for space in [' ', '\u{a0}', '\u{2003}', '\u{2009}', '\u{202f}', '\u{3000}'] {
             let text = format!("Your login code is{space}482913.{space}It expires in 10 minutes.");
-            assert_eq!(find_written_code("Your Harbor login code", &text).as_deref(), Some("482913"), "{space:?}");
-            assert_eq!(find_written_code(&format!("Your login code:{space}482913"), "").as_deref(), Some("482913"), "{space:?} in the subject");
-            assert_eq!(find_written_code("Your order", &format!("Order{space}number{space}482913. Thank you.")), None, "{space:?}");
+            assert_eq!(written_code("Your Harbor login code", &text).as_deref(), Some("482913"), "{space:?}");
+            assert_eq!(written_code(&format!("Your login code:{space}482913"), "").as_deref(), Some("482913"), "{space:?} in the subject");
+            assert_eq!(written_code("Your order", &format!("Order{space}number{space}482913. Thank you.")), None, "{space:?}");
         }
     }
 
@@ -2554,6 +2649,48 @@ mod tests {
     fn json_nested_too_deep_makes_no_card() {
         let html = |deep: usize| format!(r#"<script type="application/ld+json">{}{}</script>"#, "[".repeat(deep), "]".repeat(deep));
         assert_eq!((blocks(Some(&html(64))).len(), blocks(Some(&html(65))).len()), (1, 0));
+    }
+
+    /// The same mail says the same, whichever space its numbers are written with ("_" here).
+    #[test]
+    fn every_kind_of_space_counts_like_the_plain_one() {
+        const LOGIN: &str = "Your Harbor login code";
+        let mails = [
+            ("Your login code is_482_913. It expires in 10 minutes.", Some("482913")),
+            ("Your login code is_4829_1377. It expires in 10 minutes.", Some("48291377")),
+            ("Your login code is 4829-1377._It expires in 10 minutes.", Some("48291377")),
+            ("Questions about your verification code? Support:_555_010_4829", None),
+            ("If the code doesn't work, reach us on_+49_30_4829137.", None),
+            ("If the code doesn't work, reach us on 4829137_30_49.", None),
+            ("The code brings 4829_% more.", None),
+            ("The code now runs for 250_000 people.", None),
+            ("Your login code is 482_000. It expires in 10 minutes.", Some("482000")),
+            ("Your login code is:\n\n482_000\n\nIt expires in 10 minutes.", Some("482000")),
+            ("Your code is 482_000 points worth.", None),
+            ("The code now runs for 1_250_300 people.", None),
+            ("Your code for flat 1204: 482_913. It expires in 10 minutes.", Some("482913")),
+            ("Your First Union Bank code: 4829. Account number 20_4518_33.", None),
+        ];
+        let calls = "you did not authorize this charge? call us: +49_30_482_913";
+        for space in [' ', '\u{a0}', '\u{202f}', '\u{2003}', '\u{2009}', '\u{3000}'] {
+            let with = |s: &str| s.replace('_', &space.to_string());
+            for (mail, code) in mails {
+                let text = with(mail);
+                assert_eq!(written_code(LOGIN, &text).as_deref(), code, "{space:?} {mail}");
+                assert_eq!(code_to_copy(LOGIN, &text, None).as_deref(), code, "{space:?} {mail}");
+                assert_eq!(completed(LOGIN, &text, &text, None).as_deref(), code, "{space:?} {mail}");
+            }
+            // A preview that ends within the code or behind it.
+            let whole = with("Your login code is 4829_1377. It expires in 10 minutes.");
+            for preview in ["Your login code is 4829", "Your login code is 4829_", "Your login code is 4829_1377"] {
+                assert_eq!(completed(LOGIN, &with(preview), &whole, None).as_deref(), Some("48291377"), "{space:?} {preview}");
+            }
+            assert!(undone_by_phone(&with(calls)), "{space:?}");
+        }
+        // Two lines are never one number.
+        for line in ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'] {
+            assert_ne!(written_code(LOGIN, &format!("Your login code is 4829{line}1377 people use it.")).as_deref(), Some("48291377"), "{line:?}");
+        }
     }
 
     #[test]

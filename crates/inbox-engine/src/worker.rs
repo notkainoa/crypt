@@ -4650,7 +4650,7 @@ impl Worker {
                     let hold_after = self.open.since().unwrap_or(i64::MAX);
                     let mut fresh = false;
                     // (`added` counts what is read once more too.)
-                    let mut unknown = false;
+                    let new = ai_triage::not_here_yet(&self.store, &a, &page.changes)?;
                     for change in &page.changes {
                         match change {
                             s::Change::Placements { entry, .. } => {
@@ -4661,7 +4661,6 @@ impl Worker {
                             }
                             s::Change::Entry(e) => {
                                 d.added += 1;
-                                unknown = unknown || self.store.conversation_for(&a, &e.key)?.is_none();
                                 fresh |= e.date_ms >= hold_after;
                                 if stream == source_gmail::STREAM {
                                     keys.insert(Key::new(&a, &e.conversation));
@@ -4730,7 +4729,11 @@ impl Worker {
                     // Mac fetches the account, as above).
                     if d.added > 0 && self.fetches(&a) {
                         self.screen_turn();
-                        self.aplos_enqueue_arrivals(&a, &keys);
+                        let mut arrived = BTreeSet::new();
+                        for id in &new {
+                            arrived.extend(self.store.conversation_for(&a, id)?.map(|c| Key::new(&a, c)));
+                        }
+                        self.aplos_enqueue_arrivals(&a, &arrived);
                     }
                     if d.added + d.removed + d.flags + d.labels > 0 {
                         // The conversations are named (the launch sync's too), so a reader's
@@ -4756,7 +4759,7 @@ impl Worker {
                     w.delta.last_commit = Some((commit, duration));
                     w.delta.max_commit_us = w.delta.max_commit_us.max(duration.as_micros() as u64);
                     w.delta.pages += usize::from(ends_page);
-                    if unknown {
+                    if !new.is_empty() {
                         w.tries.saved();
                     }
                     w.delta.added += d.added;

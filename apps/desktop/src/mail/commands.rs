@@ -976,7 +976,11 @@ pub fn build_for(s: &Mail, typed: Typed) -> Vec<Command> {
         out.push(cmd(Group::Settings, "Open settings", Event::OpenSettings, SETTINGS));
     }
     // Each section of Settings by name (round 17): the sheet opens scrolled to it.
-    for (words, heading) in [("Settings: Accounts", "accounts-heading"), ("Settings: Addresses you send from", "signatures"), (w::SETTINGS_SNIPPETS, SNIPPETS_SECTION), ("Settings: Notifications", "mac-heading"), (w::SETTINGS_QUIET_HOURS, "quiet-hours"), ("Settings: Look", "appearance-heading"), ("Settings: Sorting and AI", "ai-heading"), ("Settings: Inbox", "inbox-heading"), ("Settings: Pictures and privacy", "images"), ("Settings: Your own rules", super::rules::SECTION), ("Settings: Keyboard shortcuts", "keyboard-heading"), (w::SETTINGS_ADVANCED, "advanced")] {
+    for (words, heading) in [("Settings: Accounts", "accounts-heading"), ("Settings: Addresses you send from", "signatures"), (w::SETTINGS_SNIPPETS, SNIPPETS_SECTION), ("Settings: Notifications", "mac-heading"), (w::SETTINGS_QUIET_HOURS, "quiet-hours"), ("Settings: Look", "appearance-heading"), ("Settings: Sorting and AI", "ai-heading"), ("Settings: Inbox", "inbox-heading"), ("Settings: Pictures and privacy", "images"), ("Settings: Your own rules", super::rules::SECTION), ("Settings: Keyboard shortcuts", "keyboard-heading"), (w::SETTINGS_PHONE, "settings-phone"), (w::SETTINGS_ADVANCED, "advanced")] {
+        // A phone is connected on the Mac itself, not in a browser.
+        if cfg!(target_arch = "wasm32") && heading == "settings-phone" {
+            continue;
+        }
         let chord = (heading == SNIPPETS_SECTION).then_some(place_chord(';'));
         out.push(Command { chord, ..cmd(Group::Settings, words, Event::OpenSettingsAt(heading), NO_KEYS) });
     }
@@ -1599,6 +1603,7 @@ pub(crate) fn alias(event: &Event) -> &'static str {
         Event::OpenSettingsAt("appearance-heading") => "preferences theme dark light mode accent colour color density text size font",
         Event::OpenSettingsAt("inbox-heading") => "preferences bundles sign-in codes",
         Event::OpenSettingsAt("images") => "preferences pictures remote images load trackers privacy",
+        Event::OpenSettingsAt("settings-phone") => "preferences phone mobile connect get mail on my phone qr code scan lost pair ios",
         Event::OpenSettingsAt("advanced") => "preferences opencode agents mcp servers google client devices remote access browser",
         Event::OpenSettingsAt(h) if *h == super::rules::SECTION => "preferences filters automation autopilot",
         Event::CheckMail => "refresh sync fetch reload get new mail",

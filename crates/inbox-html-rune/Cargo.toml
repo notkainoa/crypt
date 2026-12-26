@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+inbox-core = { workspace = true }
 inbox-html = { workspace = true }
 rune = { workspace = true }
 

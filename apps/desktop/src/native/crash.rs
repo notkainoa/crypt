@@ -6,6 +6,7 @@
 //! is in `~/Library/Logs/DiagnosticReports/` (inbox-<date>.ips). A panic on one of the engine's
 //! threads is written down too; the app goes on.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -27,28 +28,25 @@ pub fn install(version: String) {
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("unnamed").to_owned();
         let place = info.location().map_or_else(String::new, |l| format!("{}:{}", l.file(), l.line()));
-        let from_decode = inbox_engine::catching_decode();
-        let caught = from_decode || crate::mail::shield::catching() || inbox_html_rune::catching() || drawing(&name);
-        let what = if from_decode {
-            "(caught while reading a message)".to_owned()
-        } else {
-            info.payload().downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_else(|| "(no message)".to_owned())
-        };
-        // Caught one message at a time by the reader (mail::shield) or decoder: written down,
-        // and the app goes on, so no alert, and the report's first failure stays a real one.
+        let caught = caught(&name);
+        let what = what(info.payload());
+        // Caught one message at a time by the reader (mail::shield): written down, and the app
+        // goes on, so no alert, and the report's first failure stays a real one.
         if caught {
-            if !from_decode {
-                eprintln!("inbox: caught on thread {name} at {place}: {what}");
-            }
             caught_report(&version, &name, &place, &what);
             return;
         }
         let (path, first) = write(&version, &name, &place, &what);
+        // The alert waits for the person, and other apps get the login code card's keys back before that.
+        // (Not where the keys themselves failed.)
+        if name == "main" && !place.contains("shortcuts") {
+            super::code_card::let_go_of_keys();
+        }
         // The message being written, as last typed, for the next launch to put back: only where the app
         // goes, and whatever failed before. The app outlives a failure on any other thread, and a copy
         // written then came back over what was written later.
         let kept = name != "main" || super::session::write_unsaved();
-        previous(info);
+        say(&previous, info, &name, &place, &what);
         // One alert, for the failure that started it, and only where AppKit can show one.
         static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if first && name == "main" && !SHOWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -67,6 +65,28 @@ pub fn install(version: String) {
             }
         }
     }));
+}
+
+/// Whether the app goes on after a panic on this thread: whoever reads there catches it. Asked once per panic.
+fn caught(thread: &str) -> bool {
+    inbox_core::caught::catching() || drawing(thread)
+}
+
+/// What a report says went wrong: the program's own fixed words. A message put together as it failed is
+/// left out, as it can quote what it failed on, and that can be somebody's mail. The place says enough.
+fn what(payload: &dyn std::any::Any) -> String {
+    payload.downcast_ref::<&str>().map_or_else(|| "(its message isn't kept: it can quote a mail)".to_owned(), |s| (*s).to_owned())
+}
+
+/// The same in the program's log, in the form Rust gives it: the service's keeper finds there what ended a
+/// service (`failed_thread`). While developing, Rust's own words with it: that mail is made up.
+fn say(previous: &dyn Fn(&std::panic::PanicHookInfo<'_>), info: &std::panic::PanicHookInfo<'_>, thread: &str, place: &str, what: &str) {
+    let column = info.location().map_or(0, std::panic::Location::column);
+    if cfg!(debug_assertions) { previous(info) } else { eprintln!("{}", said(thread, &format!("{place}:{column}"), what)) }
+}
+
+fn said(thread: &str, place: &str, what: &str) -> String {
+    format!("thread '{thread}' panicked at {place}:\n{what}")
 }
 
 /// The threads that draw formatted mail: they catch every failure themselves (inbox-html's worker),
@@ -99,19 +119,20 @@ fn report_on_github(version: &str) {
     let _ = version;
 }
 
-/// The service's: the same report, and the panic in its log; no alert and no draft to keep.
+/// The service's: the same report, and the panic in its log; no alert and no draft to keep. One that was
+/// caught is a line of its own there, too.
 pub fn install_quiet(version: String) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let name = std::thread::current().name().unwrap_or("unnamed").to_owned();
         let place = info.location().map_or_else(String::new, |l| format!("{}:{}", l.file(), l.line()));
-        if inbox_engine::catching_decode() {
-            caught_report(&version, &name, &place, "(caught while reading a message)");
+        let what = what(info.payload());
+        if caught(&name) {
+            caught_report(&version, &name, &place, &what);
             return;
         }
-        let what = info.payload().downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_else(|| "(no message)".to_owned());
         let _written = write(&version, &name, &place, &what);
-        previous(info);
+        say(&previous, info, &name, &place, &what);
     }));
 }
 
@@ -210,6 +231,8 @@ mod service_tests {
         assert_eq!(full("thread 'to Mira Castell' (3) panicked at the bakery on Main St.:"), None);
         assert_eq!(full("thread 'mira-castell' (3) has overflowed its stack").as_deref(), Some("thread unnamed, its stack was full"));
         assert_eq!(full("inbox: nothing of the kind"), None, "nor one of an earlier end");
+        // As a finished build writes it down itself.
+        assert_eq!(full(&said("inbox-owner", "a.rs:1:2", "its words aren't kept")).as_deref(), Some("thread inbox-owner, at a.rs:1:2"));
         assert_eq!(full("thread 'inbox-owner' (3) panicked at a.rs:1:2:\ninbox: stopping (asked to)\ninbox: serving on 127.0.0.1:1"), None, "nor of an earlier service");
         // A job that broke while the service went on isn't what ended it later, whatever did.
         let job = format!("thread 'inbox-io' (9) panicked at crates/inbox-engine/src/worker/sure.rs:10:5:\nwords\n{end}");
@@ -219,8 +242,24 @@ mod service_tests {
     }
 }
 
-/// A caught panic, in a report of its own (`inbox-<time>-<pid>-caught.log`), appended to.
+/// How often the same place's caught panics are written down in a run.
+const TIMES: u32 = 3;
+
+/// Which time it is that something is caught at `place`; None once it was written often enough.
+fn again(place: &str) -> Option<u32> {
+    static PLACES: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
+    let mut places = PLACES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let n = places.entry(place.to_owned()).or_default();
+    *n = n.saturating_add(1);
+    (*n <= TIMES).then_some(*n)
+}
+
+/// A caught panic, in the program's log and in a report of its own (`inbox-<time>-<pid>-caught.log`),
+/// appended to.
 fn caught_report(version: &str, thread: &str, place: &str, what: &str) {
+    let Some(time) = again(place) else { return };
+    let last = if time == TIMES { " (not written again in this run)" } else { "" };
+    eprintln!("inbox: caught on thread {thread} at {place}: {what}{last}");
     static CAUGHT: Mutex<Option<PathBuf>> = Mutex::new(None);
     let Ok(mut report) = CAUGHT.lock() else { return };
     if report.is_none() {
@@ -233,11 +272,9 @@ fn caught_report(version: &str, thread: &str, place: &str, what: &str) {
     }
     let Some(path) = report.clone() else { return };
     // A backtrace once per place: the same failure again is a line, not another capture.
-    static PLACES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let first_here = PLACES.lock().is_ok_and(|mut p| if p.iter().any(|x| x == place) { false } else { p.push(place.to_owned()); true });
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        if !first_here {
-            let _written = writeln!(f, "Again: caught on thread {thread} at {place}: {what}");
+        if time > 1 {
+            let _written = writeln!(f, "Again: caught on thread {thread} at {place}: {what}{last}");
             return;
         }
         let backtrace = std::backtrace::Backtrace::force_capture();
@@ -310,5 +347,36 @@ mod tests {
             assert!(!url.contains(forbidden), "leaked {forbidden:?} in {url}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_report_never_quotes_the_mail_it_failed_on() {
+        let read: Result<(), String> = Err("no date in: Your account at Harbor".to_owned());
+        let quotes = std::panic::catch_unwind(|| read.unwrap()).expect_err("panicked");
+        assert!(quotes.downcast_ref::<String>().is_some_and(|m| m.contains("Harbor")), "Rust quotes it, or this tests nothing");
+        assert!(!what(&*quotes).contains("Harbor"), "{}", what(&*quotes));
+        let fixed = std::panic::catch_unwind(|| panic!("the list is empty")).expect_err("panicked");
+        assert_eq!(what(&*fixed), "the list is empty");
+        assert!(!caught("main"));
+        assert_eq!(inbox_core::caught::caught(|| caught("main")), Some(true), "no alert says the app has to close");
+    }
+
+    /// A row's facts are read inside the reader's own net. A second panic before the first is caught ends the
+    /// app: that one has a report, and the message being written is kept.
+    #[test]
+    fn a_second_failure_inside_two_nets_is_a_real_one() {
+        let mut asked = Vec::new();
+        crate::mail::shield::quietly("test", || {
+            inbox_core::caught::caught(|| asked.extend([caught("main"), caught("main")]));
+            // The first was caught in there. One in the reader now is caught as ever, with no alert.
+            asked.push(caught("main"));
+        });
+        assert_eq!(asked, [true, false, true]);
+    }
+
+    #[test]
+    fn a_place_that_breaks_again_and_again_is_written_a_few_times() {
+        assert_eq!([1, 2, 3, 4, 5].map(|_| again("test:1")), [Some(1), Some(2), Some(3), None, None]);
+        assert_eq!(again("test:2"), Some(1), "another place still is");
     }
 }

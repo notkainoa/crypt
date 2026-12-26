@@ -292,6 +292,15 @@ impl Mailer {
         self.service().is_none_or(|s| s.local)
     }
 
+    /// The sign-in clients asked for are those of the computer this window is on.
+    pub fn clients_here(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Mailer::Remote(remote) = self && remote.sign_in_here {
+            return true;
+        }
+        self.may_remove()
+    }
+
     /// What the server last said the Macs are.
     pub fn mesh(&self) -> Option<inbox_api::mesh::MeshView> {
         match self {

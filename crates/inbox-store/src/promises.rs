@@ -308,7 +308,8 @@ impl Store {
             let Some((name, address)) = m.to.first() else { continue };
             // What came after it there, read once a message, when it matters.
             let mut after: Option<Vec<After>> = None;
-            for p in promise::promises(&m.text, day(m.date_ms)) {
+            let read = inbox_domain::caught::once(|| ("promise", &m.account, &m.entry, m.text.len()), || promise::promises(&m.text, day(m.date_ms)));
+            for p in read.unwrap_or_default() {
                 let stale = match p.due {
                     Some(d) => today > d + LATE,
                     None => clock.now_ms - m.date_ms > UNDATED,
@@ -332,9 +333,12 @@ impl Store {
                 if after.is_none() {
                     type Row = (Option<String>, i64, String, Option<String>, String);
                     let rows: Vec<Row> = later.query_map(params![m.account, m.conversation, m.date_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
-                    after = Some(rows.into_iter().map(|(from, at, preview, text, files)| After { mine: from.is_some_and(|f| own.contains(&f.trim().to_lowercase())), day: day(at), own: know_text::own_text(text.as_deref().unwrap_or(&preview)), files }).collect());
+                    let read = || rows.into_iter().map(|(from, at, preview, text, files)| After { mine: from.is_some_and(|f| own.contains(&f.trim().to_lowercase())), day: day(at), own: know_text::own_text(text.as_deref().unwrap_or(&preview)), files }).collect();
+                    // What came after can't be read: it may have settled it, and nothing is claimed.
+                    let Some(read) = inbox_domain::caught::caught(read) else { break };
+                    after = Some(read);
                 }
-                if settled(after.as_deref().unwrap_or_default(), p.due, &thing) {
+                if inbox_domain::caught::caught(|| settled(after.as_deref().unwrap_or_default(), p.due, &thing)).unwrap_or(true) {
                     continue;
                 }
                 out.push(Standing {
@@ -358,7 +362,7 @@ impl Store {
         out.retain(|p| seen.insert((p.account.clone(), p.conversation.clone(), p.quote.to_lowercase())));
         out.sort_by_key(|p| (p.due_day.is_none(), p.due_day.unwrap_or(0), std::cmp::Reverse(p.sent_ms)));
         for p in &mut out {
-            p.tender = self.is_tender(&p.account, &p.conversation, &p.subject)?;
+            p.tender = inbox_domain::caught::caught(|| self.is_tender(&p.account, &p.conversation, &p.subject)).unwrap_or(Ok(true))?;
         }
         STANDING.with(|c| *c.borrow_mut() = Some((key, out.clone())));
         Ok(out)
@@ -409,7 +413,7 @@ impl Store {
                 .filter(|(_, a)| a.as_deref().is_none_or(|a| !own.contains(a)))
                 .collect();
             let text = readable.unwrap_or(preview);
-            let own_words = know_text::own_text(&text);
+            let Some(own_words) = inbox_domain::caught::once(|| ("sent", &account, &entry, text.len()), || know_text::own_text(&text)) else { continue };
             let brings = !files.is_empty() || says(&own_words, HERE_IT_IS);
             out.push(Sent { account, conversation, entry, date_ms, subject, text, own: own_words, brings, to, files });
         }

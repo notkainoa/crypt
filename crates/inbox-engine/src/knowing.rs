@@ -65,13 +65,20 @@ fn promise(p: inbox_store::promises::Standing) -> inbox_api::know::Promise {
 }
 
 /// A question answered from the mail alone: the conversations whose messages hold most of its
-/// words, and the one sentence of them that answers best.
+/// words, and the one sentence of them that answers best. None that carries a warning: its words would be said in the app's voice, and an AI asked to write them out. A
+/// search still finds it, with its warning.
 pub(crate) fn ask(st: &Store, question: &str, now_ms: i64) -> Result<Asked, Fault> {
     let q = question.trim();
     if q.is_empty() || q.len() > QUESTION {
         return Err(Fault::Invalid);
     }
-    let found = st.ask_passages(q, now_ms, SOURCES)?;
+    let mut owners = std::collections::HashMap::new();
+    // (Where that can't be read, the mail answers nothing either.)
+    let warned = |p: &inbox_store::know::Passage| {
+        let read = || warns(st, &mut owners, &p.account, &p.entry, &p.author, p.endpoint.as_deref(), &p.text) || has_warning(st, &p.account, &p.conversation);
+        inbox_core::caught::once(|| ("answer", &p.account, &p.entry, &p.text), read).unwrap_or(true)
+    };
+    let (found, _) = st.ask_passages_but(q, now_ms, SOURCES, warned)?;
     let keys: Vec<Key> = found.iter().map(|p| Key::new(p.account.clone(), p.conversation.clone())).collect();
     let rows = list::summaries(st, "@live", &keys)?;
     let sources: Vec<Source> = found
@@ -85,7 +92,9 @@ pub(crate) fn ask(st: &Store, question: &str, now_ms: i64) -> Result<Asked, Faul
     let texts: Vec<&str> = sources.iter().map(|s| s.passage.as_str()).collect();
     // The best source's own sentence first; another's only when it has none.
     let want = know_text::want(q);
-    let best = know_text::answer_sentence(&texts[..texts.len().min(1)], &words, want).or_else(|| know_text::answer_sentence(&texts, &words, want));
+    // (A sentence that can't be found leaves the sources, which are shown all the same.)
+    let sentence = |texts: &[&str]| inbox_core::caught::caught(|| know_text::answer_sentence(texts, &words, want)).flatten();
+    let best = sentence(&texts[..texts.len().min(1)]).or_else(|| sentence(&texts));
     let (answer, cites) = match best {
         Some((i, s)) => (Some(s), vec![i]),
         None => (None, vec![]),
@@ -162,12 +171,16 @@ pub(crate) fn written(a: &Asked, reply: &str) -> Option<(String, Vec<usize>)> {
 }
 
 /// The morning brief from the store: names cleaned, today read in the person's zone.
-fn morning(st: &Store, since_ms: i64) -> Result<Morning, Fault> {
+pub(crate) fn morning(st: &Store, since_ms: i64) -> Result<Morning, Fault> {
     let clock = LocalClock::now();
     let start = clock.start_of_day(clock.now_ms);
     let day = (start, clock.day_start(clock.now_ms, 1));
     let mut owners: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    let m = st.morning(since_ms, day, clock.now_ms, &mut |a, entry, author, address, preview| doubted(st, &mut owners, a, entry, author, address, preview))?;
+    // (One that can't be read is named nowhere: nothing of it is said in the app's voice.)
+    let mut warned = |a: &str, entry: &str, author: &str, address: Option<&str>, preview: &str| {
+        inbox_core::caught::once(|| ("brief", a, entry, author, preview), || warns(st, &mut owners, a, entry, author, address, preview)).unwrap_or(true)
+    };
+    let m = st.morning(since_ms, day, clock.now_ms, &mut warned)?;
     let named = |v: Vec<inbox_store::know::Named>| -> Vec<Named> {
         v.into_iter()
             .map(|n| {
@@ -179,9 +192,33 @@ fn morning(st: &Store, since_ms: i64) -> Result<Morning, Fault> {
     Ok(Morning { overnight: named(m.overnight), overnight_total: m.overnight_total, today: named(m.today), back: named(m.back), waiting: named(m.waiting), waiting_total: m.waiting_total })
 }
 
-/// Whether the impostor guard flags message `entry` of account `a`, read as the reader reads it
+/// Whether a conversation has a warning on it: on its row, or on one of its last messages. What Ask and a
+/// search's own answer leave out. (Not for a weak sign, such as a friend's private address.)
+pub(crate) fn has_warning(st: &Store, a: &str, c: &str) -> bool {
+    let mut owners = Owners::new();
+    list::summaries(st, "@live", &[Key::new(a, c)]).is_ok_and(|rows| rows.iter().any(|r| r.warning.is_some()))
+        || st.mail_page_tail(a, c, crate::ai::chat_engine::MESSAGES).is_ok_and(|(_, _, headers)| {
+            headers.iter().any(|h| warns(st, &mut owners, a, &h.id, &h.from.name, h.from.address.as_deref(), h.text.as_deref().unwrap_or(&h.preview)))
+        })
+}
+
+/// Each account's own addresses, once read.
+type Owners = std::collections::HashMap<String, Vec<String>>;
+
+/// Whether a message is one a list warns about (`Impostor::warns`). With no net: whoever asks has one around it.
+fn warns(st: &Store, owners: &mut Owners, a: &str, entry: &str, author: &str, address: Option<&str>, preview: &str) -> bool {
+    sign_of(st, owners, a, entry, author, address, preview).is_some_and(|i| i.warns())
+}
+
+/// Whether there is any sign at all, also one too weak to warn, or it can't be read: then its
+/// pictures wait.
+pub(crate) fn doubted(st: &Store, owners: &mut Owners, a: &str, entry: &str, author: &str, address: Option<&str>, preview: &str) -> bool {
+    inbox_core::caught::once(|| ("know", a, entry, author, preview), || sign_of(st, owners, a, entry, author, address, preview).is_some()).unwrap_or(true)
+}
+
+/// What the impostor guard says of message `entry` of account `a`, read as the reader reads it
 /// (read.rs): its sender's name cleaned, its List-Unsubscribe, its preview for its words.
-pub(crate) fn doubted(st: &Store, owners: &mut std::collections::HashMap<String, Vec<String>>, a: &str, entry: &str, author: &str, address: Option<&str>, preview: &str) -> bool {
+fn sign_of(st: &Store, owners: &mut Owners, a: &str, entry: &str, author: &str, address: Option<&str>, preview: &str) -> Option<inbox_api::Impostor> {
     let owners = owners.entry(a.to_owned()).or_insert_with(|| {
         let mut own: Vec<String> = st.identities(a).unwrap_or_default().into_iter().map(|i| i.address).collect();
         own.extend(st.own_address(a).ok().flatten());
@@ -216,7 +253,7 @@ pub(crate) fn doubted(st: &Store, owners: &mut std::collections::HashMap<String,
         text: None,
         clipped: false,
     };
-    crate::impostor::check(st, a, &header, author, owners).is_some()
+    crate::impostor::check(st, a, &header, author, owners)
 }
 
 /// What goes to the model to read a search: the words typed, today's date and the operators

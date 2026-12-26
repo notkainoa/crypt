@@ -16,38 +16,19 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-thread_local! {
-    static CATCHING: Cell<u32> = const { Cell::new(0) };
-    static UNWINDING: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Whether a panic on this thread now is one a message's view catches (the host's panic hook
-/// asks, once per panic, as for its own catches): false for a second panic while one unwinds.
-pub fn catching() -> bool {
-    if CATCHING.get() == 0 || UNWINDING.get() {
-        return false;
-    }
-    UNWINDING.set(true);
-    true
-}
-
 /// `f`, None if it panicked (counted as caught for the host's panic hook).
 fn caught<T>(place: &str, _armed: bool, f: impl FnOnce() -> T) -> Option<T> {
-    CATCHING.set(CATCHING.get() + 1);
-    UNWINDING.set(false);
-    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let out = inbox_core::caught::caught(|| {
         #[cfg(debug_assertions)]
         if _armed {
             panic!("injected panic in a message view's {place} (INBOX_TEST_PANIC)");
         }
         f()
-    }));
-    UNWINDING.set(false);
-    CATCHING.set(CATCHING.get().saturating_sub(1));
-    if out.is_err() {
+    });
+    if out.is_none() {
         eprintln!("inbox: caught a panic in a message view's {place}");
     }
-    out.ok()
+    out
 }
 
 /// Logical height of each vertical tile in points (512 pt = 1,024 px at 2x Retina, well under

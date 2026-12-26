@@ -188,6 +188,200 @@ pub fn is_security_alert(subject: &str, text: &str) -> bool {
     SECURITY_ALERTS.iter().any(|p| has(&subj, p) || has(&start, p))
 }
 
+/// Whether a lower-cased hay holds `needle` as a word and the following word is not in `blocked`.
+fn has_not_before(hay: &str, needle: &str, blocked: &[&str]) -> bool {
+    let mut from = 0;
+    while let Some(at) = hay[from..].find(needle) {
+        let at = from + at;
+        let end = at + needle.len();
+        let before = hay[..at].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after = hay[end..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric());
+        if before && after {
+            let next_word = hay[end..]
+                .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("");
+            if !blocked.contains(&next_word) {
+                return true;
+            }
+        }
+        from = end.max(at + 1);
+    }
+    false
+}
+
+/// Whether a lower-cased hay holds `needle` as a word and the preceding word is not in `blocked`.
+fn has_not_after(hay: &str, needle: &str, blocked: &[&str]) -> bool {
+    let mut from = 0;
+    while let Some(at) = hay[from..].find(needle) {
+        let at = from + at;
+        let end = at + needle.len();
+        let before = hay[..at].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after = hay[end..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric());
+        if before && after {
+            let prev_word = hay[..at]
+                .trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
+                .rsplit(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("");
+            if !blocked.contains(&prev_word) {
+                return true;
+            }
+        }
+        from = end.max(at + 1);
+    }
+    false
+}
+
+/// Phrases describing a sign-in or login that might also name a requested link ("new login link").
+const NEW_SIGNIN_PHRASES: &[&str] = &["new sign-in", "new sign in", "new login", "new log-in"];
+/// Words after "new sign-in / new login" that mean the person asked for a link or code, not a warning.
+const REQUEST_AFTER_NEW: &[&str] = &[
+    "link", "email", "code", "page", "request", "magic", "verification", "passcode", "otp", "token", "url", "button", "one",
+];
+/// Past-tense location phrases that also appear in "stay signed in on this device".
+const SIGNED_IN_AT: &[&str] = &["signed in from", "logged in from", "signed in on", "logged in on"];
+/// Words before "signed in on/from" that describe staying signed in rather than a login event.
+const STAY_BEFORE_SIGNED: &[&str] = &["stay", "be", "remain", "keep", "get"];
+/// Concrete security-event phrases that describe something that already happened.
+const HAPPENED_WARNINGS: &[&str] = &[
+    "unusual sign-in",
+    "unusual sign in",
+    "unusual login",
+    "suspicious sign-in",
+    "suspicious sign in",
+    "suspicious login",
+    "unrecognized sign-in",
+    "unrecognized sign in",
+    "unrecognized login",
+    "failed sign-in",
+    "failed login",
+    "blocked login",
+    "expired verification code",
+    "using expired code",
+    "sign-in alert",
+    "login alert",
+    "confirms a sign-in",
+    "confirms a login",
+    "was used to sign in",
+    "were used to sign in",
+    "was trusted and used to sign in",
+    "we recorded a sign-in",
+    "we recorded a login",
+    "we blocked",
+    "password changed",
+    "password was changed",
+    "password has been changed",
+    "password updated",
+    "password was reset",
+    "account compromised",
+    "unauthorized sign-in",
+    "unauthorized login",
+    "data breach",
+    "security breach",
+    "recovery email changed",
+    "recovery phone changed",
+    "2-step verification turned",
+    "two-factor authentication was disabled",
+    "two-factor authentication disabled",
+];
+/// Markers of conditional, future, or disclaimer sentences that never describe a past security event.
+const NON_EVENT_SENTENCE: &[&str] = &[
+    "we'll ",
+    "we\u{2019}ll ",
+    "we will ",
+    "will email ",
+    "will notify ",
+    "will alert ",
+    "whenever ",
+    "if you did not",
+    "if you didn't",
+    "if you didn\u{2019}t",
+    "if you don't",
+    "if you don\u{2019}t",
+    "if this wasn't",
+    "if this wasn\u{2019}t",
+    "if you believe",
+    "if you suspect",
+    "never share",
+    "do not share",
+    "don't share",
+    "don\u{2019}t share",
+    "request a ",
+    "get a ",
+];
+
+/// Whether the subject itself reads as a security warning (excluding requested-link subjects like
+/// "Your new login link"). Used to keep warning emails out of quiet-hours sign-in notifications.
+pub fn is_security_warning_subject(subject: &str) -> bool {
+    let subj = lower(cut(subject, 512)).split_whitespace().collect::<Vec<_>>().join(" ");
+    if has(&subj, "security alert") || has(&subj, "unauthorized access") {
+        return true;
+    }
+    if NEW_SIGNIN_PHRASES.iter().any(|p| has_not_before(&subj, p, REQUEST_AFTER_NEW)) {
+        return true;
+    }
+    if SIGNED_IN_AT.iter().any(|p| has_not_after(&subj, p, STAY_BEFORE_SIGNED)) {
+        return true;
+    }
+    HAPPENED_WARNINGS.iter().any(|p| has(&subj, p))
+}
+
+/// Narrower check for holding back a fresh sign-in link: matches only when the subject or a
+/// non-conditional, non-future sentence in the body reports a security event that has already
+/// happened (or a leading "Security alert" heading at the top of the email). In doubt, returns
+/// `false` so legitimate sign-in links are never lost.
+pub fn is_security_warning(subject: &str, text: &str) -> bool {
+    if is_security_warning_subject(subject) {
+        return true;
+    }
+    let body = cut(text, TEXT_MAX);
+    // Leading heading in the first non-empty block only (e.g. `<h2>Security<br>Alert</h2>` or
+    // `SERVICE — SECURITY ALERT`, handling both LF and CRLF and leading blank lines), never
+    // pulling a second paragraph like "If you didn't sign in..." into the heading check, and
+    // never matching a footer disclaimer ("Security alert: Never share...").
+    let head_lines: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| l.is_empty())
+        .take_while(|l| !l.is_empty())
+        .take(2)
+        .collect();
+    let head = lower(&head_lines.join(" ")).split_whitespace().collect::<Vec<_>>().join(" ");
+    if has(&head, "security alert") && !NON_EVENT_SENTENCE.iter().any(|m| head.contains(m)) {
+        return true;
+    }
+    // Split on paragraph breaks and sentence endings so a disclaimer sentence cannot taint a real
+    // warning sentence, and a future/conditional sentence ("We'll email you about any new sign-in")
+    // is skipped cleanly.
+    let mut paragraphs = body.split("\n\n");
+    paragraphs.any(|para| {
+        let folded = lower(para).split_whitespace().collect::<Vec<_>>().join(" ");
+        folded.split(['.', '!', '?', ';']).any(|raw_sent| {
+            let sent = raw_sent.trim();
+            if sent.is_empty() || NON_EVENT_SENTENCE.iter().any(|m| sent.contains(m)) {
+                return false;
+            }
+            if NEW_SIGNIN_PHRASES.iter().any(|p| has_not_before(sent, p, REQUEST_AFTER_NEW) && has_not_after(sent, p, &["any", "a"])) {
+                // Allow "we noticed a new sign-in" / "detected a new sign-in" while still skipping
+                // "request a new sign-in" (already skipped above) and "any new sign-in".
+                return true;
+            }
+            if NEW_SIGNIN_PHRASES.iter().any(|p| {
+                has_not_before(sent, p, REQUEST_AFTER_NEW)
+                    && (sent.contains("noticed a ") || sent.contains("detected a ") || sent.contains("recorded a ") || sent.contains("saw a "))
+            }) {
+                return true;
+            }
+            if SIGNED_IN_AT.iter().any(|p| has_not_after(sent, p, STAY_BEFORE_SIGNED)) {
+                return true;
+            }
+            HAPPENED_WARNINGS.iter().any(|p| has(sent, p))
+        })
+    })
+}
+
 /// What a sign-in mail says of when it stops working.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stops {

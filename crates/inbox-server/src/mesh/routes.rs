@@ -29,7 +29,7 @@ use tokio::sync::Semaphore;
 use tower_service::Service as _;
 
 use super::listener::Proved;
-use super::{AddRefused, Core, join, peers, random};
+use super::{AddRefused, Core, join, peers, phones, random};
 use crate::auth::SessionKind;
 use crate::connections::Place;
 use crate::guard::{Principal, Via};
@@ -90,6 +90,7 @@ pub fn api() -> Router<Arc<Served>> {
         .route("/api/devices/key", post(device_key))
         .route("/auth/key/challenge", post(challenge))
         .route("/auth/key/session", post(session))
+        .merge(phones::api())
 }
 
 /// A constant JSON error.
@@ -329,6 +330,11 @@ async fn device_key(State(served): State<Arc<Served>>, method: Method, headers: 
     if served.auth.kind(&id) != Some(SessionKind::Token) {
         return empty(StatusCode::FORBIDDEN);
     }
+    // The list is all of this person's Macs'. What signed in as a program of this computer is let in here
+    // alone, and has no key in it.
+    if matches!(at.host, crate::guard::Host::Loopback(_)) || served.auth.is_here(&id) {
+        return error(StatusCode::FORBIDDEN, "here");
+    }
     let request: DeviceKey = match sent(body).await {
         Ok(request) => request,
         Err(response) => return response,
@@ -357,10 +363,21 @@ async fn device_key(State(served): State<Arc<Served>>, method: Method, headers: 
     }
     // The list first (its entry, or this Mac's voucher for it): a key it won't take leaves the device
     // as it was, with the token it has.
+    let derived = inbox_mesh::device_id(&key);
+    let before = served.mesh.device(&derived).is_some();
     if let Err(refused) = served.mesh.add_device(&here.name, key) {
         return added(Err(refused));
     }
-    match served.auth.take_key(&id, &key.text(), &inbox_mesh::device_id(&key)) {
+    let taken = served.auth.take_key(&id, &key.text(), &derived);
+    match &taken {
+        Ok(Some(_)) => {}
+        // Signed out meanwhile: the key it would have had isn't left behind. Not when it is signed in under
+        // that key already: it sent the key twice, and the other was first.
+        Ok(None) | Err(_) => {
+            let _there = served.mesh.still_there(&served, &derived, None, before);
+        }
+    }
+    match taken {
         Ok(Some(session)) => {
             let device = session.device;
             let device = SignedInDevice { id: device.id, name: device.name, created_ms: device.created_ms, seen_ms: device.seen_ms, expires_s: session.expires_s, kind: "token".to_owned(), by: device.by };
@@ -375,7 +392,7 @@ fn added(done: Result<(), AddRefused>) -> Response {
     match done {
         Ok(()) | Err(AddRefused::There) => empty(StatusCode::NO_CONTENT),
         Err(AddRefused::Taken) => error(StatusCode::CONFLICT, "key"),
-        Err(AddRefused::Many) => error(StatusCode::TOO_MANY_REQUESTS, "many"),
+        Err(AddRefused::Many | AddRefused::Full | AddRefused::Marks | AddRefused::NoRoom) => error(StatusCode::TOO_MANY_REQUESTS, "many"),
         Err(AddRefused::Off) => error(StatusCode::CONFLICT, "off"),
     }
 }
@@ -447,6 +464,19 @@ impl Default for Challenges {
     }
 }
 
+/// No session: "removed" when that device was signed out for good, and only then. A phone takes its
+/// mail and drafts off on that word, so a nonce that ran out, a service that began again, a device
+/// it never knew, a list that can't be read, or a Mac that another removed (its list says nothing
+/// certain of the phones paired on it) is "unauthorized", which says nothing of the kind.
+fn turned_down(served: &Served, device: &str) -> Response {
+    let here = || served.auth.devices().iter().any(|d| d.id == device);
+    if device_id(device) && served.mesh.says_removed(device) && !here() {
+        served.mesh.told(device);
+        return http::error_words(StatusCode::UNAUTHORIZED, "removed", &inbox_api::connect::said(inbox_api::connect::REMOVED, &served.mesh.phone_was(device)));
+    }
+    error(StatusCode::UNAUTHORIZED, "unauthorized")
+}
+
 async fn challenge(State(served): State<Arc<Served>>, body: Body) -> Response {
     let request: ChallengeRequest = match sent(body).await {
         Ok(request) => request,
@@ -455,7 +485,7 @@ async fn challenge(State(served): State<Arc<Served>>, body: Body) -> Response {
     let given = (device_id(&request.device) && served.mesh.device(&request.device).is_some()).then(|| served.mesh.challenges.give(&request.device)).flatten();
     let (Some(nonce), Some(server)) = (given, served.mesh.id()) else {
         served.guard.serve_wait().await;
-        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+        return turned_down(&served, &request.device);
     };
     json(StatusCode::OK, &Challenge { nonce: base64(&nonce), server, expires_in: CHALLENGE.as_secs() })
 }
@@ -465,8 +495,18 @@ async fn session(State(served): State<Arc<Served>>, headers: HeaderMap, Extensio
         Ok(request) => request,
         Err(response) => return response,
     };
+    let here = matches!(at.host, crate::guard::Host::Loopback(_));
+    // A program of this computer has its sessions here alone, whoever holds its key.
+    if !here && served.auth.is_here(&request.device) {
+        served.guard.serve_wait().await;
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
     match key_session(&served, &headers, &request) {
         Ok(session) => {
+            // (Not a phone let in by the window's code, wherever it is tried.)
+            if here && session.device.phone.is_none() {
+                served.auth.set_here(&session.device.id);
+            }
             let principal = Principal::Device(session.device.id.clone());
             at.place.signed_in(&served.guard.standing(principal, served.auth.generation(), at.host.clone()));
             let device = session.device;
@@ -476,7 +516,7 @@ async fn session(State(served): State<Arc<Served>>, headers: HeaderMap, Extensio
         Err(StatusCode::CONFLICT) => error(StatusCode::CONFLICT, STALE_LIST),
         Err(StatusCode::UNAUTHORIZED) => {
             served.guard.serve_wait().await;
-            error(StatusCode::UNAUTHORIZED, "unauthorized")
+            turned_down(&served, &request.device)
         }
         Err(status) => empty(status),
     }
@@ -511,7 +551,7 @@ fn key_session(served: &Served, headers: &HeaderMap, request: &KeySessionRequest
     Ok(session)
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     URL_SAFE_NO_PAD.encode(bytes)
 }
@@ -543,10 +583,11 @@ pub fn listener(served: Arc<Served>) -> Router {
         .fallback(|| async { empty(StatusCode::NOT_FOUND) })
         .method_not_allowed_fallback(|| async { empty(StatusCode::NOT_FOUND) })
         .with_state(served.clone());
-    Router::new().fallback(move |request: Request| dispatch(served.clone(), main.clone(), mesh.clone(), request))
+    let phones = phones::listener().with_state(served.clone());
+    Router::new().fallback(move |request: Request| dispatch(served.clone(), main.clone(), mesh.clone(), phones.clone(), request))
 }
 
-async fn dispatch(served: Arc<Served>, main: Router, mesh: Router, mut request: Request) -> Response {
+async fn dispatch(served: Arc<Served>, main: Router, mesh: Router, phones: Router, mut request: Request) -> Response {
     let (Some(place), Some(_proved)) = (request.extensions().get::<Arc<Place>>().cloned(), request.extensions().get::<Proved>()) else {
         return http::answered(empty(StatusCode::INTERNAL_SERVER_ERROR));
     };
@@ -554,12 +595,25 @@ async fn dispatch(served: Arc<Served>, main: Router, mesh: Router, mut request: 
         return http::answered(empty(StatusCode::MISDIRECTED_REQUEST));
     };
     let path = request.uri().path();
+    // A phone with the code the Mac's window shows, or waiting for the answer: only while there is one.
+    let phone = *request.method() == Method::POST && phones::is_path(path) && served.mesh.phones.open();
     // A Mac alone (no other Macs, no device's key) is there only to be joined: no device is served
-    // here. (What a server asks takes a key the list has; a removed one is told so.)
-    if served.mesh.lone() && !path.starts_with("/mesh/v1/") {
+    // here. (What a server asks takes a key the list has; a removed one is told so.) One that is there
+    // for a phone alone answers that phone and nothing else.
+    // Or one that was signed out: it hears that, and nothing else.
+    let farewell = served.mesh.farewell();
+    // Whether Aplos runs here is nobody's business at this address: a proxy asks at its own.
+    if path == "/api/health" {
         return http::answered(empty(StatusCode::NOT_FOUND));
     }
-    let mut to = if path.starts_with("/mesh/v1/") {
+    let for_phones = (served.mesh.phones.open() || farewell) && !served.mesh.joinable();
+    let asks = farewell && *request.method() == Method::POST && path == "/auth/key/challenge";
+    if served.mesh.lone() && !phone && !asks && (for_phones || !path.starts_with("/mesh/v1/")) {
+        return http::answered(empty(StatusCode::NOT_FOUND));
+    }
+    let mut to = if phone {
+        phones
+    } else if path.starts_with("/mesh/v1/") {
         request.extensions_mut().insert(Arrival { host, place });
         mesh
     } else if *request.method() == Method::POST && matches!(path, "/auth/key/challenge" | "/auth/key/session") {

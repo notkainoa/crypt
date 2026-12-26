@@ -671,7 +671,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("inbox-b16-unit-{label}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let place = Place::Lab(Lab { port: 0, machine: format!("m-{label}"), name: label.to_owned(), others: Arc::default() });
+        let place = Place::Lab(Lab { port: 0, machine: format!("m-{label}"), name: label.to_owned(), ..Lab::default() });
         let core = Core::open(&dir, "lab", false, place, tokio::runtime::Handle::current()).await;
         (TempDir(dir), core)
     }

@@ -8,9 +8,13 @@
 //! text to the list, ⌘K's field closing, a tab's list landing) kept the old shape until the hand
 //! moved. Rune could set the cursor itself as it invalidates (its macOS `window_cursor` already
 //! does with `set_ns_cursor` when the rects are off); until it does, this follows
-//! `invalidateCursorRectsForView:` on winit's window class with a mouse-moved event at the
+//! `invalidateCursorRectsForView:` of winit's windows with a mouse-moved event at the
 //! pointer's own place, which makes AppKit apply the new rects now. The app sees a move to where
 //! the pointer already is, which moves nothing (Mail::hover ignores the same point).
+//!
+//! It goes into NSWindow's own method and leaves winit's class as it is. Rune adds the same method to
+//! winit's class when it opens an overlay (`platform/macos/panel_bridge.rs`), and refuses a class that
+//! has one already: with ours there, no overlay ever opened, the login code's card among them.
 
 /// Makes the pointer's shape change in the frame the layout under it does (see the module).
 /// True once installed; call it again until then (winit's window class exists once a window does).
@@ -72,6 +76,13 @@ mod mac {
             let f: extern "C" fn(Id, Sel, Id) = unsafe { std::mem::transmute::<usize, extern "C" fn(Id, Sel, Id)>(original) };
             f(window, cmd, view);
         }
+        // Every window comes through here: a file panel's, an alert's, an overlay's. Only winit's own.
+        let Some(winit) = AnyClass::get("WinitWindow") else { return };
+        // SAFETY: a plain question to the window AppKit called with.
+        let ours: bool = unsafe { msg_send![window, isKindOfClass: winit] };
+        if !ours {
+            return;
+        }
         if QUEUED.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -107,10 +118,12 @@ mod mac {
         if DONE.load(Ordering::Relaxed) {
             return true;
         }
-        let Some(class) = AnyClass::get("WinitWindow") else { return false };
+        if AnyClass::get("WinitWindow").is_none() {
+            return false;
+        }
         let sel = sel!(invalidateCursorRectsForView:);
-        // SAFETY: main thread; NSWindow's method (WinitWindow doesn't declare its own), kept, and
-        // an override on winit's subclass that calls it first, for the process's life.
+        // SAFETY: main thread; NSWindow's method, kept, and one in its place that calls it first, for
+        // the process's life.
         unsafe {
             let ns_window = class!(NSWindow);
             let method = objc2::ffi::class_getInstanceMethod((ns_window as *const AnyClass).cast(), sel.as_ptr());
@@ -121,7 +134,7 @@ mod mac {
             ORIGINAL.store(original as usize, Ordering::Relaxed);
             let f: extern "C" fn(Id, Sel, Id) = invalidate;
             let imp = std::mem::transmute::<extern "C" fn(Id, Sel, Id), unsafe extern "C" fn()>(f);
-            objc2::ffi::class_replaceMethod((class as *const AnyClass).cast_mut().cast(), sel.as_ptr(), Some(imp), c"v@:@".as_ptr());
+            let _kept_above = objc2::ffi::method_setImplementation(method, Some(imp));
         }
         DONE.store(true, Ordering::Relaxed);
         true

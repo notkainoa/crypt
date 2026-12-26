@@ -167,19 +167,27 @@ pub fn facts(html: &str) -> Vec<MarkupFact> {
     out
 }
 /// Read a message's HTML (its first text/html part that isn't a file) for facts and keep them;
-/// the message is marked read either way. Returns how many it carries.
+/// the message is marked read either way, also when it can't be read: it is stored without facts, and isn't
+/// tried again each time it is fetched. Returns how many it carries.
 pub(crate) fn scan(db: &rusqlite::Connection, a: &str, m: &str) -> Result<usize> {
+    if db.prepare_cached("SELECT EXISTS(SELECT 1 FROM markup_scan WHERE a=?1 AND entry=?2)")?.query_row(params![a, m], |r| r.get::<_, bool>(0))? {
+        return Ok(0);
+    }
     // The message's own body only: never a part inside an attached or forwarded message (its
     // key is under a message/rfc822 part's: Gmail's gpart:2 then gpart:2.1; IMAP's sections).
     let row: Option<(Vec<u8>, String, Option<String>)> = db.query_row("SELECT p.original,p.id,d.charset FROM parts p LEFT JOIN mime_descriptor d ON(d.a,d.entry,d.part)=(p.a,p.entry,p.id) WHERE p.a=?1 AND p.entry=?2 AND p.filename IS NULL AND p.mime='text/html' AND p.original IS NOT NULL AND NOT EXISTS(SELECT 1 FROM parts m WHERE (m.a,m.entry)=(p.a,p.entry) AND m.mime='message/rfc822' AND (p.id LIKE m.id||'.%' OR p.id LIKE m.id||':%' OR p.id=m.id)) ORDER BY p.id LIMIT 1", params![a, m], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
     let Some((raw, key, charset)) = row else { return Ok(0) };
-    let found = if raw.len() > markup::MAX_HTML {
-        vec![]
-    } else {
+    let read = || {
+        if raw.len() > markup::MAX_HTML {
+            return vec![];
+        }
         let label = charset.as_deref().or_else(|| key.split(':').nth(3));
         let html = if key.starts_with("gpart:") { inbox_mail::html_body::gmail_decode(&raw, label) } else { inbox_mail::html_body::decode(&raw, label) };
+        crate::break_on_purpose("stored", &html);
         facts(&html)
     };
+    // What storing it leaves behind is one transaction, so a fault here may cost its facts and nothing more.
+    let found = inbox_domain::caught::once(|| ("stored", a, m, raw.len()), read).unwrap_or_default();
     db.execute("DELETE FROM mail_markup WHERE a=?1 AND entry=?2", params![a, m])?;
     for (i, f) in found.iter().enumerate() {
         db.execute("INSERT INTO mail_markup VALUES(?1,?2,?3,?4,?5,?6,?7)", params![a, m, i as i64, f.kind, f.name, f.target, f.domain])?;

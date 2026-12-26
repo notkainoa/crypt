@@ -40,7 +40,9 @@ Anything else is `421 Misdirected Request` with an empty body. An absolute-form 
 
 ## Signing in
 
-There are two ways in: the service password, and a one-use pairing code made on a signed-in client. Both end in one of three session kinds.
+There are two ways in: the service password, and a one-use pairing code made on this computer. Both end in one of three session kinds. (A phone connected from the app comes a third way: "Connecting a phone from the app".)
+
+**Every new device from elsewhere needs the person's yes on this computer,** whichever way it comes. At a proxy's or the tunnel's address `POST /auth/login` and `POST /auth/connect/<code>` therefore answer only once the person has: up to 18 seconds. `403 refused` is a no, `403 unanswered` nothing in time `409 busy` that another is being asked about (that code isn't spent), `429 later` that the password was used and not let in within the last five minutes: it asks nobody then. A code is spent before anybody is asked. This computer's own programs, at its loopback address, are let in at once; a session made there is good there alone. **No key goes from there into the list the person's Macs share,** with one exception: a program that shows the service's local secret as it redeems its code, which the app does to read through a linked Mac (its entry is called "Aplos Mail on …"). Anything else at that address gets a session without a key, `401` for a wrong secret (the code is then still good), and `403 here` at `POST /api/devices/key`. Versions before this one took a key from any program there. Such a key can't be told apart from a phone's for sure, so nothing is taken away by itself: it is in the list, by its name, to be disconnected.
 
 ### Password
 
@@ -56,18 +58,18 @@ A JSON request gets `200` and:
      "device":{"id":"026c10fd93a074cd","name":"Night Docs CLI","created_ms":1795925755401,
                "seen_ms":1795925755401,"expires_s":1798517755,"kind":"token"}}
 
-A browser form post (`Accept: text/html`) gets a `303` to `/` and a session cookie instead. A wrong password is `401`, `{"error":"unauthorized"}` for JSON, or the sign-in page again for a browser. `Basic` with the same username and password is accepted as an alternative on any route; it makes a `Password` principal, never a local one.
+A browser form post (`Accept: text/html`) gets a `303` to `/` and a session cookie instead. A wrong password is `401`, `{"error":"unauthorized"}` for JSON, or the sign-in page again for a browser. `Basic` with the same username and password is accepted as an alternative on any route at the loopback address; it makes a `Password` principal, never a local one. From elsewhere it only signs a device out (`DELETE /api/devices/<id>`): anything else is `401`.
 
 The service refuses a body over 8 KiB, and one that takes over 10 s. After three consecutive failures in the process, each further wrong password waits 250 ms, doubling to 5 s; a right one is answered at once. Failures are forgotten after a minute, and no more than 32 wrong attempts wait together.
 
 ### Pairing
 
-`POST /api/pair` (authenticated, body ignored) makes a code that signs another device in once, within five minutes. A browser's session on loopback may not (`403`, with a sentence in `error`): use the app's own window. The new session ends no later than that of the device that asked; one the app or the password asked for lasts its full time.
+`POST /api/pair` (this computer's own programs; body ignored) makes a code that signs another device in once, within five minutes. A signed-in device may not (`403`, with a sentence in `error`): no device lets another in.
 
     {"code":"Z97Bvx…","path":"/auth/connect/Z97Bvx…",
      "urls":["http://127.0.0.1:49732/auth/connect/Z97Bvx…"],"expires_in":300}
 
-`urls` is ordered: the tunnel's `https` URL first, then each allowed host's, and only a loopback URL when there is neither. The code is 22 base64url characters (16 random bytes). Up to 100 codes are live; the oldest goes.
+`urls` is ordered: the tunnel's `https` URL first, then each allowed host's, and only a loopback URL when there is neither. A Tailscale name (`*.ts.net`) is named with the port at which Tailscale leads to this service, and left out when it leads elsewhere: its plain address is often another program's. The code is 22 base64url characters (16 random bytes). Up to 100 codes are live; the oldest goes.
 
 On the device, open the URL. `GET /auth/connect/<code>` is an HTML page with one Connect button; opening it spends nothing, so a link preview is harmless. Spend the code with `POST` to the same path, either the page's form (which needs the service's own Origin) or JSON:
 
@@ -388,14 +390,64 @@ A device registers its P-256 key as it pairs (`key`), or once signed in with a t
 
 The signature (P-256, SHA-256) is over the UTF-8 bytes of `inbox-device-session-v1`, the server's id, the nonce as answered and the `Host` as sent, a line each, joined by `\n` with none at the end. A nonce is good once. The token is that Mac's own `token` session, for a day at most. `401` is an unknown or removed device, a wrong signature or a spent nonce. `409 {"error":"stale_list"}`: that Mac has compared lists with no other for a day, so it can't say the device wasn't removed; its sessions end with that day too. Signing a device out on any Mac, or removing the Mac that connected it, ends its sessions on every Mac as soon as each hears of it.
 
+### Connecting a phone from the app
+
+The Mac's window shows a code, the phone asks with it, and the person says yes on the Mac. No web certificate, no proxy and no setting of Tailscale's is needed: the phone comes to the private listener below and holds it to this Mac's key. Who could do what with a code, a phone or the network: [connect-iphone.md](connect-iphone.md).
+
+The app's own calls (this computer's programs alone):
+
+| Call | What |
+| --- | --- |
+| `GET /api/phone` | everything the page shows (below) |
+| `POST /api/phone/code` | a new code, five minutes; the one before it lives 20 seconds more. Answers as `GET`. `409`: `asking` (a phone waits for an answer), `no_way` (nothing listens where a phone could come), `no_key` |
+| `DELETE /api/phone/code` | the page closed: no code lives, and a phone that waits is refused. `204` |
+| `GET /api/phone/asking` | `{"asking":…}` alone: at once when a phone waits, else when one asks, or null after 10 seconds. For the question to come up wherever the person is |
+| `POST /api/phone/asking/{id}` `{"allow":bool}` | the person's answer, once. Answers as `GET`; `410` when that one isn't waiting any more, `409` when it couldn't be done: `not_connected`, `full` (eight of this Mac's devices are connected: one has to go first), `full_here` (the same, with other Macs linked: only what this one connected counts), `marks` (64 of this Mac's were disconnected, and none of them is ever forgotten), `no_room` (the list the Macs share is full, whoever filled it). Nothing was changed then |
+| `PUT /api/phone` `{"keep_awake":bool}` | no falling asleep by itself while plugged in and a phone is connected; off at first |
+| `DELETE /api/phone/old_way` `{"devices":[…]}` | the person's yes to taking away the connection the script set up: these devices, the Mac's Tailscale name, and Tailscale's own entry that leads here. `devices` has to be exactly `old_way.devices`. `200 {"address_gone":bool}`; `404 none`, `409 not_yet` (no phone has used the new way) or `409 changed`, and then nothing was done |
+| `DELETE /api/phone` | every phone that came this way is signed out, and the listener closes at once. `204` |
+
+    {"tailscale":"on","tailscale_account":"jordan@example.com","tailscale_iphone":"online","reach":["tailnet"],
+     "code":{"link":"aplos://pair?v=1&k=…&c=…&a=100.64.0.1:49741","expires_in":287},
+     "asking":null,"just_connected":null,
+     "phones":[{"id":"026c10fd93a074cd","name":"iPhone","model":"iPhone 16","connected":true,
+                "seen_ms":1795925747671,"added_ms":1795925747652,"old_way":false}],
+     "old_way":null,
+     "mac":{"portable":true,"on_battery":false,"sleeps_when_closed":true,"keep_awake":false},"trouble":null}
+
+`tailscale` is `missing`, `off`, `signed_out` or `on`; `tailscale_iphone` is `none`, `offline`, `online` or null. `asking` is `{"id","name","model","digits","expires_in","old_way"}`; with `old_way` it came by a link or the password, has 18 seconds, and `digits` is empty. `phones` is everything from elsewhere that can read the mail: phones, and any other app or browser that signed in at a proxy's or the tunnel's address, and what another of the person's Macs connected (`seen_ms` 0 until it has been here). `here` marks this computer's own programs, let in at its loopback address alone; a plain forward to that address (`ssh -L`) looks like one. `old_way` marks what came by a link or the password. `old_way` beside `phones` is null, or `{"devices":[ids],"ready":bool}` while the script's address is set up; `ready` once a phone connected the new way has signed in by its key. `trouble` is null, `no_way` or `no_key`.
+
+The phone's side, at the private listener alone, and only while a code lives or a phone waits (else `404`). In the link, `k` is the SHA-256 (base64url) of this Mac's public key (65 bytes), `c` the code, `a` the addresses, by commas. The phone takes a connection only from a server whose certificate has that key. It is asked for a certificate of its own and gives none.
+
+    POST /auth/phone/ask {"code":"…","name":"iPhone","model":"iPhone 16","key":"BASE64URL(65 bytes)",
+                          "commitment":"BASE64URL(32 bytes)","signature":"BASE64URL(DER ECDSA)"}
+    {"id":"…","nonce":"BASE64URL(32 bytes)"}
+
+The phone makes 32 random bytes, its nonce, and sends only `inbox_mesh::commitment(its key, its nonce)`. Once it has the Mac's nonce it shows its own, within 20 seconds and with one try, and only then is the person asked. So nobody between the two can choose a nonce that makes the digits match. A phone must never show its nonce first, and **one scan is one asking**: when `ask` or `open` fails, it doesn't begin again by itself with another nonce, since somebody between the two could go on until the digits match. When the answer to `open` is lost, it asks `wait`.
+
+    POST /auth/phone/open {"id":"…","nonce":"BASE64URL(32 bytes)"}
+    {"expires_in":120,"words":"Does your Mac show…"}
+
+`words`, here and in every answer below, is a finished sentence for the person, the same one the app's window uses (`inbox_api::connect`). A client shows it as it is and makes none of its own, except for not reaching the service at all.
+
+`signature` is over `inbox_mesh::pairing_proof`, as in "Pairing". `410 code` is a code that is unknown, used or over; `409 key` a key that was signed out before: make a new one. The code is spent. The six digits are `inbox_mesh::confirm_code((phone's key, phone's nonce), (Mac's key, Mac's nonce))`; the phone shows them while it waits:
+
+    POST /auth/phone/wait {"id":"…"}
+    {"state":"waiting","words":"…"}
+
+It answers as soon as the person does, or after 20 seconds with `waiting` (or `opening`, when the phone hasn't shown its nonce): ask again. `allowed`, `refused`, `expired` and `failed` are the end; `410` too. Once allowed, the phone signs in by its key (`/auth/key/challenge`, "A device's key"). When an answer was lost, trying that is how it finds out.
+
+A phone that was signed out hears `401 {"error":"removed"}` from `/auth/key/challenge`, and only on that word, asked twice, may it take everything off, what wasn't sent yet too. Every other `401` there is `unauthorized`: a question that ran out, a service that began again, a device it never knew, a list that can't be read, a Mac that another one removed. For the last phone, too, the listener stays to say so: until a day after it was told, for 30 days at most. It answers nothing else then: `/api/connect` and every other call are `404` there. So a phone that is held to the Mac's key asks `/auth/key/challenge` after a `404`, too, and not only after a `401`.
+
 ### The other Macs' listener
 
-It is there only while there is another Mac in the list, a device with a key, a live invitation, or an offer; TLS 1.3 alone, at port 49741 or the next twenty, on the tailnet's address (a tunnel's in 100.64.0.0/10) and, with `lan`, on private addresses. It never binds every address, and takes a connection at a tailnet address only from the tailnet. Its certificate is a key and nothing else: check that it is the server's.
+It is there only while there is another Mac in the list, a device with a key, a live invitation, an offer, or a phone's code; TLS 1.3 alone, at port 49741 or the next twenty, on the tailnet's address (a tunnel's in 100.64.0.0/10) and, with `lan`, on private addresses. It never binds every address, and takes a connection at a tailnet address only from the tailnet. Its certificate is a key and nothing else: check that it is the server's.
 
 | Path | Who | What |
 | --- | --- | --- |
 | `POST /auth/key/challenge`, `/auth/key/session` | open | as above |
-| `/api/*` | one Bearer token and no cookie | as everywhere; never local, no password |
+| `POST /auth/phone/ask`, `/auth/phone/wait` | a live code from the Mac's window | "Connecting a phone from the app" |
+| `/api/*`, not `/api/health` | one Bearer token and no cookie | as everywhere; never local, no password |
 | `POST /mesh/v1/join/preview`, `/mesh/v1/join` | a live invitation's code; joining also proves a key | 8 KiB |
 | `GET /mesh/v1/offer`, `/mesh/v1/pair…` | the same tailnet user's computers, while it is offered | its name; a pairing |
 | `POST /mesh/v1/list` | a Mac in the list, by its key | both lists, merged |

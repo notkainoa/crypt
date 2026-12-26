@@ -88,8 +88,15 @@ const MAX_VERSION: usize = 32;
 const MAX_ACCOUNT: usize = 128;
 /// The most server vouchers one member may add, so one member's flood leaves room for a removal.
 const MAX_SERVERS_PER_MEMBER: usize = 8;
-/// The most device vouchers one member may add.
+/// The most devices of one member's adding that aren't removed ("eight", in the app's words). A phone
+/// has a new key each time it is connected, so one that is gone takes nobody's place. Asked only where
+/// one is added: a list from another is read whatever it holds, up to MAX_DEVICES.
 const MAX_DEVICES_PER_MEMBER: usize = 8;
+/// The most removed ones of one member's adding. They stay for good, so that their keys never come back.
+const MAX_REMOVED_PER_MEMBER: usize = 64;
+/// From this many bytes on no device is added, whoever filled them: a list over MAX_BYTES can't be read
+/// any more, and what is removed must still fit.
+const ROOM_FOR_DEVICES: usize = MAX_BYTES / 2;
 /// The most preferences one member may set.
 const MAX_PREFERENCES_PER_MEMBER: usize = 8;
 /// What every entry is signed under, so one kind's signature is never another's and another mesh's.
@@ -114,6 +121,11 @@ struct DeviceBody {
     key: PublicKey,
     added_by: ServerId,
     added_ms: i64,
+}
+impl From<&Device> for DeviceBody {
+    fn from(d: &Device) -> DeviceBody {
+        DeviceBody { id: d.id.clone(), name: d.name.clone(), key: d.key, added_by: d.added_by.clone(), added_ms: d.added_ms }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -289,12 +301,13 @@ impl List {
         self.revision = self.revision.saturating_add(1);
         Ok(())
     }
-    pub fn add_device(&mut self, by: &Identity, device: Device) -> Result<(), Error> {
+    /// Whether `add_device` would take it, and nothing is changed: for whoever has something else to do first.
+    pub fn may_add_device(&self, by: &Identity, device: &Device) -> Result<(), Error> {
         let by_id = by.id();
         let Some(member) = self.server(&by_id.0) else {
             return Err(if self.removed(&by_id.0) { Error::Removed } else { Error::Invalid });
         };
-        if member.key != by.public() || !device_ok(&device) || device.added_by != by_id || device.removed_ms.is_some() {
+        if member.key != by.public() || !device_ok(device) || device.added_by != by_id || device.removed_ms.is_some() {
             return Err(Error::Invalid);
         }
         if self.entries.iter().any(|entry| entry.body.key == device.key) {
@@ -305,28 +318,31 @@ impl List {
         if self.device_dead(&device.id, &device.key) {
             return Err(Error::Removed);
         }
-        let body = DeviceBody {
-            id: device.id,
-            name: device.name,
-            key: device.key,
-            added_by: device.added_by,
-            added_ms: device.added_ms,
-        };
-        if let Some(mine) = self
-            .devices
-            .iter()
-            .find(|d| d.body.id == body.id && d.body.added_by == body.added_by)
-        {
-            return if mine.body == body { Ok(()) } else { Err(Error::Invalid) };
+        if let Some(mine) = self.devices.iter().find(|d| d.body.id == device.id && d.body.added_by == device.added_by) {
+            return if mine.body == DeviceBody::from(device) { Ok(()) } else { Err(Error::Invalid) };
         }
         // A second copy of an id under another key cannot be the same device.
-        if self.devices.iter().any(|d| d.body.id == body.id && d.body.key != body.key) {
+        if self.devices.iter().any(|d| d.body.id == device.id && d.body.key != device.key) {
             return Err(Error::Invalid);
         }
-        if self.devices.len() >= MAX_DEVICES
-            || self.devices.iter().filter(|device| device.body.added_by == by_id).count() >= MAX_DEVICES_PER_MEMBER
-        {
-            return Err(Error::Invalid);
+        let (there, gone): (Vec<&str>, Vec<&str>) = self.devices.iter().filter(|d| d.body.added_by == by_id).map(|d| d.body.id.as_str()).partition(|id| self.device(id).is_some());
+        if there.len() >= MAX_DEVICES_PER_MEMBER {
+            return Err(Error::Full);
+        }
+        if gone.len() >= MAX_REMOVED_PER_MEMBER {
+            return Err(Error::Marks);
+        }
+        if self.devices.len() >= MAX_DEVICES || self.to_bytes().len() >= ROOM_FOR_DEVICES {
+            return Err(Error::NoRoom);
+        }
+        Ok(())
+    }
+    pub fn add_device(&mut self, by: &Identity, device: Device) -> Result<(), Error> {
+        self.may_add_device(by, &device)?;
+        let body = DeviceBody::from(&device);
+        // The very same is there already.
+        if self.devices.iter().any(|d| d.body == body) {
+            return Ok(());
         }
         let sig = sign(by, "device", &self.mesh, &body);
         self.devices.push(Signed { body, sig });
@@ -2598,6 +2614,73 @@ mod tests {
         assert_eq!(again.to_bytes(), merged.to_bytes());
         assert!(again.device(&id).is_none());
         assert!(again.removed(&id));
+    }
+
+    /// Connected and disconnected again and again, a phone comes with another key each time.
+    #[test]
+    fn a_removed_device_takes_nobodys_place() {
+        let me = key();
+        let mut list = List::found(&me, "Mac", Kind::Desktop, 1);
+        for at in 0..3 * MAX_DEVICES_PER_MEMBER {
+            let phone = key();
+            ok(list.add_device(&me, device(&phone, &me, "iPhone", at as i64)));
+            assert_eq!(list.remove(&me, &did(&phone), &[], at as i64), [did(&phone)]);
+            // The service may begin anew between any two.
+            list = parsed(&list);
+        }
+        // Those that are there count.
+        let there: Vec<Identity> = (0..MAX_DEVICES_PER_MEMBER).map(|_| key()).collect();
+        for phone in &there {
+            ok(list.add_device(&me, device(phone, &me, "iPhone", 99)));
+        }
+        assert_eq!(list.add_device(&me, device(&key(), &me, "iPhone", 99)), Err(Error::Full));
+        assert_eq!(list.remove(&me, &did(&there[0]), &[], 100).len(), 1);
+        ok(list.add_device(&me, device(&key(), &me, "iPhone", 100)));
+        // Removed is removed: no place brings its key back.
+        assert!(list.remove(&me, &did(&there[1]), &[], 101).len() == 1 && list.add_device(&me, device(&there[1], &me, "iPhone", 102)).is_err());
+    }
+
+    /// The most there can be, on several Macs that each connect and disconnect: refused then, with nothing
+    /// old dropped, and what is there can still be removed and read.
+    #[test]
+    fn removed_devices_have_a_limit_and_none_is_dropped() {
+        let macs: Vec<Identity> = (0..4).map(|_| key()).collect();
+        let mut list = List::found(&macs[0], "Mac", Kind::Desktop, 1);
+        for mac in &macs[1..] {
+            ok(list.add_server(&macs[0], server(mac, &macs[0], "Mac", Kind::Desktop, 1)));
+        }
+        let (mut out, mut there, mut said) = (vec![], vec![], vec![]);
+        let name = "n".repeat(MAX_NAME);
+        for (at, mac) in macs.iter().enumerate() {
+            let last = key();
+            if list.add_device(mac, device(&last, mac, &name, i64::MAX)).is_ok() {
+                there.push(did(&last));
+            }
+            let mut times = 0;
+            let refused = loop {
+                let phone = key();
+                if let Err(refused) = list.add_device(mac, device(&phone, mac, &name, i64::MAX)) {
+                    break refused;
+                }
+                assert_eq!(list.remove(mac, &did(&phone), &[], i64::MAX), [did(&phone)]);
+                out.push((phone, mac));
+                times += 1;
+            };
+            // Whoever has used up their own is told so; the later ones find the others' and no room.
+            assert!(if times == MAX_REMOVED_PER_MEMBER { refused == Error::Marks } else { at > 0 && refused == Error::NoRoom }, "{at}: {refused:?} after {times}");
+            assert_eq!(list.may_add_device(mac, &device(&key(), mac, "iPhone", 1)), Err(refused));
+            said.push(refused);
+        }
+        assert!(said[0] == Error::Marks && said[3] == Error::NoRoom, "{said:?}");
+        for id in &there {
+            assert_eq!(list.remove(&macs[0], id, &[], 2).len(), 1);
+        }
+        assert!(list.to_bytes().len() < MAX_BYTES, "{}", list.to_bytes().len());
+        let mut again = parsed(&list);
+        for (phone, mac) in &out {
+            assert!(again.removed(&did(phone)) && again.device(&did(phone)).is_none());
+            assert!(again.add_device(mac, device(phone, mac, "iPhone", 3)).is_err());
+        }
     }
 
     #[test]

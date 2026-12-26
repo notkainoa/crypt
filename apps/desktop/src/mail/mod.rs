@@ -45,6 +45,7 @@ pub mod splits;
 pub mod splitview;
 pub use inbox_engine::ai::glance;
 pub mod smart;
+pub mod login_card;
 pub mod signin;
 pub mod stopped;
 pub mod trackers;
