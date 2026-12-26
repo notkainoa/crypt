@@ -333,7 +333,10 @@ impl Default for Onboard {
 impl Onboard {
     /// The app was closed before its setup was finished: it's up again, before any mail shows.
     pub fn resume_setup(&mut self) {
-        self.setup = Some(setup::Setup::new(0.0));
+        let mut x = setup::Setup::new(0.0);
+        // (An AI may have been on and off again before it was closed: nothing is said of who sorted.)
+        x.by_rules = Some(false);
+        self.setup = Some(x);
         self.unfinished = true;
         self.shown = true;
         self.intro = Intro::Done;

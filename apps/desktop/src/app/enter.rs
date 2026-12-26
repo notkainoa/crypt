@@ -92,6 +92,11 @@ pub(super) fn on_a_button(s: &mut App, tx: &Tx) {
 /// they went to the list, and Tab began again at the top of the window.
 pub(super) fn back_to_the_button(s: &mut App, tx: &mut Tx) {
     let sheet = sheet_up(s);
+    // The setup sees to its own: its page can change under a sheet, and a button from before it is gone.
+    if s.onboard.setup.is_some() {
+        s.from_button = From { sheet, ..From::default() };
+        return;
+    }
     match (s.from_button.sheet, sheet) {
         (false, true) => s.from_button.under = s.from_button.last.take(),
         (true, false) => {
