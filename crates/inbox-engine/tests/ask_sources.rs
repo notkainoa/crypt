@@ -270,3 +270,22 @@ fn mail_that_is_not_here_yet_is_read_in_part() {
     let asked = app.ask("Do we sign the studio lease on Friday?", beside("work", "open"), None);
     assert_eq!(asked.sources, [("open".to_owned(), true)]);
 }
+
+/// Where nobody can be asked, the box says why. An answer put together here from the person's own mail
+/// called itself the demo's, and told them to add the key they had.
+#[test]
+fn nobody_to_ask_is_said_and_answered_by_nobody() {
+    let mut app = App::new("nobody");
+    let mut why = |app: &mut App| {
+        let asked = app.ask("When is lunch?", AiChatScope::AllMail, None);
+        assert_eq!((asked.sent.as_str(), asked.sources.len()), ("", 0));
+        let Answer::AiChatMessages(said) = app.tell(Command::AiChatLoad { session_id: asked.session.clone() }) else { panic!("no chat") };
+        assert!(said.iter().all(|m| m.role == inbox_api::AiChatRole::User || m.text.is_empty()), "{said:?}");
+        asked.failed.expect("said")
+    };
+    app.tell(Command::NetworkChanged(inbox_api::NetworkPath::Offline));
+    assert_eq!(why(&mut app), "offline");
+    app.tell(Command::NetworkChanged(inbox_api::NetworkPath::Unmetered));
+    app.tell(Command::AiKeyClear { provider: AiProviderId::OpenAi });
+    assert_eq!(why(&mut app), "notConfigured");
+}

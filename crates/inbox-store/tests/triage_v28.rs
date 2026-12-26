@@ -1267,6 +1267,7 @@ fn ai_chat_sessions_messages_streaming_settlement_and_cascade_delete() {
         status: AiChatMessageStatus::Done,
         created_ms: t + 10,
         model: None,
+        stays_here: false,
     };
     st.put_chat_message(&user_msg).unwrap();
 
@@ -1281,6 +1282,7 @@ fn ai_chat_sessions_messages_streaming_settlement_and_cascade_delete() {
         status: AiChatMessageStatus::Streaming,
         created_ms: t + 20,
         model: Some("gemini-2.5-pro".into()),
+        stays_here: false,
     };
     st.put_chat_message(&asst_msg).unwrap();
 
@@ -1321,6 +1323,7 @@ fn ai_chat_sessions_messages_streaming_settlement_and_cascade_delete() {
         status: AiChatMessageStatus::Streaming,
         created_ms: t + 200,
         model: Some("claude-sonnet-4-5".into()),
+        stays_here: false,
     };
     st.put_chat_message(&stale_msg).unwrap();
 

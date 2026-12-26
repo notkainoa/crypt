@@ -2049,6 +2049,10 @@ fn chat_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSidebarSt
                 turn = turn.child(sources);
             }
             turn = turn.children(in_part.map(|line| quiet_line(k, line)));
+            // Said once, under the last of them.
+            if msg.stays_here && !state.messages[idx + 1..].iter().any(|m| m.stays_here) {
+                turn = turn.child(quiet_line(k, "If you go on, the answers up to here aren't sent along."));
+            }
             for prop in &msg.proposals {
                 turn = turn.child(proposal_card::<S>(k, state, prop));
             }

@@ -1304,6 +1304,7 @@ impl Worker {
     pub(super) fn open_disconnect(&mut self) -> Result<Answer> {
         self.open.line.fetch_add(1, Ordering::SeqCst);
         self.open.generation.fetch_add(1, Ordering::SeqCst);
+        self.stop_chats_at(|provider, _| provider == AiProviderId::OpenCode);
         self.open.client = None;
         if let Some(address) = self.open.link.address.clone() {
             let host = reqwest::Url::parse(&address)

@@ -202,6 +202,15 @@ impl ProviderError {
         }
     }
 
+    /// Whether the provider never began on the request: it refused it, or was never reached.
+    pub fn took_nothing(&self) -> bool {
+        match self {
+            Self::Network(said) => ["Could not reach ", "Could not connect ", "OpenCode isn't running"].iter().any(|s| said.starts_with(s)),
+            Self::Malformed(_) | Self::Cancelled => false,
+            _ => true,
+        }
+    }
+
     pub fn is_auth(&self) -> bool {
         matches!(self, Self::Auth(_))
     }

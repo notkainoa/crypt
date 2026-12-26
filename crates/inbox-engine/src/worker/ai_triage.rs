@@ -307,6 +307,10 @@ impl Worker {
             // Sorting again with another AI, or none, is no second press of the same.
             self.triage.retriage_cooldown_until = None;
         }
+        // Another provider or address from now on: no question goes on at the one before.
+        self.stop_chats_at(|provider, base| {
+            provider != saved.provider || provider != AiProviderId::OpenCode && provider::resolve_base_url(provider, saved.custom_base_url.as_deref()).ok().as_deref() != Some(base)
+        });
         self.open_configured(&saved);
         self.triage_from_anew();
         if asks_another(&current, &saved) {
@@ -379,6 +383,7 @@ impl Worker {
             submission::now(),
         )?;
         self.triage.model_cache.remove(&provider);
+        self.stop_chats_at(|asked, _| asked == provider);
         if self.triage.auth_paused == Some(provider) {
             self.triage.auth_paused = None;
         }
@@ -408,6 +413,7 @@ impl Worker {
         self.store
             .set_ai_key_source(provider, None, KeySource::None, submission::now())?;
         self.triage.model_cache.remove(&provider);
+        self.stop_chats_at(|asked, _| asked == provider);
         if self.triage.auth_paused == Some(provider) {
             self.triage.auth_paused = None;
         }
@@ -625,7 +631,7 @@ impl Worker {
 
     /// The demo profile, the only place stock words may stand in for a model: on a real account
     /// they would answer ("That works for me") in the person's name.
-    fn stock_words_allowed(&self) -> bool {
+    pub(super) fn stock_words_allowed(&self) -> bool {
         self.demo
             || (self.store.has_only_synthetic_accounts().unwrap_or(false)
                 && !secrets::demo_live_ai_allowed())

@@ -16,6 +16,18 @@ use crate::ai::{
 /// Maximum concurrent active AI chat runs tracked by the worker.
 const MAX_ACTIVE_CHAT_RUNS: usize = 8;
 
+/// Why a question went to no AI, and what the person can do about it.
+fn nobody_to_ask(why: &str) -> &'static str {
+    match why {
+        "offline" => "You're offline, so the AI can't be asked. Try again when you're connected.",
+        "notConfigured" => "Connect an AI in Settings › Sorting and AI to ask about your mail.",
+        "openCodeAway" => "OpenCode isn't running. Start it in Settings › Sorting and AI.",
+        "budget" => "Today's AI limit is used up. You can raise it in Settings › Sorting and AI.",
+        "auth" => "The AI key was refused. Check it in Settings › Sorting and AI.",
+        _ => "The AI can't be reached. Check its address in Settings › Sorting and AI.",
+    }
+}
+
 impl Worker {
     /// Start a streaming multi-turn AI chat turn off the actor.
     pub(super) fn aplos_chat_send(&mut self, id: u64, req: AiChatRequest) -> Result<()> {
@@ -35,74 +47,63 @@ impl Worker {
         let live_target = if self.path == NetworkPath::Offline
             && !matches!(cfg.provider, AiProviderId::Ollama | AiProviderId::OpenCode)
         {
-            None
+            Err("offline")
         } else {
-            self.ai_target(&cfg, None, true, true)
-                .ok()
-                .flatten()
+            match self.ai_target(&cfg, None, true, true) {
+                Ok(Some(t)) => Ok(t),
+                Ok(None) if cfg.provider == AiProviderId::OpenCode && self.open.link.on && !cfg.chat_model.is_empty() => Err("openCodeAway"),
+                Ok(None) => Err("notConfigured"),
+                Err(e) => Err(e.code()),
+            }
         };
 
-        let mut budget_denied = false;
+        // Why nobody can be asked. Only the demo answers all the same, from its made-up mail.
+        let mut denied: Option<&'static str> = None;
+        let mut room = chat_engine::Room::default();
         let (target, reserved_tokens) = match live_target {
-            Some(t) => {
+            Ok(t) => {
+                // What was said before in the chat goes along, also with the second request.
+                let before = req.session_id.as_deref().filter(|s| !s.trim().is_empty()).map(|s| self.store.chat_messages_to_send(s)).transpose()?.unwrap_or_default();
+                let before = chat_engine::history_tokens(&before);
+                let est = provider::estimate_tokens(text).saturating_add(2_500).saturating_add(before);
                 // Interactive lane gets a 25% headroom reserve above the daily background cap.
-                let est = provider::estimate_tokens(text).saturating_add(2_500);
                 let interactive_cap = cfg
                     .daily_token_cap
                     .saturating_add(cfg.daily_token_cap / 4);
-                if self
+                // Set aside for reading more, where who answers takes that in; without it, the least.
+                let most = est.saturating_add(chat_engine::MORE_TOKENS).saturating_add(before);
+                if chat_engine::Room::of(t.provider, true) == chat_engine::Room::More
+                    && self.store.reserve_ai_tokens(now, "interactive", most, interactive_cap)?
+                {
+                    room = chat_engine::Room::More;
+                    (Some(t), most)
+                } else if self
                     .store
                     .reserve_ai_tokens(now, "interactive", est, interactive_cap)?
                 {
+                    room = chat_engine::Room::of(t.provider, false);
                     (Some(t), est)
                 } else {
-                    budget_denied = true;
+                    denied = Some("budget");
                     (None, 0)
                 }
             }
-            None => (None, 0),
-        };
-
-        let session_id = match req.session_id {
-            Some(s) if !s.trim().is_empty() => s,
-            _ => {
-                let s = uuid::Uuid::new_v4().to_string();
-                let title: String = text.chars().take(60).collect();
-                self.store.create_chat_session(&s, &title, &req.scope, now)?;
-                s
+            Err(why) => {
+                denied = (!self.stock_words_allowed()).then_some(why);
+                (None, 0)
             }
         };
 
-        // Persist user turn.
-        self.store.put_chat_message(&AiChatMessage {
-            id: uuid::Uuid::new_v4().to_string(),
-            session_id: session_id.clone(),
-            role: AiChatRole::User,
-            text: text.to_owned(),
-            scope: req.scope.clone(),
-            status: AiChatMessageStatus::Done,
-            created_ms: now,
-            ..AiChatMessage::default()
-        })?;
-
-        // Load multi-turn history before inserting the new streaming placeholder.
-        let history = self.store.chat_messages_to_send(&session_id)?;
-
-        let assistant_msg_id = uuid::Uuid::new_v4().to_string();
+        let (session_id, history, assistant_msg_id) = match self.chat_begin(req.session_id, text, &req.scope, now, denied.is_some()) {
+            Ok(begun) => begun,
+            Err(e) => {
+                crate::log::ok_or_note("release chat tokens", self.store.release_ai_tokens(now, "interactive", reserved_tokens));
+                return Err(e);
+            }
+        };
         let run_id = uuid::Uuid::new_v4().to_string();
 
-        if budget_denied {
-            // Daily budget exhausted -> persist failed turn, reply started, emit terminal error.
-            self.store.put_chat_message(&AiChatMessage {
-                id: assistant_msg_id,
-                session_id: session_id.clone(),
-                role: AiChatRole::Assistant,
-                text: String::new(),
-                scope: req.scope,
-                status: AiChatMessageStatus::Failed,
-                created_ms: now + 1,
-                ..AiChatMessage::default()
-            })?;
+        if let Some(why) = denied {
             self.reply(
                 id,
                 Ok(Answer::AiChatStarted(AiChatStarted {
@@ -114,29 +115,19 @@ impl Worker {
                 run_id,
                 event: AiChatEvent::Error {
                     seq: 0,
-                    code: "budget".into(),
-                    message: "Daily AI token limit reached. Raise the limit in Settings › Sorting and AI."
-                        .into(),
+                    code: why.into(),
+                    message: nobody_to_ask(why).into(),
                 },
             });
             return Ok(());
         }
 
-        // Persist streaming assistant placeholder so a crash/restart settles it cleanly (Wave 4A O5).
-        self.store.put_chat_message(&AiChatMessage {
-            id: assistant_msg_id.clone(),
-            session_id: session_id.clone(),
-            role: AiChatRole::Assistant,
-            text: String::new(),
-            scope: req.scope.clone(),
-            status: AiChatMessageStatus::Streaming,
-            created_ms: now + 1,
-            ..AiChatMessage::default()
-        })?;
-
         let cancel = CancelToken::new();
         self.chat_runs
             .insert(run_id.clone(), (session_id.clone(), cancel.clone()));
+        if let Some(t) = &target {
+            self.chat_asks.insert(run_id.clone(), (t.provider, t.base_url.clone()));
+        }
 
         // Answer `AiChatStarted` immediately without blocking on retrieval or LLM I/O.
         // No fallible `?` operations remain after this point.
@@ -157,6 +148,7 @@ impl Worker {
             scope: req.scope,
             history,
             target,
+            room,
             clock: LocalClock::now(),
             events: self.events.clone(),
             wake: self.wake.clone(),
@@ -176,6 +168,52 @@ impl Worker {
         Ok(())
     }
 
+    /// Keeps the question and an empty answer to it (a failed one when nobody can be asked, else
+    /// one being written, so that a crash or restart settles it). Answers the chat, what was said in it
+    /// up to and with this question, and the answer's id.
+    fn chat_begin(&mut self, session: Option<String>, text: &str, scope: &AiChatScope, now: i64, denied: bool) -> Result<(String, Vec<AiChatMessage>, String)> {
+        let session_id = match session {
+            Some(s) if !s.trim().is_empty() => s,
+            _ => {
+                let s = uuid::Uuid::new_v4().to_string();
+                let title: String = text.chars().take(60).collect();
+                self.store.create_chat_session(&s, &title, scope, now)?;
+                s
+            }
+        };
+        self.store.put_chat_message(&AiChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_id: session_id.clone(),
+            role: AiChatRole::User,
+            text: text.to_owned(),
+            scope: scope.clone(),
+            status: AiChatMessageStatus::Done,
+            created_ms: now,
+            ..AiChatMessage::default()
+        })?;
+        let history = self.store.chat_messages_to_send(&session_id)?;
+        let answer = uuid::Uuid::new_v4().to_string();
+        self.store.put_chat_message(&AiChatMessage {
+            id: answer.clone(),
+            session_id: session_id.clone(),
+            role: AiChatRole::Assistant,
+            scope: scope.clone(),
+            status: if denied { AiChatMessageStatus::Failed } else { AiChatMessageStatus::Streaming },
+            created_ms: now + 1,
+            ..AiChatMessage::default()
+        })?;
+        Ok((session_id, history, answer))
+    }
+
+    /// Every answer being written at one of these ends where it is, and asks nothing more.
+    pub(super) fn stop_chats_at(&self, which: impl Fn(AiProviderId, &str) -> bool) {
+        for (run, (_, stop)) in &self.chat_runs {
+            if self.chat_asks.get(run).is_some_and(|(provider, base)| which(*provider, base)) {
+                stop.cancel();
+            }
+        }
+    }
+
     /// Settle a finished/cancelled/failed off-actor chat turn back on the single writer actor.
     pub(super) fn aplos_chat_settle(
         &mut self,
@@ -183,6 +221,7 @@ impl Worker {
         settlement: ChatRunSettlement,
     ) {
         self.chat_runs.remove(&settlement.run_id);
+        self.chat_asks.remove(&settlement.run_id);
         let now = submission::now();
         if let Some(p) = settlement.provider
             && (reserved_tokens > 0 || settlement.usage.total() > 0)
@@ -207,6 +246,8 @@ impl Worker {
                     cost,
                 ),
             );
+        } else if reserved_tokens > 0 {
+            crate::log::ok_or_note("release chat tokens", self.store.release_ai_tokens(now, "interactive", reserved_tokens));
         }
         crate::log::ok_or_note(
             "persist chat message",

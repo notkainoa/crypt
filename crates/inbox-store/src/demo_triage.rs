@@ -282,6 +282,7 @@ fn seed_demo_chat_sessions(store: &mut Store, now_ms: i64) -> Result<()> {
             status: AiChatMessageStatus::Done,
             created_ms: t0,
             model: None,
+            stays_here: false,
         })?;
         store.put_chat_message(&AiChatMessage {
             id: "demo-chat-invoices-m2".into(),
@@ -294,6 +295,7 @@ fn seed_demo_chat_sessions(store: &mut Store, now_ms: i64) -> Result<()> {
             status: AiChatMessageStatus::Done,
             created_ms: t0 + min_ms,
             model: Some(DEMO_MODEL.into()),
+            stays_here: false,
         })?;
         store.put_chat_message(&AiChatMessage {
             id: "demo-chat-invoices-m3".into(),
@@ -306,6 +308,7 @@ fn seed_demo_chat_sessions(store: &mut Store, now_ms: i64) -> Result<()> {
             status: AiChatMessageStatus::Done,
             created_ms: t0 + 5 * min_ms,
             model: None,
+            stays_here: false,
         })?;
         store.put_chat_message(&AiChatMessage {
             id: "demo-chat-invoices-m4".into(),
@@ -318,6 +321,7 @@ fn seed_demo_chat_sessions(store: &mut Store, now_ms: i64) -> Result<()> {
             status: AiChatMessageStatus::Done,
             created_ms: t0 + 6 * min_ms,
             model: Some(DEMO_MODEL.into()),
+            stays_here: false,
         })?;
     }
 
@@ -343,6 +347,7 @@ fn seed_demo_chat_sessions(store: &mut Store, now_ms: i64) -> Result<()> {
             status: AiChatMessageStatus::Done,
             created_ms: t0,
             model: None,
+            stays_here: false,
         })?;
         store.put_chat_message(&AiChatMessage {
             id: "demo-chat-flight-m2".into(),
@@ -355,6 +360,7 @@ fn seed_demo_chat_sessions(store: &mut Store, now_ms: i64) -> Result<()> {
             status: AiChatMessageStatus::Done,
             created_ms: t0 + min_ms,
             model: Some(DEMO_MODEL.into()),
+            stays_here: false,
         })?;
     }
 
@@ -377,6 +383,7 @@ fn seed_demo_chat_sessions(store: &mut Store, now_ms: i64) -> Result<()> {
             status: AiChatMessageStatus::Done,
             created_ms: t0,
             model: None,
+            stays_here: false,
         })?;
         store.put_chat_message(&AiChatMessage {
             id: "demo-chat-budget-m2".into(),
@@ -389,6 +396,7 @@ fn seed_demo_chat_sessions(store: &mut Store, now_ms: i64) -> Result<()> {
             status: AiChatMessageStatus::Done,
             created_ms: t0 + min_ms,
             model: Some(DEMO_MODEL.into()),
+            stays_here: false,
         })?;
     }
 
@@ -411,6 +419,7 @@ fn seed_demo_chat_sessions(store: &mut Store, now_ms: i64) -> Result<()> {
             status: AiChatMessageStatus::Done,
             created_ms: t0,
             model: None,
+            stays_here: false,
         })?;
         store.put_chat_message(&AiChatMessage {
             id: "demo-chat-shipping-m2".into(),
@@ -423,6 +432,7 @@ fn seed_demo_chat_sessions(store: &mut Store, now_ms: i64) -> Result<()> {
             status: AiChatMessageStatus::Done,
             created_ms: t0 + min_ms,
             model: Some(DEMO_MODEL.into()),
+            stays_here: false,
         })?;
     }
 
@@ -445,6 +455,7 @@ fn seed_demo_chat_sessions(store: &mut Store, now_ms: i64) -> Result<()> {
             status: AiChatMessageStatus::Done,
             created_ms: t0,
             model: None,
+            stays_here: false,
         })?;
         store.put_chat_message(&AiChatMessage {
             id: "demo-chat-security-m2".into(),
@@ -457,6 +468,7 @@ fn seed_demo_chat_sessions(store: &mut Store, now_ms: i64) -> Result<()> {
             status: AiChatMessageStatus::Done,
             created_ms: t0 + min_ms,
             model: Some(DEMO_MODEL.into()),
+            stays_here: false,
         })?;
     }
 

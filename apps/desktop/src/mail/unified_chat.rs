@@ -727,6 +727,7 @@ impl UnifiedSidebarState {
             status: AiChatMessageStatus::Done,
             created_ms: now_ms,
             model: None,
+            stays_here: false,
         };
         self.messages.push(msg);
         self.clear_stream_buffers();
@@ -901,6 +902,7 @@ impl UnifiedSidebarState {
             status,
             created_ms: 0,
             model: None,
+            stays_here: false,
         });
     }
 }
@@ -1206,6 +1208,7 @@ mod tests {
                 status: AiChatMessageStatus::Done,
                 created_ms: 3000,
                 model: None,
+                stays_here: false,
             }],
         );
         st.switch_to_search();

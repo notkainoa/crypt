@@ -26,6 +26,8 @@ pub enum AiReq {
     TestProvider { provider: AiProviderId },
     FetchModels { provider: AiProviderId, force_refresh: bool },
     Status,
+    /// The same of a service from before `TriageTotals`: another Mac may still run one.
+    StatusBefore,
     RunInbox { mode: TriageRunMode, scope: Option<TriageCatchupScope> },
     ListRules,
     DeleteRule { account: String, sender: String, shape: String },
@@ -69,6 +71,7 @@ impl AiReq {
             AiReq::FetchModels { provider, force_refresh } => Command::AiFetchModels { provider, force_refresh },
             // (Without the counts of the four scopes: they take longest, and nothing here shows them.)
             AiReq::Status => Command::TriageTotals,
+            AiReq::StatusBefore => Command::TriageStatus,
             AiReq::RunInbox { mode, scope } => Command::TriageRunInbox { mode, scope },
             AiReq::ListRules => Command::TriageListRules,
             AiReq::DeleteRule { account, sender, shape } => Command::TriageDeleteRule { account, sender, shape },
@@ -583,6 +586,10 @@ impl AiState {
 
         let answer = match result {
             Ok(a) => a,
+            Err(Fault::Invalid) if matches!(req, AiReq::Status) => {
+                self.ask(AiReq::StatusBefore);
+                return;
+            }
             Err(f) => {
                 let err_sentence = crate::mail::dir::sentence(f).to_owned();
                 match &req {
@@ -737,6 +744,12 @@ mod tests {
         s.answered(AiReq::ConfigGet, Ok(Answer::AiConfig(AiConfigView::default())));
         assert!(s.config.is_some() && s.rev == rev_before + 1);
         assert!(matches!(AiReq::Status.command(), Command::TriageTotals));
+        // A service that doesn't know that question is asked the one it does, and nothing is said of it.
+        s.answered(AiReq::Status, Err(Fault::Invalid));
+        assert!(s.fault.is_none() && matches!(s.take_asks().as_slice(), [AiReq::StatusBefore]));
+        assert!(matches!(AiReq::StatusBefore.command(), Command::TriageStatus));
+        s.answered(AiReq::StatusBefore, Ok(Answer::TriageStatus(TriageStatus { total_count: 9, ..Default::default() })));
+        assert_eq!(s.status.as_ref().map(|s| s.total_count), Some(9));
     }
 
     /// Choosing or connecting OpenCode turns sorting by itself off in the engine: said until it is
