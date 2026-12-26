@@ -15,6 +15,10 @@ mod wire;
 pub use wire::{SIGN_IN_CUT, SIGN_IN_SILENT, tls_problem};
 tokio::task_local! { pub static INVENTORY_READ: Option<std::sync::Arc<dyn s::download::Download>>; }
 tokio::task_local! { pub static HISTORY: std::sync::Arc<s::download::Progress>; }
+/// Closes the connections no one is using (a sleep, another network).
+pub fn let_go() {
+    wire::let_go();
+}
 fn stage(name: &'static str, position: Option<(usize, usize)>) {
     let _observed = HISTORY.try_with(|p| p.stage(name, position));
 }
@@ -202,7 +206,7 @@ impl Cursor {
     }
 }
 struct State {
-    wire: wire::Wire,
+    wire: wire::Lease,
     plan: Option<Plan>,
     recent: Option<(String, u32, Vec<u32>)>,
     flag_scope: Option<(String, u32)>,
@@ -520,8 +524,9 @@ impl Imap {
         if seen.len() != (exists-start+1) as usize || hits.is_empty() && start > 1 { return Err(cause); }
         Ok(hits.into_iter().collect())
     }
-    /// Best-effort graceful LOGOUT on the underlying connection.
-    pub async fn logout(&self) {
+    /// Ends the connection, where a test's made-up server waits for that.
+    #[cfg(test)]
+    async fn logout(&self) {
         self.state.lock().await.wire.logout().await;
     }
     /// Wait in IDLE on the inbox (a connection of its own) until the server reports a change,
@@ -541,12 +546,10 @@ impl Imap {
         let mut st = self.state.lock().await;
         let stand = st.wire.examine_stand(&inbox.name).await?;
         if stand.newer_than(seen) && told != Some(stand) {
-            st.wire.logout().await;
             return Ok(Some(stand));
         }
         loop {
             if st.wire.idle(renew).await? {
-                st.wire.logout().await;
                 return Ok(None);
             }
         }
@@ -1934,10 +1937,8 @@ impl s::Source for Imap {
         })
     }
     fn close(&self) -> s::Call<'_, ()> {
-        Box::pin(async {
-            self.logout().await;
-            Ok(())
-        })
+        // (Dropped, its connection waits for the account's next work, or is closed.)
+        Box::pin(async { Ok(()) })
     }
     fn write_folders(&self) -> s::Call<'_, Vec<s::WritableFolder>> {
         Box::pin(self.writable_folders())

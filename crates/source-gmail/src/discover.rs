@@ -90,7 +90,7 @@ fn answer(address: &str, domain: &str, p: &Provider, source: DiscoverySource, na
 
 /// Recorded answers for tests: {"dns": {"MX d": ["host"], "SRV _imaps._tcp.d": [[prio, weight, port, "target"]]},
 /// "http": {"url": "body"}, "delay_ms": N, "offline": bool}.
-#[derive(Default, serde::Deserialize)]
+#[derive(Clone, Default, serde::Deserialize)]
 struct Recorded {
     #[serde(default)]
     dns: BTreeMap<String, Vec<serde_json::Value>>,
@@ -102,6 +102,9 @@ struct Recorded {
     offline: bool,
     #[serde(default)]
     http_delay_ms: Option<u64>,
+    /// The servers that take a connection ("mail.example:993").
+    #[serde(default)]
+    open: Vec<String>,
 }
 fn recorded() -> Option<Recorded> {
     let p = inbox_source::lab_var_os!("INBOX_TEST_DISCOVERY")?;
@@ -111,6 +114,32 @@ fn recorded() -> Option<Recorded> {
 enum Fail {
     Network,
     Missing,
+}
+/// Whether something takes connections there. Nothing is said to it. `public`: another device
+/// asks, and only public addresses are tried.
+async fn answers(rec: &Option<Recorded>, server: &ServerSetting, public: bool) -> bool {
+    if let Some(r) = rec {
+        return r.open.contains(&format!("{}:{}", server.host, server.port));
+    }
+    let Ok(found) = tokio::net::lookup_host((server.host.as_str(), server.port)).await else { return false };
+    let found: Vec<_> = found.collect();
+    !found.is_empty() && !(public && found.iter().any(|a| inbox_domain::refused_address(a.ip()))) && tokio::net::TcpStream::connect(found.as_slice()).await.is_ok()
+}
+/// The guesses with those that answer first, and whether any did.
+async fn answering_first(rec: &Option<Recorded>, guesses: Vec<ServerSetting>, public: bool, budget: Duration) -> (Vec<ServerSetting>, bool) {
+    let mut asked = Vec::new();
+    for (at, server) in guesses.iter().enumerate() {
+        let (rec, server) = (rec.clone(), server.clone());
+        asked.push((at, tokio::spawn(async move { tokio::time::timeout(budget, answers(&rec, &server, public)).await.unwrap_or(false) })));
+    }
+    let mut here = std::collections::BTreeSet::new();
+    for (at, asked) in asked {
+        if asked.await.unwrap_or(false) {
+            here.insert(at);
+        }
+    }
+    let (first, rest): (Vec<_>, Vec<_>) = guesses.into_iter().enumerate().partition(|(at, _)| here.contains(at));
+    (first.into_iter().chain(rest).map(|(_, server)| server).collect(), !here.is_empty())
 }
 async fn lookup_mx(resolver: &dns::Resolver, rec: &Option<Recorded>, domain: &str) -> Result<Vec<String>, Fail> {
     if let Some(r) = rec {
@@ -311,6 +340,7 @@ async fn discover_with(address: &str, public: bool, rec: Option<Recorded>) -> Di
         return answer(&address, &domain, p, DiscoverySource::KnownProvider, true);
     }
     let budget = Duration::from_millis(1900);
+    let began = tokio::time::Instant::now();
     let enc = url::form_urlencoded::byte_serialize(domain.as_bytes()).collect::<String>();
     let urls = [
         format!("https://autoconfig.{domain}/mail/config-v1.1.xml?emailaddress={}", url::form_urlencoded::byte_serialize(address.as_bytes()).collect::<String>()),
@@ -419,16 +449,34 @@ async fn discover_with(address: &str, public: bool, rec: Option<Recorded>) -> Di
         d.provider = ProviderKind::Unknown;
         return d;
     }
-    // Guesses (marked so): the app tests them before using them.
-    for h in [format!("imap.{domain}"), format!("mail.{domain}")] {
-        d.imap.push(ServerSetting { host: h, port: 993, security: Security::Implicit, username: UsernameForm::Address });
-    }
+    // Guesses (marked so), the usual names at the address's own domain: those that take a
+    // connection come first. The app tests them before using them.
+    let guess = |host: String, port, security| ServerSetting { host, port, security, username: UsernameForm::Address };
+    let incoming = vec![
+        guess(format!("imap.{domain}"), 993, Security::Implicit),
+        guess(format!("mail.{domain}"), 993, Security::Implicit),
+        guess(domain.clone(), 993, Security::Implicit),
+        guess(format!("mail.{domain}"), 143, Security::Starttls),
+    ];
+    let outgoing = vec![
+        guess(format!("smtp.{domain}"), 465, Security::Implicit),
+        guess(format!("mail.{domain}"), 465, Security::Implicit),
+        guess(format!("smtp.{domain}"), 587, Security::Starttls),
+        guess(format!("mail.{domain}"), 587, Security::Starttls),
+        guess(domain.clone(), 465, Security::Implicit),
+    ];
+    let left = budget.saturating_sub(began.elapsed()).max(Duration::from_millis(600));
+    let ((incoming, found), (outgoing, sends)) = tokio::join!(answering_first(&rec, incoming, public, left), answering_first(&rec, outgoing, public, left));
+    d.imap = incoming;
     if d.smtp.is_empty() {
-        for (h, p, s) in [(format!("smtp.{domain}"), 465, Security::Implicit), (format!("smtp.{domain}"), 587, Security::Starttls), (format!("mail.{domain}"), 465, Security::Implicit)] {
-            d.smtp.push(ServerSetting { host: h, port: p, security: s, username: UsernameForm::Address });
-        }
+        d.smtp = outgoing;
     }
-    if d.reason.is_none() {
+    // Both are there (or the domain names its outgoing one): filled in, for the person to look at. That
+    // something takes connections there doesn't say that their mail is there.
+    if found && (sends || d.smtp_source == Some(DiscoverySource::Srv)) {
+        d.complete = true;
+        d.reason = None;
+    } else if d.reason.is_none() {
         d.reason = Some("notFound");
     }
     d
@@ -457,6 +505,21 @@ mod tests {
             dns: rows.iter().map(|(service, records)| (format!("SRV _{service}._tcp.custom.example"), records.as_array().cloned().unwrap_or_default())).collect(),
             ..Default::default()
         }
+    }
+
+    /// A domain that publishes nothing: of the usual names, the ones that answer are used, and
+    /// the person is asked for servers only when none do.
+    #[tokio::test]
+    async fn the_guesses_that_answer_come_first() {
+        let asks = |open: &[&str]| Some(Recorded { open: open.iter().map(|s| (*s).to_owned()).collect(), ..Default::default() });
+        let found = discover_with("bea@custom.example", false, asks(&["mail.custom.example:993", "mail.custom.example:587"])).await;
+        assert_eq!((found.imap[0].host.as_str(), found.imap[0].port), ("mail.custom.example", 993));
+        assert_eq!((found.smtp[0].host.as_str(), found.smtp[0].port, found.smtp[0].security), ("mail.custom.example", 587, Security::Starttls));
+        assert_eq!((found.source, found.complete, found.reason), (DiscoverySource::Guess, true, None));
+
+        let none = discover_with("bea@custom.example", false, asks(&[])).await;
+        assert_eq!(none.imap[0].host, "imap.custom.example");
+        assert_eq!(none.reason, Some("notFound"));
     }
 
     #[tokio::test]

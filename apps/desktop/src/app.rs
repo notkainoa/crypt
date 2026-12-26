@@ -1306,7 +1306,7 @@ impl App {
                         tx.scroll_into_view_in("tabs", crate::shell::zen::tab_key(&key));
                     }
                 }
-                Effect::CheckMail => self.check_mail(),
+                Effect::CheckMail => self.check_mail(true),
                 Effect::ContinueDraft { account, entry, conversation, had_text } => {
                     let pending = Pending::Continue { account: account.clone(), conversation, had_text };
                     let _ = self.submit(Command::ContinueDraft { account, entry }, pending);
@@ -1638,21 +1638,8 @@ impl App {
         self.addresses_tick();
         self.repair_tick();
         // A confirmed removal whose 8 s are up: now it happens.
-        if let Some((account, at)) = self.accounts.held_remove.clone()
-            && at.elapsed().as_secs_f64() >= REMOVE_HOLD_SECS
-        {
-            self.accounts.held_remove = None;
-            self.mail.removal_over();
-            // What it hadn't sent is taken back first: never sent by an account that comes back.
-            let (unsent, sends) = self.composer.outbox.take_unsent(&account);
-            self.unsent = unsent;
-            for id in sends {
-                let _sent = self.submit(Command::UndoSend(id), Pending::Discard);
-            }
-            if self.submit(Command::Remove(account.clone()), Pending::Remove(account.clone())).is_some() {
-                self.accounts.removing.push(account);
-            }
-            self.accounts.revision += 1;
+        if self.accounts.held_remove.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs_f64() >= REMOVE_HOLD_SECS) {
+            self.remove_held();
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(callback) = &mut self.callback {
@@ -1719,7 +1706,7 @@ impl App {
         // At launch, as soon as the accounts are known, ask each for what arrived while the app
         // was closed, rather than waiting for the engine's first poll (2W7).
         if self.checked.is_none() && self.mail.directory().ready && !self.mail.directory().accounts.is_empty() {
-            self.check_mail();
+            self.check_mail(false);
         }
         self.sync_find_marks();
         self.triage_actions_tick(tx.as_deref_mut());
@@ -2106,11 +2093,13 @@ impl App {
 
     /// The add account form opened or closed: it opens on its first field, and forgets the
     /// password as it closes, calling off a sign-in that's waiting on the browser.
-    /// Asks every account of the person's own for new mail now: Check for new mail, launch and a
-    /// wake. (The window coming forward is the engine's own quick look, on SetForeground.)
-    pub fn check_mail(&mut self) {
+    /// Asks every account of the person's own for new mail now: Check for new mail (`pressed`), and
+    /// launch, which leaves out an account whose password was refused: the engine takes this for the
+    /// person's press, and every start would try it again. (The window coming forward is the
+    /// engine's own quick look, on SetForeground.)
+    pub fn check_mail(&mut self, pressed: bool) {
         self.checked = Some(Instant::now());
-        let ids: Vec<String> = self.mail.directory().accounts.iter().filter(|a| a.info.kind != "synthetic").map(|a| a.info.id.clone()).collect();
+        let ids: Vec<String> = self.mail.directory().accounts.iter().filter(|a| a.info.kind != "synthetic" && (pressed || !crate::accounts::refused(a))).map(|a| a.info.id.clone()).collect();
         for account in ids {
             if self.accounts.busy.contains(&account) || self.accounts.removing.contains(&account) {
                 continue;
@@ -2811,6 +2800,8 @@ impl App {
                 }
             }
             Ok(connection) => {
+                let here = self.mail.directory().accounts.clone();
+                self.gone_before_added(&here, &connection);
                 let identity = self.accounts.form.identity();
                 match self.submit(Command::PrepareImap { connection, identity }, Pending::Prepare) {
                     Some(id) => {
@@ -2821,6 +2812,30 @@ impl App {
                 }
             }
         }
+    }
+
+    /// An account removed a moment ago and added again is gone first, or it would be here already.
+    fn gone_before_added(&mut self, here: &[inbox_api::Account], connection: &inbox_api::ImapInput) {
+        let held = self.accounts.held_remove.as_ref().map(|(id, _)| id);
+        if here.iter().any(|a| Some(&a.info.id) == held && crate::accounts::is_that(a, connection)) {
+            self.remove_held();
+        }
+    }
+
+    /// The removal that waits for its Undo happens now.
+    fn remove_held(&mut self) {
+        let Some((account, _)) = self.accounts.held_remove.take() else { return };
+        self.mail.removal_over();
+        // What it hadn't sent is taken back first: never sent by an account that comes back.
+        let (unsent, sends) = self.composer.outbox.take_unsent(&account);
+        self.unsent = unsent;
+        for id in sends {
+            let _sent = self.submit(Command::UndoSend(id), Pending::Discard);
+        }
+        if self.submit(Command::Remove(account.clone()), Pending::Remove(account.clone())).is_some() {
+            self.accounts.removing.push(account);
+        }
+        self.accounts.revision += 1;
     }
 
     /// An IMAP account's new password: the engine signs in with it, and keeps it if that worked.
@@ -3073,7 +3088,9 @@ impl App {
         let address = f.address.text.trim().to_owned();
         // Already here (5W3: adding it again ended in "Google sign-in isn't set up correctly"):
         // go to it and say so, rather than sign in to it twice.
-        let existing = self.mail.directory().accounts.iter().find(|a| a.info.kind != "synthetic" && a.info.address.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&address))).map(|a| a.info.id.clone());
+        // (Not one that is being removed: it is gone before this one is added.)
+        let leaving = |id: &String| self.accounts.held_remove.as_ref().is_some_and(|(held, _)| held == id) || self.accounts.removing.contains(id);
+        let existing = self.mail.directory().accounts.iter().find(|a| a.info.kind != "synthetic" && !leaving(&a.info.id) && a.info.address.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&address))).map(|a| a.info.id.clone());
         if let Some(id) = existing {
             let inbox = self.mail.directory().inbox_of(&id).map(|b| inbox_core::MailScope::Mailbox(inbox_core::model::MailboxId::new(b.id.clone())));
             // The app's clock (not 0: the notice would be gone on the next tick), and straight to
@@ -5011,7 +5028,9 @@ impl App {
                     }
                     // Changed elsewhere: the account's other version fetched now, for the choice.
                     Ds::Conflict { .. } => {
-                        if let Some(account) = self.composer.draft.as_ref().filter(|d| d.id == id).map(|d| d.account.clone()) {
+                        if let Some(account) = self.composer.draft.as_ref().filter(|d| d.id == id).map(|d| d.account.clone())
+                            && !self.mail.directory().account(&account).is_some_and(crate::accounts::refused)
+                        {
                             self.composer.outbox.check_account(&account);
                         }
                     }

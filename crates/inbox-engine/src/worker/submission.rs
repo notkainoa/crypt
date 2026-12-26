@@ -151,6 +151,10 @@ pub(super) fn smtp(
     let pass = if let Some(p) = pw {
         p
     } else {
+        // (Its own password, or the account's, which its other server may have refused.)
+        if settings.credential.is_none() {
+            signin::pass(dir, &c.name)?;
+        }
         let (key, host) = settings
             .credential
             .as_deref()

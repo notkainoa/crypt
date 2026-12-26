@@ -165,6 +165,8 @@ impl Worker {
         if jobs.len() < BATCH_MIN {
             return Ok(false);
         }
+        // (Before they are taken: one that can't begin leaves them as they are.)
+        let remote = self.remote(a)?;
         let jobs = self.store.claim_batch(&jobs)?;
         if jobs.is_empty() {
             return Ok(false);
@@ -172,7 +174,6 @@ impl Worker {
         if self.fixture && inbox_source::lab_var_os!("INBOX_TEST_TIMING").is_some() {
             eprintln!("timing imap_batch verb={} jobs={}", jobs[0].verb, jobs.len());
         }
-        let remote = self.remote(a)?;
         let dir = self.dir.clone();
         let undo = jobs[0].inverse.is_some();
         let mut op = mail::bound(&jobs[0], &jobs[0].patches)?;

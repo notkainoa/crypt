@@ -33,14 +33,28 @@ impl Worker {
                 w.attempt = 0;
                 w.sends.clear();
                 w.changes.clear();
-                if w.state == SyncState::SignInNeeded {
+                if w.tried() {
+                    w.due = Instant::now();
+                } else {
+                    // The person asks: the kept password is tried, once (signin.rs).
+                    w.asked = w.job.is_none();
+                    if w.asked && self.proving(&a)
+                        && let Err(f) = self.start_sync(&a, None, None)
+                        && f != Fault::Full
+                    {
+                        self.sync_end(&a, Err(f));
+                    }
+                    if let Some(w) = self.accounts.get_mut(&a) {
+                        w.asked = false;
+                    }
                     continue;
                 }
-                w.due = Instant::now();
             }
             // Gmail: a history check even while a long sync runs; IMAP: a round when idle.
+            // (A round that runs says itself how it ends.)
             if let Err(f) = self.check_head(&a, None)
                 && f != Fault::Full
+                && self.accounts.get(&a).is_none_or(|w| w.job.is_none())
             {
                 self.sync_end(&a, Err(f));
             }
@@ -137,7 +151,7 @@ impl Worker {
     }
     /// Wait in IDLE on an IMAP inbox, if the server can and the account syncs by itself.
     pub(super) fn start_idle(&mut self, a: &str) -> Result<()> {
-        if !self.fetches(a) || !self.auto || self.path == NetworkPath::Offline || self.idlers.contains_key(a) || self.google_config(a)?.is_some() {
+        if !self.fetches(a) || !self.auto || self.path == NetworkPath::Offline || self.idlers.contains_key(a) || self.google_config(a)?.is_some() || self.waits_out(a) {
             return Ok(());
         }
         let c = self.config(a)?;
@@ -175,6 +189,7 @@ impl Worker {
                 for (_, j) in std::mem::take(&mut self.idlers) {
                     j.abort();
                 }
+                source_imap::let_go();
             }
         }
     }

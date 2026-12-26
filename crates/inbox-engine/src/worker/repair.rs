@@ -21,6 +21,7 @@ impl Worker {
         if !self.auto
             || self.path != NetworkPath::Unmetered
             || self.down.contains(a)
+            || self.waits_out(a)
             || !idle
             || self.repairs.contains_key(a)
             || self.hydrating.iter().any(|((k, _), j)| k.account == a && !j.spec)

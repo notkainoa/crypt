@@ -130,6 +130,8 @@ struct App {
     profile: PathBuf,
     account: String,
     poll: Duration,
+    /// The person's other computers.
+    peers: Option<std::sync::Arc<dyn inbox_engine::mesh::Peers>>,
 }
 impl App {
     fn added(folder: &Folder, server: &Server, poll: Duration) -> Self {
@@ -137,7 +139,7 @@ impl App {
     }
     fn add(folder: &Folder, server: &Server, poll: Duration, sends: bool) -> Self {
         let port = |name: &str| u16::try_from(server.ports[name].as_u64().expect("port")).expect("port");
-        let mut app = Self { engine: None, profile: folder.0.join("profile"), account: String::new(), poll };
+        let mut app = Self { engine: None, profile: folder.0.join("profile"), account: String::new(), poll, peers: None };
         app.start();
         app.ask(Command::Add(AccountInput::Imap(ImapInput {
             name: "bea".into(),
@@ -162,6 +164,7 @@ impl App {
         options.demo = false;
         options.poll_interval = self.poll;
         options.network_path = NetworkPath::Unmetered;
+        options.peers.clone_from(&self.peers);
         let mut engine = Engine::start(options, || {}).expect("start");
         let until = Instant::now() + Duration::from_secs(30);
         loop {
@@ -373,11 +376,10 @@ fn random_changes_and_failures_end_in_step() {
 fn random_changes_without_qresync_end_in_step() {
     random_run(seed(), rounds(), Some("-QRESYNC"));
 }
-/// Neither: every round reads the folders' flags. (With MOVE: without it, a move cut short leaves the
-/// mail in both places.)
+/// Neither, and no MOVE: every round reads the folders' flags.
 #[test]
 fn random_changes_on_a_plain_server_end_in_step() {
-    random_run(seed(), rounds(), Some("-QRESYNC,-CONDSTORE,-ENABLE"));
+    random_run(seed(), rounds(), Some("-QRESYNC,-CONDSTORE,-MOVE,-ENABLE"));
 }
 
 /// One message gone and one come between two looks: the count is the same and the mail isn't.
@@ -776,6 +778,42 @@ fn the_screener_gives_back_what_it_held() {
         assert!(Instant::now() < until, "after Yes ({said:?}) it is in {:?}, and listed: {:?}", at(&mut server), held(&mut app));
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Every small job used to sign in for itself, 36 times in a new account's first five seconds, for
+/// which a strict server locks people out. Now they share a few connections, and go on using them;
+/// where the server ends one, the next is signed in at once.
+#[test]
+fn a_new_account_signs_in_only_a_few_times() {
+    // At once, and as slowly as from a busy machine or a distant server, where more overlaps.
+    for slow in [0, 150] {
+        signs_in_only_a_few_times(slow);
+    }
+}
+fn signs_in_only_a_few_times(slow: u64) {
+    let folder = Folder::new("sign-ins");
+    let Some(mut server) = Server::start(&folder, 1, Some("-IDLE")) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 60}));
+    server.ask(json!({"do": "chaos", "slow_ms": slow}));
+    let began = Instant::now();
+    let mut app = App::added(&folder, &server, Duration::from_millis(300));
+    app.in_step(&mut server, Duration::from_secs(60), "the first sync");
+    std::thread::sleep(Duration::from_secs(5).saturating_sub(began.elapsed()));
+    let first = server.count("LOGIN");
+    std::thread::sleep(Duration::from_secs(5));
+    let later = server.count("LOGIN");
+    let mut who = || serde_json::to_string_pretty(&server.ask(json!({"do": "stats"}))["signed_in"]).unwrap_or_default();
+    eprintln!("answers after {slow} ms: signed in {first} times at first, {} in the next five seconds", later - first);
+    // As many as may be open at once, and one to look at the server before it is added: four or five. On
+    // a busy computer one more is let go before it was used, or as its preview is no longer wanted.
+    assert!(first <= 7, "signed in {first} times in its first seconds, answers after {slow} ms: {}", who());
+    assert!(later - first <= 1, "signed in {} times more while nothing happened: {}", later - first, who());
+    // Every connection ended by the server: mail comes in all the same.
+    server.ask(json!({"do": "chaos", "bye": 1.0}));
+    std::thread::sleep(Duration::from_secs(1));
+    server.ask(json!({"do": "calm"}));
+    server.ask(json!({"do": "deliver", "user": USER, "n": 3}));
+    app.in_step(&mut server, Duration::from_secs(30), "after the server ended every connection");
 }
 
 /// A mailbox just copied from elsewhere, 6,000 messages all of today: the first of them show
@@ -1476,6 +1514,421 @@ fn new_mail_comes_in_between_changes() {
     let here: BTreeMap<String, bool> = app.store().known(&app.account).expect("known").into_iter().map(|k| (k.1, k.3)).collect();
     for (entry, on) in last {
         assert_eq!(here.get(&entry), Some(&on), "the last star of {entry}");
+    }
+}
+
+/// With the password refused, what the person or the app itself changes meanwhile waits here: each
+/// change tried the password again, and some servers lock an account for that. It goes once the
+/// password is taken.
+#[test]
+fn a_change_never_tries_a_refused_password() {
+    let folder = Folder::new("refused");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 3}));
+    let mut app = App::added(&folder, &server, Duration::from_millis(400));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    let (place, _, conversation) = app.newest();
+    let refused = |server: &mut Server| server.made("login:wrong-password");
+    server.ask(json!({"do": "login", "as": "wrong-password"}));
+    let until = Instant::now() + Duration::from_secs(30);
+    while app.state().0 != SyncState::SignInNeeded {
+        assert!(Instant::now() < until, "never asked for the password: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let asked = refused(&mut server);
+    assert!(app.change(&conversation, &place, &MailAction::Star(true)), "starred");
+    assert!(app.change(&conversation, &place, &MailAction::Read(true)), "read");
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(refused(&mut server), asked, "a change tried the password");
+    app.restart();
+    assert!(app.change(&conversation, &place, &MailAction::Archive), "archived");
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(refused(&mut server), asked, "a change after a start tried the password");
+    assert_eq!(app.state().0, SyncState::SignInNeeded);
+    app.ask(Command::CheckNow(None)).expect("asked");
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(refused(&mut server), asked + 1, "the person's press tries it once");
+    server.ask(json!({"do": "login", "as": null}));
+    app.ask(Command::CheckNow(None)).expect("asked again");
+    app.in_step(&mut server, Duration::from_secs(20), "signed in again");
+    let dump = server.ask(json!({"do": "dump", "user": USER}));
+    let archived = dump["folders"]["Archive"]["messages"].as_array().expect("messages").iter().any(|m| m[3].as_str().is_some_and(|m| m.contains("chaos-3@")) && m[1] == json!(true) && m[2] == json!(true));
+    assert!(archived, "what was changed meanwhile has reached the server");
+}
+
+/// An account with several addresses, and a second one with the same name before the @: each keeps its
+/// own mail and its own addresses, and one address isn't both a further one here and an account there.
+#[test]
+fn a_second_account_of_the_same_name_beside_one_with_several_addresses() {
+    let folder = Folder::new("two-beas");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 3}));
+    server.ask(json!({"do": "deliver", "user": "fox@mail.test", "n": 2}));
+    let mut app = App::added(&folder, &server, Duration::from_millis(300));
+    app.in_step(&mut server, Duration::from_secs(30), "the first account");
+    let own = |address: &str| inbox_api::mail::OwnAddress { address: address.into(), name: None };
+    let first = app.account.clone();
+    app.ask(Command::ChangeAddresses { account: first.clone(), confirm: vec![own("bea@own.test")], drop: vec![] }).expect("a further address");
+    // (One domain is all this server has. The name before the @ is the form's word for an account.)
+    let second = |user: &str| {
+        Command::Add(AccountInput::Imap(ImapInput {
+            name: "bea".into(),
+            host: "127.0.0.1".into(),
+            user: user.into(),
+            port: u16::try_from(server.ports["imap_tls"].as_u64().expect("port")).expect("port"),
+            tls: Tls::Implicit,
+            password: Zeroizing::new("app-pass-1234".into()),
+            test_ca: Some(server.ports["cert"].as_str().expect("cert").into()),
+            fixture_secret_file: true,
+            smtp: None,
+            receive_only: true,
+        }))
+    };
+    let (other, again) = (second("fox@mail.test"), second(USER));
+    app.ask(other).expect("the second account");
+    assert!(matches!(app.ask(again), Err(Fault::Provider(p)) if p.reason == "accountAlreadyHere"), "the first one again");
+    let until = Instant::now() + Duration::from_secs(30);
+    let accounts = loop {
+        let Ok(Answer::Directory(d)) = app.ask(Command::Directory) else { panic!("no directory") };
+        if d.accounts.len() == 2 && d.accounts.iter().all(|a| a.last_synced_ms.is_some() && app.store().known(&a.info.id).expect("known").len() >= if a.info.id == first { 3 } else { 2 }) {
+            break d.accounts;
+        }
+        assert!(Instant::now() < until, "both are in step: {:?}", d.accounts.iter().map(|a| (&a.info.name, &a.sync)).collect::<Vec<_>>());
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut names: Vec<&str> = accounts.iter().map(|a| a.info.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["bea", "fox@mail.test"]);
+    let there = accounts.iter().find(|a| a.info.id != first).expect("the second").info.id.clone();
+    let froms = |app: &App, a: &str| {
+        let mut v = app.store().own_addresses(a).expect("addresses");
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    assert_eq!(froms(&app, &first), ["bea@mail.test", "bea@own.test"]);
+    assert_eq!(froms(&app, &there), ["fox@mail.test"]);
+    let taken = app.ask(Command::ChangeAddresses { account: first.clone(), confirm: vec![own("fox@mail.test")], drop: vec![] });
+    assert!(matches!(&taken, Err(Fault::Provider(p)) if p.reason == "addressElsewhere"), "{taken:?}");
+}
+
+/// The provider wants an app password now, and a change is the first to hear it. That is the account's
+/// trouble, not a no to the change: it waits, and goes once the password is taken.
+#[test]
+fn a_change_that_meets_a_refused_password_is_kept() {
+    let folder = Folder::new("refused-first");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 3}));
+    let mut app = App::added(&folder, &server, Duration::from_secs(3_600));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    let (place, entry, conversation) = app.newest();
+    // Another network: every connection is a new one, and the next to sign in is the change.
+    app.ask(Command::NetworkChanged(NetworkPath::Offline)).expect("offline");
+    server.ask(json!({"do": "login", "as": "gmail-app-password"}));
+    app.ask(Command::NetworkChanged(NetworkPath::Unmetered)).expect("back");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(app.change(&conversation, &place, &MailAction::Star(true)), "starred");
+    let until = Instant::now() + Duration::from_secs(30);
+    let refused = |server: &mut Server| server.made("login:gmail-app-password");
+    let waiting = |app: &App| app.store().pending_changes(&app.account).expect("pending");
+    while app.state().1.and_then(|t| t.reason) != Some("signInUnsure") {
+        assert!(waiting(&app) > 0, "the change was given up: {:?}", app.state());
+        assert!(Instant::now() < until, "the change never heard of it: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    // What is changed while that is waited out (half an hour here) doesn't try the password again.
+    let once = refused(&mut server);
+    assert!(app.change(&conversation, &place, &MailAction::Star(false)) && app.change(&conversation, &place, &MailAction::Star(true)), "changed on");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(refused(&mut server), once, "a change tried the password: {:?}", app.state());
+    // The person looks for mail: now it is known what the server wants.
+    app.ask(Command::CheckNow(None)).expect("asked");
+    let until = Instant::now() + Duration::from_secs(10);
+    while app.state().0 != SyncState::SignInNeeded {
+        assert!(Instant::now() < until, "never asked for the password: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(app.state().1.and_then(|t| t.reason), Some("appPasswordRequired"));
+    // (As the server has it. The person sees what waits laid over that.)
+    let starred = |app: &App| app.store().known(&app.account).expect("known").iter().any(|k| k.1 == entry && k.3);
+    assert!(waiting(&app) > 0, "the change was given up");
+    assert!(!starred(&app), "it can't have reached the server");
+    server.ask(json!({"do": "login", "as": null}));
+    app.ask(Command::CheckNow(None)).expect("asked again");
+    app.in_step(&mut server, Duration::from_secs(20), "signed in again");
+    let until = Instant::now() + Duration::from_secs(20);
+    while !starred(&app) || waiting(&app) > 0 {
+        assert!(Instant::now() < until, "the star never reached the server: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// While a refused password is waited out, nothing but the round tries it: not a mail that is opened
+/// and isn't here yet, not a draft that is saved to the account, not a search on the server. They hear
+/// of the doubt, and work again once the password is taken.
+#[test]
+fn nothing_else_tries_a_password_that_is_waited_out() {
+    let folder = Folder::new("waited-out");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    server.ask(json!({"do": "deliver", "user": USER, "n": 3}));
+    let mut app = App::added(&folder, &server, Duration::from_secs(3_600));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    // On a metered network the newest are listed, and their texts wait until they are opened.
+    app.ask(Command::NetworkChanged(NetworkPath::Metered)).expect("metered");
+    let before = app.store().known(&app.account).expect("known").len();
+    server.ask(json!({"do": "deliver", "user": USER, "n": 80}));
+    app.ask(Command::CheckNow(None)).expect("a round");
+    let until = Instant::now() + Duration::from_secs(20);
+    while app.store().known(&app.account).expect("known").len() == before || app.state().0 != SyncState::Idle {
+        assert!(Instant::now() < until, "the newest of eighty more: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mails: Vec<(Key, String)> = app.store().known(&app.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "INBOX").filter_map(|k| Some((Key::new(&app.account, app.store().conversation_for(&app.account, &k.1).ok()??), k.1))).collect();
+    let begin = Command::BeginDraft { from: None, account: app.account.clone(), mode: ComposeMode::New, parent: None, id: None, went: false };
+    let Ok(Answer::Draft(d)) = app.ask(begin) else { panic!("no draft") };
+    server.ask(json!({"do": "login", "as": "wrong-password"}));
+    let refused = |server: &mut Server| server.made("login:wrong-password");
+    let _refused = app.ask(Command::CheckNow(None));
+    let until = Instant::now() + Duration::from_secs(20);
+    while app.state().1.and_then(|t| t.reason) != Some("signInUnsure") {
+        assert!(Instant::now() < until, "never refused: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let once = refused(&mut server);
+    let mut missing = None;
+    for (key, message) in &mails {
+        match app.ask(Command::Hydrate { key: key.clone(), message: message.clone() }) {
+            Ok(_) => {}
+            Err(Fault::Provider(p)) if p.reason == "signInUnsure" => missing = Some((key.clone(), message.clone())),
+            other => panic!("opened: {other:?}"),
+        }
+    }
+    let (key, message) = missing.expect("a mail whose text isn't here");
+    let fields = DraftFields { to: vec!["cid@mail.test".into()], cc: vec![], bcc: vec![], subject: "Kept".into(), body: "Hello".into() };
+    let Ok(Answer::Draft(d)) = app.ask(Command::SaveDraft { from: None, id: d.id, revision: d.revision, fields }) else { panic!("not saved here") };
+    let drafts = |server: &mut Server| server.ask(json!({"do": "dump", "user": USER}))["folders"]["Drafts"]["messages"].as_array().map_or(0, Vec::len);
+    let before = drafts(&mut server);
+    let _saved = app.ask(Command::FlushDraft { id: d.id.clone() });
+    let _found = app.ask(Command::SearchServer { text: "chaos".into(), scope: "@live".into(), limit: 10 });
+    let _folders = app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None });
+    // Nor does the window that comes and goes hurry it, or another network.
+    for on in [true, false, true] {
+        app.ask(Command::SetForeground(on)).expect("the window");
+    }
+    for path in [NetworkPath::Offline, NetworkPath::Unmetered] {
+        app.ask(Command::NetworkChanged(path)).expect("the network");
+    }
+    let _reread = app.ask(Command::RetryUnreadable(None));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(refused(&mut server), once, "the password was tried again");
+    server.ask(json!({"do": "login", "as": null}));
+    app.ask(Command::CheckNow(None)).expect("asked");
+    app.in_step(&mut server, Duration::from_secs(20), "signed in again");
+    app.ask(Command::Hydrate { key, message }).expect("its text");
+    // The draft too: it is saved there within its next half minute.
+    let until = Instant::now() + Duration::from_secs(45);
+    while drafts(&mut server) == before {
+        assert!(Instant::now() < until, "the draft was never saved");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Another of the person's Macs, linked with this one: off, or fetching the mail.
+struct Linked {
+    fetches: bool,
+}
+impl inbox_engine::mesh::Peers for Linked {
+    fn me(&self) -> String {
+        "this-mac".into()
+    }
+    fn roster(&self) -> Vec<inbox_engine::mesh::PeerSeen> {
+        let on = self.fetches;
+        vec![inbox_engine::mesh::PeerSeen { server: "other-mac".into(), kind: inbox_engine::mesh::ServerKind::Desktop, reachable: on, heard_ms: 0, heard_ago: on.then_some(Duration::ZERO), claims: vec![] }]
+    }
+    fn changes<'a>(&'a self, _: &'a str, _: &'a str, _: u64, _: Option<String>, _: Duration) -> inbox_engine::mesh::PeerCall<'a, inbox_engine::mesh::Page> {
+        Box::pin(async { Err(inbox_engine::mesh::PeerError::Unreachable) })
+    }
+    fn body<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str, _: &'a str, _: bool) -> inbox_engine::mesh::PeerCall<'a, Vec<u8>> {
+        Box::pin(async { Err(inbox_engine::mesh::PeerError::Unreachable) })
+    }
+    fn hand<'a>(&'a self, _: &'a str, _: &'a str, _: Vec<inbox_engine::mesh::HandedJob>) -> inbox_engine::mesh::PeerCall<'a, Vec<i64>> {
+        Box::pin(async { Err(inbox_engine::mesh::PeerError::Unreachable) })
+    }
+    fn relay<'a>(&'a self, _: &'a str, _: inbox_engine::mesh::RelayedSend) -> inbox_engine::mesh::PeerCall<'a, inbox_engine::mesh::RelayAck> {
+        Box::pin(async { Err(inbox_engine::mesh::PeerError::Unreachable) })
+    }
+    fn claim(&self, _: inbox_engine::mesh::Claim) {}
+    fn preferred(&self, _: &str) -> Option<String> {
+        None
+    }
+}
+impl App {
+    /// This Mac starts again as one of two, and fetches its mail once it has listened for the other.
+    fn linked(&mut self, server: &mut Server) {
+        self.engine.take().expect("running").join();
+        self.peers = Some(std::sync::Arc::new(Linked { fetches: false }));
+        self.start();
+        self.one_more(server, "linked");
+    }
+    /// A mail that has just come there is here soon.
+    fn one_more(&mut self, server: &mut Server, when: &str) {
+        let before = self.rows().len();
+        server.ask(json!({"do": "deliver", "user": USER, "n": 1}));
+        let until = Instant::now() + Duration::from_secs(45);
+        while self.rows().len() <= before {
+            assert!(Instant::now() < until, "{when}: no more mail comes: {:?}", self.state());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    fn reason(&mut self, limit: Duration, wanted: Option<&str>) {
+        let until = Instant::now() + limit;
+        while self.state().1.and_then(|t| t.reason) != wanted {
+            assert!(Instant::now() < until, "never {wanted:?}: {:?}", self.state());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    /// The server turns the right password down for a moment, and in that moment this Mac sleeps or
+    /// starts again. Then it takes it: the mail comes, and an email that waited goes.
+    fn stopped_while_refused(name: &str, stop: impl Fn(&mut App, &mut Server)) {
+        let folder = Folder::new(name);
+        let Some(mut server) = Server::start(&folder, 1, None) else { return };
+        server.ask(json!({"do": "deliver", "user": USER, "n": 3}));
+        // (A refusal is waited out for half of this, and then for twice as long as it.)
+        let mut app = App::add(&folder, &server, Duration::from_secs(4), true);
+        app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+        app.linked(&mut server);
+        let op = app.send("Waits for the password");
+        server.ask(json!({"do": "login", "as": "wrong-password"}));
+        app.reason(Duration::from_secs(20), Some("signInUnsure"));
+        stop(&mut app, &mut server);
+        app.one_more(&mut server, name);
+        let until = Instant::now() + Duration::from_secs(45);
+        while app.sending(op).0 != "accepted" {
+            assert!(Instant::now() < until, "it never went: {:?} {:?}", app.sending(op), app.state());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mid = app.sending(op).1;
+        assert_eq!(server.sent(&mid), 1);
+        app.reason(Duration::from_secs(10), None);
+    }
+}
+
+/// With linked Macs nothing is fetched after a sleep before one look at the server was answered. That
+/// look was kept out while a refused password was waited out, and only a round could end that: neither
+/// ever came.
+#[test]
+fn a_linked_mac_that_slept_while_refused_goes_on() {
+    App::stopped_while_refused("slept-refused", |app, server| {
+        let mesh = app.engine.as_ref().expect("running").mesh();
+        let run = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        run.block_on(mesh.leaving(inbox_engine::mesh::Why::Sleep));
+        server.ask(json!({"do": "login", "as": null}));
+        mesh.back();
+    });
+}
+#[test]
+fn a_linked_mac_that_started_again_while_refused_goes_on() {
+    App::stopped_while_refused("restarted-refused", |app, server| {
+        app.engine.take().expect("running").join();
+        server.ask(json!({"do": "login", "as": null}));
+        app.start();
+    });
+}
+
+/// The person is asked, puts it right at the provider and presses Try again or Check for New Mail. A
+/// linked Mac has let go of the account by then, and tries the kept password all the same: once.
+#[test]
+fn a_press_on_a_linked_mac_tries_the_kept_password() {
+    for again in [true, false] {
+        let folder = Folder::new(if again { "linked-again" } else { "linked-check" });
+        let Some(mut server) = Server::start(&folder, 1, None) else { return };
+        let mut app = App::added(&folder, &server, Duration::from_secs(1));
+        app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+        app.linked(&mut server);
+        server.ask(json!({"do": "login", "as": "wrong-password"}));
+        let refused = |server: &mut Server| server.made("login:wrong-password");
+        let until = Instant::now() + Duration::from_secs(30);
+        while app.state().0 != SyncState::SignInNeeded {
+            assert!(Instant::now() < until, "never asked: {:?}", app.state());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        let once = refused(&mut server);
+        std::thread::sleep(Duration::from_secs(8));
+        assert_eq!(refused(&mut server), once, "tried by itself");
+        let press = |app: &mut App| if again { app.ask(Command::Sync(app.account.clone())) } else { app.ask(Command::CheckNow(None)) };
+        // In vain: one try, and an answer.
+        assert_eq!(press(&mut app).is_err(), again);
+        let until = Instant::now() + Duration::from_secs(10);
+        while refused(&mut server) == once {
+            assert!(Instant::now() < until, "the press tried nothing");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!((refused(&mut server), app.state().0), (once + 1, SyncState::SignInNeeded));
+        server.ask(json!({"do": "login", "as": null}));
+        let _pressed = press(&mut app);
+        app.one_more(&mut server, "pressed");
+        assert_eq!(app.state().1.map(|t| t.kind), None);
+    }
+}
+
+/// The other Mac fetches the mail. This one hears a refusal as it looks whether it could: it waits,
+/// looks again at its time, and once the password is taken nothing of it is left.
+#[test]
+fn a_linked_mac_that_follows_forgets_a_refusal() {
+    let folder = Folder::new("follows-refused");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    let mut app = App::add(&folder, &server, Duration::from_secs(8), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    // Mail whose text isn't here: on a metered network it waits until it is opened.
+    app.ask(Command::NetworkChanged(NetworkPath::Metered)).expect("metered");
+    let before = app.store().known(&app.account).expect("known").len();
+    server.ask(json!({"do": "deliver", "user": USER, "n": 40}));
+    app.ask(Command::CheckNow(None)).expect("a round");
+    let until = Instant::now() + Duration::from_secs(20);
+    while app.store().known(&app.account).expect("known").len() == before || app.state().0 != SyncState::Idle {
+        assert!(Instant::now() < until, "the newest of forty more: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    app.engine.take().expect("running").join();
+    app.peers = Some(std::sync::Arc::new(Linked { fetches: true }));
+    server.ask(json!({"do": "login", "as": "wrong-password"}));
+    app.start();
+    let leads = inbox_engine::mesh::Claim { account: app.account.clone(), server: "other-mac".into(), term: 7, role: inbox_engine::mesh::Role::Lead, signed_in: true, seq: 1, caught_up: true, release: false, final_seq: None, ready: true };
+    let mesh = app.engine.as_ref().expect("running").mesh();
+    mesh.heard(leads);
+    app.reason(Duration::from_secs(30), Some("signInUnsure"));
+    server.ask(json!({"do": "login", "as": null}));
+    app.reason(Duration::from_secs(30), None);
+    let mine = mesh.claims().into_iter().find(|c| c.account == app.account).expect("its claim");
+    assert_eq!((mine.role, mine.signed_in), (inbox_engine::mesh::Role::Follow, true));
+    // What this Mac does itself works again: a mail is opened (the other Mac hasn't its text), and one
+    // written here goes.
+    let fetched = server.count("UID FETCH");
+    let known = app.store().known(&app.account).expect("known");
+    for (_, entry, ..) in known.into_iter().filter(|k| folder_name(&k.0) == "INBOX") {
+        let conversation = app.store().conversation_for(&app.account, &entry).expect("conversation").expect("has one");
+        let key = Key::new(&app.account, conversation);
+        app.ask(Command::Hydrate { key, message: entry }).expect("its text");
+        if server.count("UID FETCH") > fetched {
+            break;
+        }
+    }
+    assert!(server.count("UID FETCH") > fetched, "nothing was read there");
+    let op = app.send("Written on the one that follows");
+    let until = Instant::now() + Duration::from_secs(45);
+    while app.sending(op).0 != "accepted" {
+        assert!(Instant::now() < until, "it never went: {:?} {:?}", app.sending(op), app.state());
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
