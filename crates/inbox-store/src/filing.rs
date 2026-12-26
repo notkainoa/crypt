@@ -273,6 +273,10 @@ fn owners(tx: &Transaction<'_>) -> Result<HashMap<String, BTreeSet<String>>> {
             out.entry(a).or_default().insert(e.trim().to_lowercase());
         }
     }
+    for r in tx.prepare("SELECT a,address FROM account_address WHERE confirmed")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (a, e) = r?;
+        out.entry(a).or_default().insert(e.trim().to_lowercase());
+    }
     Ok(out)
 }
 /// File recent dirty provider conversations (and any conversations with explicit split overrides)

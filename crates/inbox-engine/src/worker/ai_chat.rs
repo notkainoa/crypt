@@ -37,7 +37,7 @@ impl Worker {
         {
             None
         } else {
-            provider::resolve_target(&self.dir, self.fixture, &cfg, None, true, true)
+            self.ai_target(&cfg, None, true, true)
                 .ok()
                 .flatten()
         };

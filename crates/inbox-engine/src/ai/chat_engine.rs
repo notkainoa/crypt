@@ -2216,6 +2216,7 @@ mod tests {
         });
 
         let target = ProviderTarget {
+            own_process: None,
             provider: inbox_api::AiProviderId::OpenAi,
             model: "gpt-5".into(),
             base_url: format!("http://{addr}"),
@@ -2292,6 +2293,7 @@ mod tests {
                 scope: AiChatScope::AllMail,
                 history,
                 target: Some(ProviderTarget {
+                    own_process: None,
                     provider: inbox_api::AiProviderId::AppleIntelligence,
                     model: inbox_api::APPLE_MODEL.into(),
                     base_url: String::new(),
@@ -2515,6 +2517,7 @@ mod tests {
         });
 
         let target = ProviderTarget {
+            own_process: None,
             provider: inbox_api::AiProviderId::OpenAi,
             model: "gpt-5".into(),
             base_url: format!("http://{addr}"),

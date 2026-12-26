@@ -68,6 +68,38 @@ pub fn resize_main_window(w: f64, h: f64) {
     let _ = (w, h);
 }
 
+/// Where the app's window is, in points: its size, the room its own screen has (less the menu bar
+/// and Dock), and whether it's still about where `center` puts it, so nobody has moved it. None
+/// with no window yet, and off a Mac.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    pub size: (f64, f64),
+    pub room: (f64, f64),
+    pub centred: bool,
+}
+
+/// How far from the middle still counts as unmoved: the first run's steps grow from their top left.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const ABOUT: f64 = 60.0;
+
+pub fn window_spot() -> Option<Spot> {
+    #[cfg(target_os = "macos")]
+    return mac::window_spot();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// `window` and its screen's `room`, each x, y (up), width, height.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn spot(window: [f64; 4], room: [f64; 4]) -> Spot {
+    let [x, y, w, h] = window;
+    let [rx, ry, rw, rh] = room;
+    // AppKit's `center`: the middle across, a quarter of the height that's left above.
+    let across = x - (rx + (rw - w) / 2.0);
+    let down = (ry + rh - (y + h)) - (rh - h) / 4.0;
+    Spot { size: (w, h), room: (rw, rh), centred: across.abs() <= ABOUT && down.abs() <= ABOUT }
+}
+
 /// Has AppKit keep the app's window frame under `name` from now on, starting with where the window
 /// is now (whatever was kept before is replaced, so the window doesn't move); None stops keeping
 /// it. For a window already on screen: at launch, `rune_mac::remember_frame` restores instead.
@@ -668,6 +700,28 @@ mod mac {
             "CGRect",
             &[objc2::Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]), objc2::Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING])],
         );
+    }
+
+    pub(super) fn window_spot() -> Option<super::Spot> {
+        // NSWindowStyleMaskResizable: the app's own window, not the menu bar item's or a panel's.
+        const RESIZABLE: usize = 1 << 3;
+        // SAFETY: main thread (the app's poll); the app's live windows and the display each is on
+        // (nil while it's off every display), whose frames are returned by value.
+        unsafe {
+            let windows: Id = msg_send![app(), windows];
+            let n: usize = if windows.is_null() { 0 } else { msg_send![windows, count] };
+            for i in 0..n {
+                let w: Id = msg_send![windows, objectAtIndex: i];
+                let mask: usize = msg_send![w, styleMask];
+                let screen: Id = msg_send![w, screen];
+                if mask & RESIZABLE == 0 || screen.is_null() {
+                    continue;
+                }
+                let (at, room): (Rect, Rect) = (msg_send![w, frame], msg_send![screen, visibleFrame]);
+                return Some(super::spot([at.x, at.y, at.w, at.h], [room.x, room.y, room.w, room.h]));
+            }
+        }
+        None
     }
 
     pub(super) fn visible_screen() -> Option<(f64, f64)> {
@@ -1462,5 +1516,31 @@ mod mac {
             let _: () = msg_send![responder, keyUp: up];
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod spot_tests {
+    use super::*;
+
+    /// A MacBook's screen less its menu bar (y goes up).
+    const ROOM: [f64; 4] = [0.0, 0.0, 1512.0, 949.0];
+
+    #[test]
+    fn a_window_where_center_puts_it_is_unmoved_and_a_dragged_one_isnt() {
+        // Measured: 256, 93 from the top, under a menu bar of 33.
+        let centred = spot([256.0, 982.0 - 93.0 - 700.0, 1000.0, 700.0], ROOM);
+        assert_eq!((centred.centred, centred.size, centred.room), (true, (1000.0, 700.0), (1512.0, 949.0)));
+        // Grown from the first run's smaller steps, its top left kept.
+        assert!(spot([296.0, 982.0 - 125.0 - 700.0, 1000.0, 700.0], ROOM).centred);
+        assert!(!spot([20.0, 82.0, 1000.0, 700.0], ROOM).centred);
+        assert!(!spot([256.0, 0.0, 1000.0, 700.0], ROOM).centred);
+    }
+
+    #[test]
+    fn a_second_screen_is_measured_by_itself() {
+        let second = [1512.0, -200.0, 1920.0, 1055.0];
+        let on = spot([1512.0 + 460.0, -200.0 + 1055.0 - 88.75 - 700.0, 1000.0, 700.0], second);
+        assert_eq!((on.centred, on.room), (true, (1920.0, 1055.0)));
     }
 }

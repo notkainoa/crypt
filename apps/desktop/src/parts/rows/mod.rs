@@ -235,7 +235,7 @@ pub(super) fn avatar_target(mail: &crate::mail::Mail, s: &Summary, sent: bool) -
 /// Circular sender avatar / brand logo for inbox & search rows (Avec-style):
 /// - When the row is multi-selected (`picked`), swaps cleanly in place to a filled accent circle
 ///   with a crisp white checkmark (zero horizontal shift, full opacity).
-/// - Otherwise uses Contacts / BIMI / Gravatar pictures and built-in brand logos (`mail::faces`),
+/// - Otherwise uses Contacts / Gravatar pictures and built-in brand logos (`mail::faces`),
 ///   falling back to a crisp deterministic tinted initials circle (`theme::face`), softened to
 ///   `READ_AVATAR_OPACITY` on read rows so unread rows stand out at a glance.
 pub(super) fn row_avatar(k: &Kit, mail: &crate::mail::Mail, s: &Summary, sent: bool, picked: bool, unread: bool, size: f32) -> El {

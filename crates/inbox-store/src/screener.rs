@@ -121,7 +121,7 @@ impl Store {
        AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role IN ('junk','trash','sent','drafts'))
        AND NOT EXISTS(SELECT 1 FROM arrival v2 WHERE v2.seq>v.seq AND v2.a=v.a AND v2.conversation=v.conversation)
        AND NOT EXISTS(SELECT 1 FROM entries o WHERE o.a=e.a AND o.conversation=e.conversation AND o.endpoint IS NOT NULL AND lower(o.endpoint) IN
-         (SELECT lower(endpoint) FROM accounts WHERE id=e.a AND endpoint IS NOT NULL UNION SELECT lower(address) FROM send_as WHERE a=e.a))
+         (SELECT lower(endpoint) FROM accounts WHERE id=e.a AND endpoint IS NOT NULL UNION SELECT lower(address) FROM send_as WHERE a=e.a UNION SELECT lower(address) FROM account_address WHERE a=e.a AND confirmed))
        AND NOT EXISTS(SELECT 1 FROM autopilot_run k WHERE (k.a,k.conversation)=(e.a,e.conversation) AND {RULED})
      ORDER BY v.seq LIMIT ?4"
         ))?;

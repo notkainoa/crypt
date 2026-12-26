@@ -159,27 +159,43 @@ pub fn stopped_strip(s: &App, k: &Kit) -> Option<El> {
 }
 
 /// Over the inbox's tabs, once, when mail moved because the sorting changed
-/// (`Mail::sorted_again_line`). It wraps in a narrow window.
+/// (`Mail::sorted_again_line`).
 pub fn sorted_again_strip(s: &App, k: &Kit) -> Option<El> {
     let words = s.mail.sorted_again_line()?;
+    Some(told_strip(k, "sorted-again", words, None, Event::SortedAgainRead))
+}
+
+/// Over the inbox's tabs, until it's read, while mail is sorted without AI
+/// (`Mail::sorted_here_line`): who does it, and the way to add an AI. Not over the demo's mail,
+/// unless the first run just ended there.
+pub fn sorted_here_strip(s: &App, k: &Kit) -> Option<El> {
+    if !s.mail.directory().own() && s.onboard.arrived_at.is_none() {
+        return None;
+    }
+    let words = s.mail.sorted_here_line()?.to_owned();
+    let add = crate::parts::accounts::quiet::<App>(k, "sorted-here-add", if s.mail.ai.can_be_asked() { crate::words::AI_SETTINGS } else { crate::words::ADD_AI }, |s, tx| s.send(Event::OpenSettingsAt("ai-heading"), tx));
+    Some(told_strip(k, "sorted-here", words, Some(add), Event::SortedHereRead))
+}
+
+/// A line over the inbox's tabs about how its mail is sorted, until "Got it" (`read`). It wraps in
+/// a narrow window.
+fn told_strip(k: &Kit, key: &str, words: String, act: Option<El>, read: Event) -> El {
     let i = theme::ink(k.dark);
-    Some(
-        row()
-            .key("sorted-again-strip")
-            .w_full()
-            .min_h(38.0)
-            .pt(6.0)
-            .pb(4.0)
-            .pl(crate::parts::rows::heading_x(true))
-            .pr(f::end())
-            .gap(12.0)
-            .center_y()
-            .transition(rune::Transition::none())
-            .instant_changes()
-            .child(text(words.clone()).key("sorted-again-words").font(ty::UI).color(i.text).wrap().shrink().min_w(0.0).py(4.0).role("status").label(words))
-            .child(el().grow(1.0))
-            .child(crate::parts::accounts::quiet::<App>(k, "sorted-again-read", "Got it", |s, tx| s.send(Event::SortedAgainRead, tx))),
-    )
+    row()
+        .key(format!("{key}-strip"))
+        .w_full()
+        .min_h(38.0)
+        .pt(6.0)
+        .pb(4.0)
+        .pl(crate::parts::rows::heading_x(true))
+        .pr(f::end())
+        .gap(12.0)
+        .center_y()
+        .transition(rune::Transition::none())
+        .instant_changes()
+        .child(text(words.clone()).key(format!("{key}-words")).font(ty::UI).color(i.text).wrap().shrink().min_w(0.0).py(4.0).role("status").label(words))
+        .child(el().grow(1.0))
+        .child(row().gap(2.0).children(act).child(crate::parts::accounts::quiet::<App>(k, &format!("{key}-read"), "Got it", move |s, tx| s.send(read.clone(), tx))))
 }
 
 /// What's on its way, at the top of Sent.

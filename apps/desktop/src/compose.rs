@@ -785,13 +785,55 @@ pub fn list_label(dir: &crate::mail::dir::Dir, account: &str, address: &str, lab
     }
 }
 
+/// Whether the person says themselves which addresses an account has: a mail server can't (IMAP).
+/// Google's list is Google's (with an app password too: Gmail would send from the sign-in address
+/// all the same), and an account another computer fetches is changed there.
+pub fn takes_addresses(a: &inbox_api::Account) -> bool {
+    a.info.kind == "imap" && a.rights.can_send && a.server.as_deref().is_some_and(|host| !inbox_api::rewrites_from(host))
+}
+
+/// Why a typed address can't be kept as one more of the account's.
+pub fn own_address_problem(dir: &crate::mail::dir::Dir, account: &str, typed: &str) -> Option<&'static str> {
+    if !inbox_mail::plain_address(typed) {
+        return Some(crate::words::OWN_ADDRESS_WHOLE);
+    }
+    let is = |v: &str| v.trim().eq_ignore_ascii_case(typed);
+    if own_addresses_of(dir, account).iter().any(|v| is(v)) {
+        return Some(crate::words::OWN_ADDRESS_HERE);
+    }
+    let elsewhere = dir.accounts.iter().filter(|a| a.info.id != account).any(|a| a.info.address.as_deref().is_some_and(is) || is(&a.info.owner));
+    elsewhere.then_some(crate::words::OWN_ADDRESS_ELSEWHERE)
+}
+
+/// The IMAP accounts' addresses whose last message went out under another one (account, address), and
+/// when it was sent: the server puts its own in place of one it doesn't let the account send from,
+/// without a word.
+pub fn rewritten(dir: &crate::mail::dir::Dir) -> Vec<(String, String, i64)> {
+    let mut out = Vec::new();
+    for a in dir.accounts.iter().filter(|a| a.info.kind == "imap") {
+        for f in a.identity_facts.iter().filter(|f| f.passed == Some(false) && f.why.as_deref() == Some("rewritten")) {
+            out.extend(f.checked_ms.map(|at| (a.info.id.clone(), f.address.clone(), at)));
+        }
+    }
+    out
+}
+
 /// Why an address of the person's can't be used in From (round 16): the engine's fact
 /// (`Account.identity_facts` `unusable`, its round 12: "notVerified", "goneFromAccount"), else what
 /// it lists ("notVerified" for an identity it marks unverified, "goneFromAccount" for an address a
 /// draft has that the account no longer lists).
 pub fn unusable(dir: &crate::mail::dir::Dir, account: &str, address: &str) -> Option<&'static str> {
     let a = dir.account(account)?;
-    if a.info.kind != "google" || address.is_empty() {
+    if address.is_empty() {
+        return None;
+    }
+    if a.info.kind == "imap" {
+        // Never said to be theirs (a draft written in another program), or taken off the account since
+        // the draft was written: the engine wouldn't send from it.
+        let here = a.identities.is_empty() || a.identities.iter().any(|i| i.verified && i.address.eq_ignore_ascii_case(address)) || a.info.address.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(address));
+        return (!here).then_some("notConfirmed");
+    }
+    if a.info.kind != "google" {
         return None;
     }
     if let Some(f) = a.identity_facts.iter().find(|f| f.address.eq_ignore_ascii_case(address)) {
@@ -827,11 +869,12 @@ pub fn account_name(dir: &crate::mail::dir::Dir, id: &str) -> String {
 }
 
 /// Every send-as address the person can write from, across accounts: (account, address,
-/// label), for Settings' signatures. The demo's accounts send from their one address.
-pub fn identities(dir: &crate::mail::dir::Dir) -> Vec<(String, String, String)> {
+/// label), for Settings' signatures. The demo's accounts send from their one address. `only`: one
+/// account's, also those another account has too.
+pub fn identities(dir: &crate::mail::dir::Dir, only: Option<&str>) -> Vec<(String, String, String)> {
     let shared = shared_names(dir);
     let mut out: Vec<(String, String, String)> = Vec::new();
-    for a in &dir.accounts {
+    for a in dir.accounts.iter().filter(|a| only.is_none_or(|x| x == a.info.id)) {
         if can_account(a) != Can::Yes {
             continue;
         }
@@ -1368,6 +1411,7 @@ fn why(f: &Fault) -> String {
         Fault::Provider(p) if p.reason == "fromNotVerified" => "This From address isn't verified in Gmail, so it can't send yet. Choose another From.".to_owned(),
         // The engine's round 12: an address the account had in From that Gmail no longer lists.
         Fault::Provider(p) if p.reason == "fromGone" => "This From address is no longer an address of this account. Choose another From.".to_owned(),
+        Fault::Provider(p) if matches!(p.reason, "fromNotConfirmed" | "fromRewritten") => crate::words::FROM_NOT_CONFIRMED.to_owned(),
         Fault::Provider(p) if p.reason == "smtpTestRequired" => CANT_SEND.to_owned(),
         // Over the account's send_limit (the line by the files said so before Send).
         Fault::Provider(p) if p.reason == "messageTooLarge" => "Its files are over what this account can send in one message. Remove some files, or send them in two messages.".to_owned(),

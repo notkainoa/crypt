@@ -888,3 +888,709 @@ fn a_draft_only_the_app_has_is_in_drafts() {
     assert_eq!(ids(&mail), ["new", "old"]);
     assert_eq!(counted(&mail), before);
 }
+
+/// Two mails of an account in its inbox, as its list has them at `revision`.
+fn land_two(mail: &mut Mail, revision: u64) {
+    let rows = ["done", "second"].map(|id| inbox_api::Row::Thread(hit(id, &["b-inbox"]).row)).to_vec();
+    let page = inbox_api::ListPage { first_ordinal: 0, first_conversation: 0, revision, epoch: 1, clock: mail.clock, title: String::new(), rows_total: 2, count: inbox_api::Count { total: 2, unread: 2 }, rows, next: None, sections: vec![], tabs: vec![], active_tab: None };
+    mail.land(List::from_page(page), true, &mut Effects::new());
+}
+
+/// Done on one of them or on both, not sent yet.
+fn done_on(both: bool) -> Mail {
+    let mut mail = listed("b-inbox", "folders");
+    land_two(&mut mail, 1);
+    mail.last_now = 1.0;
+    if both {
+        mail.bulk_keys(pick::Bulk::Archive, vec![Key::new("acct-1", "done"), Key::new("acct-1", "second")], 1.0, &mut Effects::new());
+    } else {
+        let _ = mail.step(Event::ArchiveItem(Item::Thread(Key::new("acct-1", "done"))), 1.0);
+    }
+    mail
+}
+
+/// A star, or a Done, of one or both, as if nothing could be said of what the person saw (its row is nowhere): the
+/// engine takes it at its newest revision only.
+fn untold(both: bool, star: bool) -> Mail {
+    let mut mail = done_on(both);
+    if star {
+        mail.acts.clear();
+        mail.all_acts.clear();
+        mail.local.clear();
+        land_two(&mut mail, 1);
+        if both {
+            mail.bulk_keys(pick::Bulk::Star(true), vec![Key::new("acct-1", "done"), Key::new("acct-1", "second")], 1.0, &mut Effects::new());
+        } else {
+            let _ = mail.step(Event::ToggleStarOf(Key::new("acct-1", "done")), 1.0);
+        }
+    }
+    mail.acts.iter_mut().for_each(|a| a.seen.clear());
+    mail.all_seen.clear();
+    mail
+}
+
+fn sends(mail: &mut Mail) -> Option<(Req, u64, Vec<Shown>)> {
+    mail.pump().into_iter().find_map(|r| match &r {
+        Req::Act { revision, seen, .. } | Req::ActAll { revision, seen, .. } => Some((*revision, seen.clone())).map(|(n, s)| (r, n, s)),
+        _ => None,
+    })
+}
+
+fn news(mail: &mut Mail, revision: u64) {
+    mail.changed(Changed { revision, accounts: vec!["acct-1".into()], threads: Vec::new(), directory: false, list: false, reader: false, whole_account: false });
+}
+
+fn here(mail: &Mail) -> Vec<&str> {
+    ["done", "second"].into_iter().filter(|id| mail.list.position(&Item::Thread(Key::new("acct-1", *id))).is_some()).collect()
+}
+
+/// An account's change that the engine refuses for being busy with other mail. The refusal comes before the
+/// engine's word of how far it is: the change waits for that, and goes at the new revision, again and again
+/// until it's taken. Without such a word it doesn't wait for ever.
+#[test]
+fn a_change_waits_for_the_busy_engines_word_and_goes_again() {
+    for both in [false, true] {
+        let mut mail = untold(both, true);
+        for n in 0..30 {
+            let (req, revision, _) = sends(&mut mail).unwrap_or_else(|| panic!("both {both}: given up after {n}"));
+            assert_eq!(revision, 1 + n, "both {both}");
+            let _ = mail.answer(req, Err(Fault::Stale), 1.0);
+            assert!(sends(&mut mail).is_none(), "both {both}: at the old revision it would only be refused");
+            news(&mut mail, 2 + n);
+        }
+        let (req, ..) = sends(&mut mail).expect("sent");
+        let taken = if both { Answer::Bulk { op: 41, conversations: 2, left: Vec::new() } } else { Answer::Action(41) };
+        let _ = mail.answer(req, Ok(taken), 1.0);
+        assert!(sends(&mut mail).is_none(), "taken");
+
+        // The engine says nothing, then the engine is further on for ever. What takes mail away isn't tried for
+        // longer then, where nothing says what the person saw of it: a reply could go along.
+        for (star, busy, most) in [(true, false, 5), (true, true, 65), (false, false, 5), (false, true, 5)] {
+            let mut mail = untold(both, star);
+            let mut n = 0;
+            loop {
+                let Some((req, ..)) = sends(&mut mail) else { break };
+                n += 1;
+                assert!(n < 200, "both {both}: for ever");
+                let _ = mail.answer(req, Err(Fault::Stale), mail.last_now);
+                if busy {
+                    news(&mut mail, 1 + n);
+                }
+                mail.last_now += 0.2;
+            }
+            assert_eq!(n, most, "both {both}, star {star}, busy {busy}");
+            land_two(&mut mail, 1 + n);
+            assert_eq!(here(&mail), ["done", "second"], "given up, they're back");
+            assert!(matches!(mail.notice(), Notice::Shown { kind: NoticeKind::Failed, .. }), "{:?}", mail.notice());
+        }
+    }
+}
+
+/// A service from before it looked for replies would take one along, however late it takes the change: that one
+/// is asked no oftener than it was then.
+#[test]
+fn an_older_service_is_not_asked_for_longer() {
+    for both in [false, true] {
+        let mut mail = done_on(both);
+        mail.dir.leaves_replies = false;
+        let mut n = 0;
+        while let Some((req, ..)) = sends(&mut mail) {
+            n += 1;
+            let _ = mail.answer(req, Err(Fault::Stale), 1.0);
+            news(&mut mail, 1 + n);
+        }
+        assert_eq!(n, 5, "both {both}");
+    }
+}
+
+/// Two starred, then one of them done. The star is refused by a busy engine and goes again before the Done, which
+/// takes that mail out of where it's starred.
+#[test]
+fn changes_go_in_the_order_they_were_made() {
+    let mut mail = listed("b-inbox", "folders");
+    land_two(&mut mail, 1);
+    mail.last_now = 1.0;
+    mail.bulk_keys(pick::Bulk::Star(true), vec![Key::new("acct-1", "done"), Key::new("acct-1", "second")], 1.0, &mut Effects::new());
+    let _ = mail.step(Event::ArchiveItem(Item::Thread(Key::new("acct-1", "done"))), 1.0);
+    let (star, ..) = sends(&mut mail).expect("the star");
+    assert!(matches!(star, Req::ActAll { action: MailAction::Star(true), .. }));
+    let _ = mail.answer(star, Err(Fault::Stale), 1.0);
+    news(&mut mail, 2);
+    let (star, ..) = sends(&mut mail).expect("the star again");
+    assert!(matches!(star, Req::ActAll { action: MailAction::Star(true), .. }), "not the Done");
+    let _ = mail.answer(star, Ok(Answer::Bulk { op: 41, conversations: 2, left: Vec::new() }), 1.0);
+    news(&mut mail, 3);
+    assert!(matches!(sends(&mut mail), Some((Req::Act { edit: Edit::Archive, .. }, 3, _))), "then the Done");
+}
+
+/// Opening an unread mail marks it read, and Done comes right after. Both say what was seen, so the Done goes the
+/// moment the read is taken; and the read says that it leaves the mail where it is.
+#[test]
+fn a_done_right_after_the_read_of_opening_waits_for_nothing() {
+    let key = Key::new("acct-1", "done");
+    let mut mail = listed("b-inbox", "folders");
+    land_two(&mut mail, 1);
+    mail.last_now = 1.0;
+    mail.edit(Target::Thread(key.clone()), Edit::Read(true));
+    let _ = mail.step(Event::ArchiveItem(Item::Thread(key.clone())), 1.0);
+    let (read, _, seen) = sends(&mut mail).expect("the read");
+    assert!(matches!(read, Req::Act { edit: Edit::Read(true), .. }));
+    assert_eq!(seen.iter().map(|s| (s.key.clone(), s.stays)).collect::<Vec<_>>(), [(key.clone(), true)]);
+    let _ = mail.answer(read, Ok(Answer::Action(40)), 1.0);
+    let (done, _, seen) = sends(&mut mail).expect("the Done, with no word of the engine's between");
+    assert!(matches!(done, Req::Act { edit: Edit::Archive, .. }));
+    assert_eq!(seen.iter().map(|s| (s.key.clone(), s.stays)).collect::<Vec<_>>(), [(key, false)]);
+}
+
+/// What's on the screen is what they saw. Open, that is the page: not a draft in it, which its count takes in, nor
+/// what they sent themselves, which can be newer than a reply; not the row behind it either, or a list that waits
+/// for the pointer to leave, which can both have a reply before the page.
+#[test]
+fn only_what_is_on_the_screen_was_seen() {
+    let key = Key::new("acct-1", "done");
+    let mut mail = listed("b-inbox", "folders");
+    land_two(&mut mail, 1);
+    let _ = mail.step(Event::Activate(Item::Thread(key.clone())), 1.0);
+    let row = mail.shown(&key).expect("its row").facts.date;
+    let message = |id: &str, date: i64, mailbox: &str, from_me: bool| {
+        let from = inbox_api::mail::Person { name: "Kim".into(), address: None };
+        let header = inbox_api::Header { automated: None, images_allowed: false, unsubscribe: None, problem: None, arrived_at: None, starred: false, size_estimate: None, unread: true, parts: vec![], mailboxes: vec![mailbox.to_owned()], id: id.to_owned(), date, from, preview: String::new(), quoted: None, to: vec![], cc: vec![], attachments: vec![], invite: None, mime: None, fetchable: false, text: None, clipped: false };
+        ReaderMessage { text_cut: None, code_to_copy: None, from_raw: String::new(), headers: inbox_api::MessageHeaders::default(), text: inbox_api::TextState::Here, from_me, header, content: ContentState::Loaded, markup: Vec::new(), authenticated_domain: None, impostor: None }
+    };
+    let messages = vec![message("m1", row - 9_000, "b-inbox", false), message("m2", row - 5_000, "b-inbox", false), message("own", row + 7_000, "b-sent", true), message("d", row + 9_000, "b-drafts", false)];
+    mail.reader.key = Some(key.clone());
+    mail.reader.page = Some(ReaderPage { earlier: None, failure: None, failed: 0, ready: 4, start: None, focus: None, key: key.clone(), title: String::new(), revision: 1, total: 4, messages, next: None, triage: None });
+    let told = |mail: &Mail| mail.saw(&key, false).map(|s| (s.messages, s.date_ms - row));
+    let page = |mail: &mut Mail, change: &dyn Fn(&mut ReaderPage)| change(mail.reader.page.as_mut().expect("a page"));
+    // Their own newest is unread, as a mailing list sends it back: seen as well, or it would be news for ever.
+    assert_eq!(told(&mail), Some((Some(3), 7_000)));
+    // Read, it can be newer than a reply that comes in late: what came last is what counts.
+    page(&mut mail, &|p| p.messages[2].header.unread = false);
+    assert_eq!(told(&mail), Some((Some(3), -5_000)), "the newest that came, on the page");
+    // Of a long one the page has only the last, and how many there are isn't known without what's further up.
+    page(&mut mail, &|p| p.earlier = Some("more".into()));
+    assert_eq!(told(&mail), Some((None, -5_000)));
+    // Nothing but their own, read: with all of it there, any unread mail is news. Else there's nothing to tell.
+    page(&mut mail, &|p| drop(p.messages.drain(..2)));
+    assert_eq!(told(&mail), None);
+    page(&mut mail, &|p| p.earlier = None);
+    assert_eq!(told(&mail), Some((Some(1), -row)));
+    // A page that goes on further down, or isn't there yet, says nothing; and never the row behind it.
+    page(&mut mail, &|p| p.next = Some("more".into()));
+    assert_eq!(told(&mail), None);
+    page(&mut mail, &|p| p.next = None);
+    // A new message over it hides it, and the list with it.
+    let was = std::mem::replace(&mut mail.reply, Reply::New);
+    assert_eq!((told(&mail), mail.saw(&Key::new("acct-1", "second"), false)), (None, None));
+    mail.reply = was;
+    mail.reader.page = None;
+    assert_eq!(told(&mail), None);
+    assert_eq!(mail.saw(&Key::new("acct-1", "second"), false), None, "a row of the list behind it");
+    // Not open, with a reply in the list that waits: the row on the screen is without it.
+    let mut mail = listed("b-inbox", "folders");
+    land_two(&mut mail, 1);
+    let mut waits = mail.list.clone();
+    if let Some(s) = waits.summary_mut(&key) {
+        (s.facts.date, s.facts.messages) = (row + 60_000, s.facts.messages + 1);
+    }
+    mail.waits = Some(waits);
+    assert_eq!(mail.saw(&key, false).map(|s| s.date_ms), Some(row));
+    // A button on a system notification: the mail in it is what they saw, whether the row here is behind it or, with
+    // the window in the back, has a reply since. Only for that press.
+    for shown in [row + 60_000, row - 60_000] {
+        mail.saw_notification(Some((key.clone(), shown)));
+        assert_eq!(mail.saw(&key, false).map(|s| (s.messages, s.date_ms)), Some((None, shown)));
+    }
+    assert_eq!(mail.saw(&Key::new("acct-1", "second"), false).map(|s| s.date_ms), Some(row), "and of that one alone");
+    mail.saw_notification(None);
+    assert_eq!(mail.saw(&key, false).map(|s| s.date_ms), Some(row));
+    assert_eq!(mail.saw(&Key::new("acct-1", "nowhere"), false), None);
+    // Its row out of sight, or behind Cleanup, isn't on the screen.
+    mail.visible = 1..2;
+    assert_eq!((mail.saw(&key, false), mail.saw(&Key::new("acct-1", "second"), false).map(|s| s.date_ms)), (None, Some(row)));
+    mail.visible = 0..2;
+    assert_eq!(mail.saw(&key, false).map(|s| s.date_ms), Some(row));
+    mail.clean.route = Some(mail.route.clone());
+    assert!(mail.cleaning());
+    assert_eq!(mail.saw(&key, false), None);
+}
+
+/// "done" open with one mail in it, and at 20 s these come in as well: each its id, how much later than the first it's
+/// dated, its mailbox, whether it's the person's own, and whether it's unread.
+fn came_into_the_open_one(split: bool, more: &[(&str, i64, &str, bool, bool)]) -> Mail {
+    let key = Key::new("acct-1", "done");
+    let mut mail = listed("b-inbox", "folders");
+    if split {
+        mail.settings.view_layout = inbox_core::settings::ViewLayout::Split;
+        mail.set_split_wide(true);
+    }
+    land_two(&mut mail, 1);
+    let _ = mail.step(Event::Activate(Item::Thread(key.clone())), 10.0);
+    let message = |&(id, later, mailbox, from_me, unread): &(&str, i64, &str, bool, bool)| {
+        let from = inbox_api::mail::Person { name: "Kim".into(), address: None };
+        let header = inbox_api::Header { automated: None, images_allowed: false, unsubscribe: None, problem: None, arrived_at: None, starred: false, size_estimate: None, unread, parts: vec![], mailboxes: vec![mailbox.to_owned()], id: id.to_owned(), date: 1_000 + later, from, preview: String::new(), quoted: None, to: vec![], cc: vec![], attachments: vec![], invite: None, mime: None, fetchable: false, text: None, clipped: false };
+        ReaderMessage { text_cut: None, code_to_copy: None, from_raw: String::new(), headers: inbox_api::MessageHeaders::default(), text: inbox_api::TextState::Here, from_me, header, content: ContentState::Loaded, markup: Vec::new(), authenticated_domain: None, impostor: None }
+    };
+    let page = |messages: Vec<ReaderMessage>| ReaderPage { earlier: None, failure: None, failed: 0, ready: messages.len(), start: None, focus: None, key: key.clone(), title: String::new(), revision: 1, total: messages.len(), messages, next: None, triage: None };
+    let first = message(&("m1", 0, "b-inbox", false, true));
+    mail.reader.key = Some(key.clone());
+    mail.land_reader(page(vec![first.clone()]), true, &mut Effects::new());
+    mail.acts.clear();
+    let _ = mail.show_waiting(20.0);
+    let mut messages: Vec<ReaderMessage> = more.iter().map(message).chain([first]).collect();
+    messages.sort_by_key(|m| m.header.date);
+    mail.land_reader(page(messages), false, &mut Effects::new());
+    mail
+}
+
+/// A reply that comes into the open conversation is seen once its beginning has been in sight for a second, and not
+/// because the page has it: further down than the window shows, nobody has read a word of it.
+#[test]
+fn a_reply_in_the_open_one_is_seen_after_a_second_in_sight() {
+    let done = Key::new("acct-1", "done");
+    let reply = [("reply", 60_000, "b-inbox", false, true)];
+    let told = |mail: &Mail| mail.saw(&done, false).map(|s| (s.messages, s.date_ms));
+    let mut mail = came_into_the_open_one(false, &reply);
+    for at in [20.5, 90.0] {
+        let _ = mail.show_waiting(at);
+        assert!(mail.unseen_in(&done), "below the edge, at {at}");
+        assert_eq!(told(&mail), Some((Some(1), 1_000)), "only the first is told");
+    }
+    // In sight for a second, all told: not the while it was out of it.
+    mail.mail_in_sight("reply", true, 100.0);
+    mail.mail_in_sight("reply", false, 100.6);
+    mail.mail_in_sight("reply", true, 110.0);
+    let _ = mail.show_waiting(110.3);
+    assert!(mail.unseen_in(&done));
+    let _ = mail.show_waiting(110.5);
+    assert!(!mail.unseen_in(&done) && !mail.came_unseen("reply"));
+    assert_eq!(told(&mail), Some((Some(2), 61_000)));
+    // Under a menu it isn't seen.
+    let mut mail = came_into_the_open_one(false, &reply);
+    mail.mail_in_sight("reply", true, 20.0);
+    mail.set_overlay(Overlay::Switcher { active: 0 });
+    let _ = mail.show_waiting(60.0);
+    assert!(mail.unseen_in(&done));
+
+    // The pointer rests on a row, so the list waits. Seen in the open page, it's seen; and not before.
+    let mut mail = came_into_the_open_one(false, &reply);
+    let mut waits = mail.list.clone();
+    if let Some(s) = waits.summary_mut(&done) {
+        (s.facts.date, s.facts.messages) = (s.facts.date + 60_000, s.facts.messages + 1);
+    }
+    mail.waits = Some(waits);
+    assert!(mail.unseen_in(&done));
+    mail.mail_in_sight("reply", true, 20.0);
+    mail.looked(21.1);
+    assert!(!mail.unseen_in(&done));
+}
+
+/// Done in between: nothing goes, and the page goes to the reply. Asked again a second later it goes, wherever the
+/// reply stands by then: being told of it over and over would leave no way to be done with it.
+#[test]
+fn done_before_the_reply_was_seen_shows_it_and_then_goes() {
+    for (what, event) in [("done", Event::Archive), ("deleted", Event::Delete)] {
+        let mut mail = came_into_the_open_one(false, &[("reply", 60_000, "b-inbox", false, true)]);
+        let key = Key::new("acct-1", "done");
+        let fx = mail.step(event.clone(), 20.4);
+        assert!(fx.iter().any(|e| matches!(e, Effect::RevealMessage(id) if id == "reply")), "{what}: {fx:?}");
+        assert!(mail.acts.is_empty() && mail.open_key() == Some(&key), "{what}");
+        assert!(matches!(mail.notice(), Notice::Shown { text, .. } if text == crate::words::CAME_MEANWHILE), "{what}: {:?}", mail.notice());
+        mail.mail_in_sight("reply", false, 20.5);
+        let _ = mail.step(event.clone(), 21.0);
+        assert!(mail.acts.is_empty(), "{what}: too soon");
+        let _ = mail.step(event, 21.6);
+        assert_eq!(mail.acts.iter().map(|a| a.seen.iter().map(|s| (s.messages, s.date_ms)).collect::<Vec<_>>()).collect::<Vec<_>>(), [[(Some(2), 61_000)]], "{what}");
+    }
+}
+
+/// Two replies came, both further down: each is shown before Done takes them.
+#[test]
+fn done_shows_each_of_two_replies() {
+    let mut mail = came_into_the_open_one(false, &[("a", 60_000, "b-inbox", false, true), ("b", 70_000, "b-inbox", false, true)]);
+    let shown = |fx: Effects| fx.into_iter().filter_map(|e| if let Effect::RevealMessage(id) = e { Some(id) } else { None }).collect::<Vec<_>>();
+    // The first is in sight already: Done goes to the second.
+    let mut one = came_into_the_open_one(false, &[("a", 60_000, "b-inbox", false, true), ("b", 70_000, "b-inbox", false, true)]);
+    one.mail_in_sight("a", true, 20.0);
+    assert_eq!(shown(one.step(Event::Archive, 20.5)), ["b"]);
+    assert_eq!(shown(mail.step(Event::Archive, 21.0)), ["a"]);
+    assert_eq!(shown(mail.step(Event::Archive, 22.5)), ["b"]);
+    assert!(mail.acts.is_empty());
+    assert!(shown(mail.step(Event::Archive, 24.0)).is_empty());
+    assert_eq!(mail.acts.len(), 1);
+}
+
+/// The list has the reply as well: it's one second in all, and not another one for its row.
+#[test]
+fn a_reply_seen_on_the_page_is_seen_in_its_row() {
+    let done = Key::new("acct-1", "done");
+    let mut mail = came_into_the_open_one(false, &[("reply", 60_000, "b-inbox", false, true)]);
+    mail.landed_in.insert(done.clone(), 0.0);
+    mail.mail_in_sight("reply", true, 20.0);
+    mail.looked(20.9);
+    assert!(mail.unseen_in(&done));
+    mail.looked(21.1);
+    assert!(!mail.unseen_in(&done));
+}
+
+/// Back, and the page isn't there: its second doesn't run on, and opened again the page says anew what's in sight.
+#[test]
+fn a_reply_is_not_seen_while_its_page_is_gone() {
+    let done = Key::new("acct-1", "done");
+    let mut mail = came_into_the_open_one(false, &[("reply", 60_000, "b-inbox", false, true)]);
+    mail.mail_in_sight("reply", true, 20.0);
+    mail.looked(20.1);
+    let open = std::mem::replace(&mut mail.selection, Selection::Cursor(Item::Thread(done.clone())));
+    mail.looked(30.0);
+    mail.selection = open;
+    assert!(mail.unseen_in(&done));
+    mail.looked(40.0);
+    assert!(mail.unseen_in(&done), "not in sight till it says so");
+    mail.mail_in_sight("reply", true, 40.0);
+    mail.looked(41.0);
+    assert!(!mail.unseen_in(&done));
+}
+
+/// One folded away with the others isn't drawn: Done opens it.
+#[test]
+fn done_unfolds_the_reply_it_shows() {
+    let mut mail = came_into_the_open_one(false, &[("reply", 60_000, "b-inbox", false, true), ("own", 70_000, "b-sent", true, false)]);
+    mail.folded.push("reply".into());
+    let at = |mail: &Mail| mail.reader.page.as_ref().is_some_and(|p| mail.shows_in_full(p, 1));
+    assert!(!at(&mail));
+    let _ = mail.step(Event::Archive, 20.5);
+    assert!(at(&mail) && mail.acts.is_empty());
+}
+
+/// Opened from the files, a conversation has them under it, and is drawn all the same: Done isn't refused for ever.
+#[test]
+fn a_reply_is_seen_in_an_email_opened_from_files() {
+    let done = Key::new("acct-1", "done");
+    let mut mail = came_into_the_open_one(false, &[("reply", 60_000, "b-inbox", false, true)]);
+    let open = mail.selection.clone();
+    let _ = mail.step(Event::Files(browse::Act::All), 20.0);
+    mail.selection = open;
+    assert!(mail.browse_place().is_some() && mail.open_key() == Some(&done) && mail.came_unseen("reply"));
+    mail.mail_in_sight("reply", true, 21.0);
+    mail.looked(22.1);
+    assert!(!mail.unseen_in(&done));
+    assert_eq!(mail.saw(&done, false).and_then(|s| s.messages), Some(2));
+}
+
+/// Done on a system notification, with that conversation open behind it and the reply out of sight there: it's sent,
+/// with what the notification showed. A service that doesn't check for more is asked as before.
+#[test]
+fn done_on_a_notification_does_not_wait_for_the_open_page() {
+    let done = Key::new("acct-1", "done");
+    for checks in [true, false] {
+        let mut mail = came_into_the_open_one(false, &[("reply", 60_000, "b-inbox", false, true)]);
+        mail.dir.leaves_replies = checks;
+        mail.saw_notification(Some((done.clone(), 61_000)));
+        let _ = mail.step(Event::ArchiveItem(Item::Thread(done.clone())), 20.4);
+        mail.saw_notification(None);
+        assert_eq!(mail.acts.iter().map(|a| a.seen.iter().map(|s| s.date_ms).collect::<Vec<_>>()).collect::<Vec<_>>(), if checks { vec![vec![61_000]] } else { vec![] });
+        assert_eq!(mail.unseen_in(&done), mail.open_key() == Some(&done), "only for that press");
+    }
+}
+
+/// Two picked, one of them open beside the list, and it gets a reply half a second before Done: that one stays.
+#[test]
+fn a_picked_one_that_is_open_stays_with_a_reply_nobody_has_seen() {
+    let [done, second] = ["done", "second"].map(|id| Key::new("acct-1", id));
+    for (secs, goes) in [(0.5, vec![&second]), (1.1, vec![&done, &second])] {
+        let mut mail = came_into_the_open_one(true, &[("reply", 60_000, "b-inbox", false, true)]);
+        assert_eq!(mail.shown_key(), Some(&done));
+        mail.mail_in_sight("reply", true, 20.0);
+        mail.looked(20.0 + secs);
+        mail.last_now = 20.0 + secs;
+        mail.bulk_keys(pick::Bulk::Archive, vec![done.clone(), second.clone()], 20.0 + secs, &mut Effects::new());
+        let went: Vec<Key> = match sends(&mut mail).expect("sent").0 {
+            Req::ActAll { keys: Some(keys), .. } => keys,
+            Req::Act { target: Target::Thread(key), .. } => vec![key],
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(went.iter().collect::<Vec<_>>(), goes, "after {secs} s");
+    }
+}
+
+/// Some of those picked stay for mail that came to them: the notice says so, also with one of two, and counts
+/// those in that the service leaves behind after that.
+#[test]
+fn the_notice_says_what_stayed_of_those_picked() {
+    let keys = ["done", "second", "third"].map(|id| Key::new("acct-1", id));
+    // (A time that starts with the number of those picked, "20:13" or "2:13 PM": the count isn't put in there.)
+    let clock = listed("b-inbox", "folders").clock;
+    let at = (1..25).map(|h| clock.now_ms + h * 3_600_000).find(|at| clock.when(*at).starts_with('2')).expect("an evening");
+    let reminder = format!("{} \u{b7} 1 has new mail, so it stays", crate::words::reminder_set(&clock.when(at)));
+    for (n, what, says) in [
+        (2, pick::Bulk::Archive, "Marked done: 1 of 2 \u{b7} 1 has new mail, so it stays"),
+        (2, pick::Bulk::Delete, "Deleted 1 of 2 \u{b7} 1 has new mail, so it stays"),
+        (2, pick::Bulk::Remind(at), &reminder[..]),
+        (3, pick::Bulk::Archive, "Marked done: 2 of 3 \u{b7} 1 has new mail, so it stays"),
+    ] {
+        let mut mail = listed("b-inbox", "folders");
+        let rows = ["done", "second", "third"].map(|id| inbox_api::Row::Thread(hit(id, &["b-inbox"]).row)).to_vec();
+        let page = inbox_api::ListPage { first_ordinal: 0, first_conversation: 0, revision: 1, epoch: 1, clock: mail.clock, title: String::new(), rows_total: 3, count: inbox_api::Count { total: 3, unread: 3 }, rows, next: None, sections: vec![], tabs: vec![], active_tab: None };
+        mail.land(List::from_page(page), true, &mut Effects::new());
+        mail.landed_in.insert(keys[0].clone(), 0.0);
+        mail.last_now = 1.0;
+        mail.bulk_keys(what, keys[..n].to_vec(), 1.0, &mut Effects::new());
+        assert!(matches!(mail.notice(), Notice::Shown { text, subject: None, .. } if text == says), "{:?}", mail.notice());
+        if n == 3 {
+            let (req, ..) = sends(&mut mail).expect("sent");
+            let _ = mail.answer(req, Ok(Answer::Bulk { op: 41, conversations: 1, left: vec![keys[2].clone()] }), 1.0);
+            assert!(matches!(mail.notice(), Notice::Shown { text, .. } if text == "Marked done: 1 of 3 \u{b7} 2 have new mail, so they stay"), "{:?}", mail.notice());
+        }
+    }
+}
+
+/// What isn't news in the open conversation holds nothing up: one's own, a draft, one read elsewhere, and what is
+/// further up and only read in late.
+#[test]
+fn only_a_new_mail_from_somebody_else_waits_to_be_seen() {
+    let done = Key::new("acct-1", "done");
+    for (id, later, mailbox, from_me, unread, waits) in [("own", 5_000, "b-sent", true, true, false), ("draft", 5_000, "b-drafts", false, true, false), ("read", 5_000, "b-inbox", false, false, false), ("earlier", -500, "b-inbox", false, true, false), ("reply", 5_000, "b-inbox", false, true, true)] {
+        let mail = came_into_the_open_one(false, &[(id, later, mailbox, from_me, unread)]);
+        assert_eq!((mail.came_unseen(id), mail.unseen_in(&done)), (waits, waits), "{id}");
+    }
+}
+
+/// What isn't drawn can't be told as seen, whatever has its place and however the change is made. The app has a reply
+/// to it all the same, in the newest thirty of the inbox that it looks through for sign-ins.
+#[test]
+fn nothing_is_told_of_mail_that_is_not_on_the_screen() {
+    type Way = (&'static str, fn(&mut Mail));
+    let hides: [Way; 11] = [
+        ("Cleanup", |m| m.clean.route = Some(m.route.clone())),
+        ("the screener", |m| m.screen.route = Some(m.route.clone())),
+        ("suggestions", |m| m.suggest.route = Some(m.route.clone())),
+        ("the reading place", |m| m.newsletter_reading.route = Some(m.route.clone())),
+        ("a new message", |m| m.reply = Reply::New),
+        ("the files", |m| drop(m.step(Event::Files(browse::Act::All), 1.0))),
+        ("Ask in a narrow window", |m| (m.viewport_width, m.unified_chat.open) = (500.0, true)),
+        ("further up", |m| m.visible = 5..9),
+        ("another mail", |m| drop(m.step(Event::Activate(Item::Thread(Key::new("acct-1", "other"))), 1.0))),
+        ("its page not here yet", |m| drop(m.step(Event::Activate(Item::Thread(Key::new("acct-1", "done"))), 1.0))),
+        ("Receipts", |m| m.route.scope = MailScope::Mailbox(m::MailboxId::new(inbox_api::BUCKET_RECORDS.to_owned()))),
+    ];
+    let done = Key::new("acct-1", "done");
+    let hidden = |hide: fn(&mut Mail)| {
+        let mut mail = listed("b-inbox", "folders");
+        land_two(&mut mail, 1);
+        mail.last_now = 1.0;
+        let newest = ["done", "second"].map(|id| {
+            let mut row = hit(id, &["b-inbox"]).row;
+            (row.facts.date, row.facts.messages) = (row.facts.date + 60_000, row.facts.messages + 1);
+            inbox_api::Row::Thread(row)
+        });
+        let page = inbox_api::ListPage { first_ordinal: 0, first_conversation: 0, revision: 1, epoch: 1, clock: mail.clock, title: String::new(), rows_total: 2, count: inbox_api::Count { total: 2, unread: 2 }, rows: newest.to_vec(), next: None, sections: vec![], tabs: vec![], active_tab: None };
+        let _ = mail.answer(Req::SignIns, Ok(Answer::View(page)), 1.0);
+        assert!(mail.saw(&done, false).is_some_and(|s| s.date_ms < 60_000), "on the screen it's the row");
+        hide(&mut mail);
+        mail
+    };
+    for (what, hide) in hides {
+        for stays in [false, true] {
+            assert_eq!(hidden(hide).saw(&done, stays), None, "{what}");
+        }
+        for edit in [Edit::Archive, Edit::Trash, Edit::Star(true), Edit::Read(true)] {
+            let mut mail = hidden(hide);
+            mail.edit(Target::Thread(done.clone()), edit);
+            assert_eq!(mail.acts.back().map(|a| a.seen.len()), Some(0), "{what}, {edit:?}");
+        }
+        for bulk in [pick::Bulk::Archive, pick::Bulk::Delete, pick::Bulk::Spam(true), pick::Bulk::Move("b-work".into()), pick::Bulk::Star(true), pick::Bulk::Read(true), pick::Bulk::Remind(9_000_000_000_000)] {
+            for keys in [vec![done.clone()], vec![done.clone(), Key::new("acct-1", "second")]] {
+                let (mut mail, n) = (hidden(hide), keys.len());
+                mail.bulk_keys(bulk.clone(), keys, 1.0, &mut Effects::new());
+                assert!(!mail.acts.is_empty() || !mail.all_acts.is_empty(), "{what}, {bulk:?} of {n}: it's sent");
+                assert!(mail.acts.iter().all(|a| a.seen.is_empty()) && mail.all_seen.values().all(Vec::is_empty), "{what}, {bulk:?} of {n}");
+            }
+        }
+        // But for a press on a notification, or on the notice of a sign-in: the mail in that, for that press.
+        let mut mail = hidden(hide);
+        mail.saw_notification(Some((done.clone(), 5_000)));
+        assert_eq!(mail.saw(&done, false).map(|s| (s.messages, s.date_ms)), Some((None, 5_000)), "{what}");
+        let _ = mail.glance_step(smart::Act::CopyNotice(done.clone(), "705218".into(), 7_000), 1.0);
+        assert_eq!(mail.saw(&done, false), None, "{what}, after it");
+    }
+}
+
+/// One of the person's own splits has the days' headings between its rows, and they count for what is in sight.
+#[test]
+fn headings_count_for_the_rows_in_sight() {
+    let mut mail = searching(true, "labels", &["b-all"]);
+    let year = 400 * 86_400_000;
+    if let Some(f) = mail.finder.as_mut() {
+        f.split = Some("mine".into());
+        f.hits = (0..4).map(|n| hit(&format!("m{n}"), &["b-all"])).collect();
+        for (h, n) in f.hits.iter_mut().zip(0_i64..) {
+            h.row.facts.date = -n * year;
+        }
+    }
+    assert_eq!(mail.found_rows().len(), 8, "a heading over each");
+    let _ = mail.step(Event::FindSeen(0, 4), 1.0);
+    let told = |mail: &Mail| (0..4).map(|n| mail.saw(&Key::new("acct-1", &format!("m{n}")), false).is_some()).collect::<Vec<_>>();
+    assert_eq!(told(&mail), [true, true, false, false]);
+    // One picked in sight, then below the edge: what it showed as it was picked, not what came since.
+    let last = Key::new("acct-1", "m3");
+    let _ = mail.step(Event::FindSeen(4, 8), 2.0);
+    mail.toggle_pick(last.clone());
+    let _ = mail.step(Event::FindSeen(0, 4), 3.0);
+    if let Some(h) = mail.finder.as_mut().and_then(|f| f.hits.last_mut()) {
+        h.row.facts.date += 60_000;
+    }
+    assert_eq!(mail.saw_picked(&last, false).map(|s| s.date_ms), Some(-3 * year));
+}
+
+/// The first half of a move on labels is done and its notice says so, when the second is refused: that takes the
+/// notice's place at once, and doesn't wait behind it.
+#[test]
+fn a_refused_second_half_takes_the_notices_place() {
+    let refused = |reason: &'static str| Fault::Provider(inbox_api::ProviderFailure::local(FailureKind::InvalidRequest, reason));
+    for (reason, kind) in [("cameMeanwhile", NoticeKind::Info), ("other", NoticeKind::Failed)] {
+        let mut mail = listed("b-inbox", "labels");
+        mail.dir.accounts[0].write_rights.labels = vec!["b-work".into()];
+        land_two(&mut mail, 1);
+        mail.last_now = 1.0;
+        mail.bulk_keys(pick::Bulk::Move("b-work".into()), vec![Key::new("acct-1", "done"), Key::new("acct-1", "second")], 1.0, &mut Effects::new());
+        let (label, ..) = sends(&mut mail).expect("the label");
+        let _ = mail.answer(label, Ok(Answer::Bulk { op: 41, conversations: 2, left: Vec::new() }), 1.0);
+        let (off, ..) = sends(&mut mail).expect("out of the inbox");
+        let _ = mail.answer(off, Err(refused(reason)), 1.1);
+        let Notice::Shown { kind: up, text, .. } = &mail.notice else { panic!("a notice") };
+        assert_eq!((up, text.starts_with("Moved")), (&kind, false), "{reason}: {text}");
+        land_two(&mut mail, 1);
+        assert_eq!(here(&mail), ["done", "second"]);
+    }
+}
+
+/// Picked, then scrolled out of view, where it got a reply: what counts is what it showed as it was picked. In
+/// view, the reply is on the screen.
+#[test]
+fn a_picked_row_out_of_view_is_as_it_was_picked() {
+    let key = Key::new("acct-1", "done");
+    for (visible, both, seen) in [(0..2, true, 60_000), (9..12, true, 0), (9..12, false, 0)] {
+        let mut mail = listed("b-inbox", "folders");
+        land_two(&mut mail, 1);
+        mail.last_now = 1.0;
+        let row = mail.shown(&key).expect("its row").facts.date;
+        mail.toggle_pick(key.clone());
+        if both {
+            mail.toggle_pick(Key::new("acct-1", "second"));
+        }
+        if let Some(s) = mail.list.summary_mut(&key) {
+            (s.facts.date, s.facts.messages) = (row + 60_000, s.facts.messages + 1);
+        }
+        mail.visible = visible;
+        let picked = std::mem::take(&mut mail.picked);
+        mail.bulk_keys(pick::Bulk::Archive, picked, 5.0, &mut Effects::new());
+        let (_, _, told) = sends(&mut mail).expect("sent");
+        assert_eq!(told.iter().find(|s| s.key == key).map(|s| s.date_ms - row), Some(seen), "both {both}");
+    }
+}
+
+/// A move on labels is two changes. What got a reply before the second one is back too, though its row went with the
+/// first; and one on its own says what was seen in both halves.
+#[test]
+fn a_reply_between_the_halves_of_a_move_brings_its_row_back() {
+    let second = Key::new("acct-1", "second");
+    let mut mail = listed("b-inbox", "labels");
+    mail.dir.accounts[0].write_rights.labels = vec!["b-work".into()];
+    land_two(&mut mail, 1);
+    mail.last_now = 1.0;
+    mail.bulk_keys(pick::Bulk::Move("b-work".into()), vec![Key::new("acct-1", "done"), second.clone()], 1.0, &mut Effects::new());
+    assert!(here(&mail).is_empty());
+    let (label, _, seen) = sends(&mut mail).expect("the label");
+    assert_eq!(seen.iter().map(|s| s.stays).collect::<Vec<_>>(), [false, false]);
+    let _ = mail.answer(label, Ok(Answer::Bulk { op: 41, conversations: 2, left: Vec::new() }), 1.0);
+    let (off, ..) = sends(&mut mail).expect("out of the inbox");
+    let _ = mail.answer(off, Ok(Answer::Bulk { op: 42, conversations: 1, left: vec![second] }), 1.0);
+    land_two(&mut mail, 1);
+    assert_eq!(here(&mail), ["second"]);
+
+    // They have the label already, so the first half changes nothing: the second goes all the same.
+    let mut mail = listed("b-inbox", "labels");
+    mail.dir.accounts[0].write_rights.labels = vec!["b-work".into()];
+    land_two(&mut mail, 1);
+    mail.last_now = 1.0;
+    mail.bulk_keys(pick::Bulk::Move("b-work".into()), vec![Key::new("acct-1", "done"), Key::new("acct-1", "second")], 1.0, &mut Effects::new());
+    let (label, ..) = sends(&mut mail).expect("the label");
+    let _ = mail.answer(label, Ok(Answer::NoChange), 1.0);
+    let (off, ..) = sends(&mut mail).expect("out of the inbox");
+    assert!(matches!(off, Req::ActAll { action: MailAction::Archive, .. }));
+    let _ = mail.answer(off, Ok(Answer::Bulk { op: 42, conversations: 1, left: vec![Key::new("acct-1", "second")] }), 1.0);
+    land_two(&mut mail, 1);
+    assert_eq!(here(&mail), ["second"]);
+
+    let mut mail = listed("b-inbox", "labels");
+    mail.dir.accounts[0].write_rights.labels = vec!["b-work".into()];
+    mail.bulk_keys(pick::Bulk::Move("b-work".into()), vec![Key::new("acct-1", "done")], 1.0, &mut Effects::new());
+    assert_eq!(mail.acts.iter().map(|a| a.seen.iter().map(|s| s.stays).collect::<Vec<_>>()).collect::<Vec<_>>(), [[false], [false]]);
+}
+
+/// The count stays right where words follow it, too, and written with its comma or without.
+#[test]
+fn what_stayed_is_counted_right_before_other_words() {
+    for said in ["Marked done: 1,200", "Marked done: 1200"] {
+        assert_eq!(crate::words::some_came(said, 1_200, 1_100), "Marked done: 1,100 of 1,200 \u{b7} 100 have new mail, so they stay");
+    }
+    let second = Key::new("acct-1", "second");
+    for (said, then) in [
+        ("Marked done: 2 \u{b7} they stay here", "Marked done: 1 of 2 \u{b7} they stay here \u{b7} 1 has new mail, so it stays"),
+        ("Marked done: 2. Kept: \u{201c}Tickets\u{201d}.", "Marked done: 1 of 2. Kept: \u{201c}Tickets\u{201d}. 1 has new mail, so it stays."),
+        ("Deleted 2", "Deleted 1 of 2 \u{b7} 1 has new mail, so it stays"),
+    ] {
+        let mut mail = done_on(true);
+        if let Notice::Shown { text, .. } = &mut mail.notice {
+            said.clone_into(text);
+        }
+        if let Some(u) = mail.history.last_mut() {
+            said.clone_into(&mut u.text);
+        }
+        let (req, ..) = sends(&mut mail).expect("sent");
+        let _ = mail.answer(req, Ok(Answer::Bulk { op: 41, conversations: 1, left: vec![second.clone()] }), 1.0);
+        assert!(matches!(mail.notice(), Notice::Shown { text, .. } if text == then), "{:?}", mail.notice());
+        assert_eq!(mail.history.last().map(|u| u.text.as_str()), Some(then));
+    }
+}
+
+/// A reply came while the change was tried: with every try goes what the person saw, the engine leaves that one
+/// alone, its row is back, and what is said counts right.
+#[test]
+fn what_got_a_reply_while_it_was_tried_is_back_and_said() {
+    let refused = || Fault::Provider(inbox_api::ProviderFailure::local(FailureKind::InvalidRequest, "cameMeanwhile"));
+    let second = Key::new("acct-1", "second");
+    let text = |mail: &Mail| if let Notice::Shown { text, .. } = mail.notice() { text.clone() } else { String::new() };
+    let named = crate::words::came_in(&hit("done", &[]).row.facts.subject);
+    for (both, answer, back, said) in [
+        // (They are on the next one by now, so it's named.)
+        (false, Err(refused()), vec!["done", "second"], named.as_str()),
+        (true, Err(refused()), vec!["done", "second"], crate::words::CAME_IN_ALL),
+        (true, Ok(Answer::Bulk { op: 41, conversations: 1, left: vec![second] }), vec!["second"], "Marked done: 1 of 2 \u{b7} 1 has new mail, so it stays"),
+    ] {
+        let mut mail = done_on(both);
+        let (req, _, seen) = sends(&mut mail).expect("sent");
+        let saw: Vec<(&str, Option<usize>)> = seen.iter().map(|s| (s.key.id.as_str(), s.messages)).collect();
+        let one = Some(hit("done", &[]).row.facts.messages);
+        assert_eq!(saw, if both { vec![("done", one), ("second", one)] } else { vec![("done", one)] });
+        let _ = mail.answer(req, Err(Fault::Stale), 1.0);
+        news(&mut mail, 2);
+        let (req, _, again) = sends(&mut mail).expect("sent again");
+        assert_eq!(again, seen, "what they saw then");
+        let some = answer.is_ok();
+        let _ = mail.answer(req, answer, 1.0);
+        land_two(&mut mail, 2);
+        assert_eq!((here(&mail), text(&mail).as_str(), mail.can_undo()), (back, said, some));
+    }
+}
+
+/// Nothing changed for several picked in the list itself: they're back, though the engine hasn't moved on.
+#[test]
+fn several_that_did_not_change_are_back_in_the_list() {
+    let mut mail = done_on(true);
+    let (req, revision, _) = sends(&mut mail).expect("sent");
+    assert!(here(&mail).is_empty());
+    let _ = mail.answer(req, Ok(Answer::NoChange), 1.0);
+    land_two(&mut mail, revision);
+    assert_eq!(here(&mail), ["done", "second"]);
+}

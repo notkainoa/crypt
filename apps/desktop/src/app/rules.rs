@@ -45,6 +45,45 @@ impl App {
         }
     }
 
+    /// Scenes only: OpenCode chosen, and mail let go to it by itself, for what it does unasked.
+    pub(crate) fn scene_sort_with_opencode(&mut self, writes: &str) {
+        use crate::mail::ai_state::AiReq;
+        let patch = inbox_api::AiConfigPatch { provider: Some(inbox_api::AiProviderId::OpenCode), chat_model: Some(writes.to_owned()), auto_triage: Some(true), ..Default::default() };
+        self.mail.ai.ask(AiReq::ConfigSet(patch));
+        self.pump();
+        let started = std::time::Instant::now();
+        while !self.mail.ai.config.as_ref().is_some_and(|c| c.auto_triage) && started.elapsed() < std::time::Duration::from_secs(5) {
+            self.drain(0.0, None);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Scenes only: OpenCode chosen as the AI provider, as Settings' menu does it, and what the
+    /// open sheet asked for landed.
+    pub(crate) fn scene_choose_opencode(&mut self, sorts: &str, writes: &str) {
+        use crate::mail::ai_state::AiReq;
+        let id = inbox_api::AiProviderId::OpenCode;
+        self.mail.ai.ask(AiReq::ConfigSet(inbox_api::AiConfigPatch { provider: Some(id), triage_model: Some(sorts.to_owned()), chat_model: Some(writes.to_owned()), ..Default::default() }));
+        self.mail.ai.ask(AiReq::FetchModels { provider: id, force_refresh: false });
+        self.pump();
+        let started = std::time::Instant::now();
+        let landed = |s: &Self| s.mail.ai.config.as_ref().is_some_and(|c| c.provider == id) && s.mail.ai.models.contains_key(&id) && s.mail.opencode().status.is_some();
+        // (And a moment longer: the sheet asked for some of it as it opened, too.)
+        let mut since = None;
+        while started.elapsed() < std::time::Duration::from_secs(5) {
+            if landed(self) && self.mail.ai.models_loading.is_empty() {
+                if since.get_or_insert_with(std::time::Instant::now).elapsed() > std::time::Duration::from_millis(300) {
+                    break;
+                }
+            } else {
+                since = None;
+            }
+            self.drain(0.0, None);
+            self.pump();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     /// The engine answered a rule command: the sheet closes on a kept rule, its notice shows,
     /// and what follows from it (a RunRule, a dry run's rows) is asked for at once.
     pub(super) fn rule_answer(&mut self, ask: Ask, result: Result<Answer, Fault>) {

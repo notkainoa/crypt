@@ -93,7 +93,7 @@ impl Worker {
         };
         let sent = vec![("sent.server_files".into(), files.into())];
         let (dir, fixture) = (self.dir.clone(), self.fixture);
-        self.jobs.spawn(async move { Done::ProviderFacts { id, lines: gather(c, settings, dir, fixture, domain, sent).await } });
+        self.jobs.spawn(async move { Done::ProviderFacts { id, lines: caught_or("facts", gather(c, settings, dir, fixture, domain, sent), Vec::new).await } });
         Ok(())
     }
 }

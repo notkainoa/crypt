@@ -243,11 +243,15 @@ impl Worker {
         }
     }
 
-    pub(super) fn aplos_config_set(&mut self, patch: AiConfigPatch) -> Result<Answer> {
+    pub(super) fn aplos_config_set(&mut self, mut patch: AiConfigPatch) -> Result<Answer> {
         if patch.daily_token_cap.is_some_and(|c| c > 100_000_000) {
             return Err(Fault::Invalid);
         }
         let current = self.store.ai_config()?;
+        // Choosing OpenCode sends it nothing by itself (see `open_sends_nothing_yet`).
+        if patch.provider == Some(AiProviderId::OpenCode) && current.provider != AiProviderId::OpenCode && patch.auto_triage.is_none() {
+            patch.auto_triage = Some(false);
+        }
         let mut preview = current.clone();
         preview.apply(&patch);
         // Validate the effective (next_provider, effective_custom_base_url) after applying patch
@@ -272,6 +276,10 @@ impl Worker {
             self.triage.model_cache.remove(&saved.provider);
         }
         self.triage.auth_paused = None;
+        if patch.from_now && saved.auto_triage {
+            self.open_from_now();
+        }
+        self.open_configured(&saved);
         self.triage_from_anew();
         if asks_another(&current, &saved) {
             self.aplos_asks_another(saved.auto_triage && !auto_triage_starts);
@@ -386,6 +394,19 @@ impl Worker {
         }
 
         let cfg = self.store.ai_config()?;
+        if provider == AiProviderId::OpenCode && !(self.open.link.on && self.ensure_client()) {
+            self.reply(
+                id,
+                Ok(Answer::AiModels(AiModelsList {
+                    provider,
+                    models: Vec::new(),
+                    source: AiModelsSource::Defaults,
+                    fetched_ms: None,
+                    error: None,
+                })),
+            );
+            return Ok(());
+        }
         let custom_base = (provider == cfg.provider)
             .then_some(cfg.custom_base_url.as_deref())
             .flatten();
@@ -405,6 +426,11 @@ impl Worker {
                 return Ok(());
             }
         };
+
+        // OpenCode's address and password are its connection's.
+        let connected = self.open.client.clone().filter(|_| provider == AiProviderId::OpenCode);
+        let base_url = connected.as_ref().map_or(base_url, |c| c.base.clone());
+        let connected_key = connected.as_ref().map(|c| c.password.clone());
 
         let local_loopback = provider == AiProviderId::AppleIntelligence
             || provider.answers_here() && provider::is_loopback_url(&base_url);
@@ -444,12 +470,15 @@ impl Worker {
         }
 
         let opencode_cached = self.open.models();
-        let key_opt = resolved_key.map(|k| k.secret);
+        let key_opt = connected_key.or(resolved_key.map(|k| k.secret));
         self.jobs.spawn(async move {
             let key_ref = key_opt.as_deref().map(String::as_str);
-            let list = match provider::fetch_models(provider, &base_url, key_ref, &opencode_cached)
-                .await
-            {
+            if let Some(c) = connected && !caught_or("models", c.answers(), || false).await {
+                let error = Some(provider::ProviderError::OpenCodeAway.to_string());
+                return Done::AiModelsFetched { id, provider, list: AiModelsList { provider, models: Vec::new(), source: AiModelsSource::Defaults, fetched_ms: None, error } };
+            }
+            let models = caught_or("models", provider::fetch_models(provider, &base_url, key_ref, &opencode_cached), || Ok(Vec::new())).await;
+            let list = match models {
                 Ok(models) if !models.is_empty() => AiModelsList {
                     provider,
                     models,
@@ -473,7 +502,7 @@ impl Worker {
                         source: AiModelsSource::Live,
                         fetched_ms: Some(submission::now()),
                         error: Some(
-                            "No OpenCode models found — connect OpenCode in Settings.".into(),
+                            "OpenCode offers no models. Connect a provider in OpenCode, then refresh.".into(),
                         ),
                     },
                     _ => AiModelsList {
@@ -505,6 +534,9 @@ impl Worker {
             self.triage
                 .model_cache
                 .insert(provider, (Instant::now(), list.clone()));
+            if provider == AiProviderId::OpenCode {
+                self.open_first_models(&list.models);
+            }
         }
         let live = list.source == AiModelsSource::Live;
         self.reply(id, Ok(Answer::AiModels(list)));
@@ -563,14 +595,8 @@ impl Worker {
     /// Lightweight connectivity test against `provider` (runs off-actor in `self.jobs`).
     pub(super) fn aplos_test_provider(&mut self, id: u64, provider: AiProviderId) -> Result<()> {
         let cfg = self.store.ai_config()?;
-        let target = match provider::resolve_target(
-            &self.dir,
-            self.fixture,
-            &cfg,
-            Some(provider),
-            false,
-            true,
-        ) {
+        // (OpenCode's sorting model may be one that only answers set questions: the other is tried.)
+        let target = match self.ai_target(&cfg, Some(provider), provider == AiProviderId::OpenCode, true) {
             Ok(t) => t,
             Err(e) => {
                 self.reply(
@@ -587,7 +613,8 @@ impl Worker {
             }
         };
         self.jobs.spawn(async move {
-            let result = provider::test_provider(provider, target.as_ref()).await;
+            let failed = || AiProviderTestResult { provider, ok: false, model: None, latency_ms: None, message: broke().to_string() };
+            let result = caught_or("model test", provider::test_provider(provider, target.as_ref()), failed).await;
             Done::AiTested { id, result }
         });
         Ok(())
@@ -617,8 +644,9 @@ impl Worker {
         if self.path == NetworkPath::Offline && cfg.provider != AiProviderId::AppleIntelligence {
             return Ok(Err("offline"));
         }
-        let target = match provider::resolve_target(&self.dir, self.fixture, cfg, None, true, true) {
+        let target = match self.ai_target(cfg, None, true, true) {
             Ok(Some(t)) => t,
+            Ok(None) if cfg.provider == AiProviderId::OpenCode && self.open.link.on && !cfg.chat_model.is_empty() => return Ok(Err("openCodeAway")),
             Ok(None) => return Ok(Err("notConfigured")),
             Err(e) => return Ok(Err(e.code())),
         };
@@ -685,7 +713,7 @@ impl Worker {
         let provider_id = target.as_ref().ok().map(|t| t.provider);
         self.jobs.spawn(async move {
             let (draft, usage) = match target {
-                Ok(t) => provider::draft_reply(Some(&t), &input).await,
+                Ok(t) => caught_or("written draft", provider::draft_reply(Some(&t), &input), || (AiDraft::none("provider"), TokenUsage::default())).await,
                 Err(_) if input.demo_fallback => (
                     crate::ai::reply_drafts::generate_demo_draft(&demo_req),
                     TokenUsage::default(),
@@ -843,7 +871,7 @@ impl Worker {
         let provider_id = writer.map(|t| t.provider);
         self.jobs.spawn(async move {
             let (draft, usage) = match target {
-                Some(Ok(t)) => crate::ai::reply_drafts::compose_from_notes(&t, &input).await,
+                Some(Ok(t)) => caught_or("written draft", crate::ai::reply_drafts::compose_from_notes(&t, &input), || (AiDraft::none("provider"), TokenUsage::default())).await,
                 Some(Err(problem)) => (AiDraft::none(problem), TokenUsage::default()),
                 None => (
                     crate::ai::reply_drafts::compose_from_notes_fallback(&input),
@@ -1022,6 +1050,9 @@ impl Worker {
         // Live mode single-flight check: coalesce duplicate active or cooldown-window runs without
         // touching SQLite.
         let running = self.triage.in_flight > 0 || self.triage.active_flag.load(Ordering::Acquire);
+        if let Some(why) = self.open_cannot_sort_again(&cfg) {
+            return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::InvalidRequest, why)));
+        }
         let in_cooldown = self
             .triage
             .retriage_cooldown_until
@@ -1164,6 +1195,9 @@ impl Worker {
         }
 
         if !live_pairs.is_empty() {
+            if force && let Some(why) = self.open_cannot_sort_again(&cfg) {
+                return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::InvalidRequest, why)));
+            }
             if force {
                 self.store.mark_triage_stale(&live_pairs, now)?;
                 for p in &live_pairs {
@@ -1192,7 +1226,8 @@ impl Worker {
         let is_demo = self.demo
             || (self.store.has_only_synthetic_accounts().unwrap_or(true)
                 && !secrets::demo_live_ai_allowed());
-        let reachable = provider::resolve_target(&self.dir, self.fixture, &cfg, None, false, false)
+        let reachable = self
+            .ai_target(&cfg, None, false, false)
             .ok()
             .flatten()
             .is_some();
@@ -1566,9 +1601,15 @@ impl Worker {
     /// A conversation that was sorted before, sorted again by this computer's rules alone. `keep_words`:
     /// what its row says stays while the mail it is about is the same.
     fn sort_by_rules(&mut self, account: &str, conversation: &str, keep_words: bool) {
-        let Ok(Some((before, _))) = self.store.triage_record(account, conversation) else { return };
         let now = submission::now();
         let mut updated = Vec::new();
+        if let Some((snap, record)) = self.decided_by_rules(account, conversation, keep_words, now) {
+            self.commit_single_record(&snap, &record, now, &mut updated);
+        }
+        crate::log::ok_or_note("tell of an answered conversation", self.aplos_changed(updated));
+    }
+    fn decided_by_rules(&self, account: &str, conversation: &str, keep_words: bool, now: i64) -> Option<(ThreadSnapshot, TriageRecord)> {
+        let Ok(Some((before, _))) = self.store.triage_record(account, conversation) else { return None };
         match heuristic::snapshot_thread(&self.store, account, conversation) {
             Ok(Some(snap)) => {
                 let mut record = heuristic::classify(&snap, now).record;
@@ -1576,12 +1617,34 @@ impl Worker {
                 if keep_words && (snap.replied || before.decided_from_entry == record.decided_from_entry) && before.short_summary.is_some() {
                     record.short_summary = before.short_summary;
                 }
-                self.commit_single_record(&snap, &record, now, &mut updated);
+                Some((snap, record))
             }
-            Ok(None) => {}
-            Err(e) => crate::log::note("sorting an answered conversation failed", e),
+            Ok(None) => None,
+            Err(e) => {
+                crate::log::note("sorting an answered conversation failed", e);
+                None
+            }
         }
-        crate::log::ok_or_note("tell of an answered conversation", self.aplos_changed(updated));
+    }
+    /// `aplos_answered` for a portion of an account's conversations, `about` them all: one write, and
+    /// told once.
+    pub(super) fn aplos_answered_all(&mut self, account: &str, answered: &[String], about: Vec<Key>) -> Result<()> {
+        let now = submission::now();
+        let mut records = Vec::new();
+        for c in answered {
+            if let Some((snap, record)) = self.decided_by_rules(account, c, true, now) {
+                self.maybe_hold_visible(&snap.account, &snap.conversation, &record, now);
+                records.push((record, snap.expect_rev));
+            }
+        }
+        let commits = self.store.put_thread_triages(&records, now)?;
+        let updated: Vec<Key> = records.iter().zip(&commits).filter(|(_, c)| matches!(c, TriageCommit::Written { .. })).map(|((r, _), _)| Key::new(&r.account, &r.conversation)).collect();
+        self.changed(vec![account.to_owned()], about, false, true, true, false)?;
+        if !updated.is_empty() {
+            let rev = self.store.triage_rev()?;
+            self.notice(Notice::Triage { rev, updated });
+        }
+        Ok(())
     }
 
     fn newest_message_is_external(&self, account: &str, conversation: &str, own: &[String]) -> bool {
@@ -1713,14 +1776,10 @@ impl Worker {
         let offline_blocks_provider = self.path == NetworkPath::Offline
             && !cfg.provider.answers_here();
         let apple_away = self.apple_away(&cfg);
-        let live_target = if offline_blocks_provider || self.triage.auth_paused == Some(cfg.provider) || self.triage_rests() || apple_away.is_some()
-        {
-            None
-        } else {
-            provider::resolve_target(&self.dir, self.fixture, &cfg, None, false, false)
-                .ok()
-                .flatten()
-        };
+        let blocked = offline_blocks_provider || self.triage.auth_paused == Some(cfg.provider) || self.triage_rests() || apple_away.is_some();
+        // Looked for once a mail needs it: with sorting off, mail that comes in or is scrolled past
+        // is no reason to.
+        let mut live_target: Option<Option<provider::ProviderTarget>> = blocked.then_some(None);
 
         let mut llm_batch: Vec<TriageBatchItem> = Vec::new();
         let mut llm_batch_manual = false;
@@ -1767,13 +1826,12 @@ impl Worker {
             // are queued at 0 too, and they are background work.
             let asked = is_manual || q.reason == "asked";
             let forced_explicit = q.priority == 0 && q.reason == "forced";
-            let for_ai = (cfg.auto_triage || asked)
+            let needs_one = (cfg.auto_triage || asked)
                 && (outcome.needs_llm || forced_explicit)
                 && !outcome.record.prompt_injection_suspected
                 && !poisoned
                 && !demo_background_skip;
-            let can_call_llm = live_target.is_some() && for_ai;
-            if let Some((until, _)) = apple_away.filter(|_| for_ai) {
+            if let Some((until, _)) = apple_away.filter(|_| needs_one) {
                 kept_waiting = true;
                 let due = now + until.saturating_duration_since(Instant::now()).as_millis() as i64 + 50;
                 if self.keep_for_apple(&q.account, &q.conversation, &outcome.record, snap.expect_rev, due) {
@@ -1781,6 +1839,10 @@ impl Worker {
                 }
                 continue;
             }
+            if needs_one && live_target.is_none() {
+                live_target = Some(self.ai_target(&cfg, None, false, false).ok().flatten());
+            }
+            let can_call_llm = needs_one && matches!(live_target, Some(Some(_)));
 
             let room = llm_batch.len() < triage_prompt::batch_size(cfg.provider);
             if can_call_llm && !room && cfg.provider == AiProviderId::AppleIntelligence {
@@ -1815,7 +1877,7 @@ impl Worker {
         let mut budget_paused = false;
 
         if !llm_batch.is_empty()
-            && let Some(target) = live_target
+            && let Some(target) = live_target.flatten()
         {
             // Conservative upfront token reservation (Wave 4A C4).
             // Manual forced/catchup runs use the interactive lane with +25% reserve headroom.

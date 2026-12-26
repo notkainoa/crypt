@@ -367,6 +367,7 @@ Completion folds accents ("unal" finds "Ünal"), ranks written-to, then how ofte
 
 ### Lists and search
 - `SubmitMailAll { scope, revision, action, except }` → `Bulk { op, conversations }`: every conversation in a mailbox, one write group per account, bundled; one `UndoMail(op)` undoes all; all or nothing.
+- A change of named conversations (`SubmitMail`, `SubmitMailKeys`, `Snooze`, `Act`) can say what the person saw: `seen: [Shown { key, messages, date_ms, stays }]`. With `stays` (a star, a read mark, a label added) it is done whatever came, and a read mark only on what they saw. For the others: A conversation that got unread, newer mail since is left alone: Provider "cameMeanwhile" when that is all of them, else named in `Bulk.left`. Told this of every conversation it names, a change is taken at any `revision`; without `seen` only at the newest, and nothing is checked. A service that does this says so in `DirectoryPage.leaves_replies`.
 - `ListChanges { scope, since, limit }` → `Changes(Option<ChangeFeed { revision, changes: [RowChange { key, kind: Appeared|Left|Moved|Changed, date_ms, old_date_ms }] }>)`: patch rows in place; None means reload.
 - `ReaderWithBodies { key, after, bodies }` → `ReaderWithBodies { page, bodies }`: the page and its unfolded formatted bodies in one read.
 - Search: "a OR b" joins words, phrases, from:, to: and subject:; an OR beside another filter is rejected as "orNeedsText". before: is exclusive (local midnight).
@@ -920,7 +921,7 @@ An interactive demand read may now go up to `BORROW` = 120 units (one threads.ge
 
 **Ended elsewhere.** If the person moves it back to the inbox on the phone before the time (or a reply arrives there and their phone's rules put it back), the next sync sees a message of it in the inbox and the snooze ends without a write. Unsnooze (the person, here) puts it back now, keeping its read state.
 
-**Facts and commands.** `Command::Snooze { key, until_ms }` → Action (the move); `Command::Unsnooze(key)`; `Command::Snoozes(Option<account>)` → `Answer::Snoozes(Vec<Snooze { a, conversation, until_ms, at_ms, label, state, returned_ms }>)`; `Command::LaterNow` (tooling: do what is due now). `SNOOZE_LABEL` is the label's name. inboxctl: `mail snooze A T UNTIL_MS`, `mail unsnooze A T`, `mail snoozed [A]`, `mail later-now`.
+**Facts and commands.** `Command::Snooze { key, until_ms, seen }` → Action (the move); `Command::Unsnooze(key)`; `Command::Snoozes(Option<account>)` → `Answer::Snoozes(Vec<Snooze { a, conversation, until_ms, at_ms, label, state, returned_ms }>)`; `Command::LaterNow` (tooling: do what is due now). `SNOOZE_LABEL` is the label's name. inboxctl: `mail snooze A T UNTIL_MS`, `mail unsnooze A T`, `mail snoozed [A]`, `mail later-now`.
 
 **Schema 10** adds `snoozes` (precious). An older build ignores it: a snoozed conversation stays under "Snoozed by Inbox" until this build runs again.
 
@@ -1120,6 +1121,20 @@ The person answers Accepted, Maybe or Declined, and that goes back to the organi
 - **Rows** (2e2f0ab): `Summary.facts.arrived_at`, the address the newest message arrived at.
 - **Default From** (24bc65e): `Command::SetDefaultFrom { account, address }` (None: the provider's
   own); Gmail's setting is not changed.
+- **An IMAP account's other addresses** (schema 30, `account_address`): no server lists an account's
+  aliases or custom-domain addresses, so the person says which are theirs.
+  `Command::SuggestedAddresses { account }` answers those the account's own mail points to (sent from,
+  or written to alone by three senders' domains or more; lists, spam and private relay addresses left
+  out), `ChangeAddresses { account, confirm, drop }` decides, all or none. A
+  confirmed one is in `Account.identities` (so in From, "me", and what a reply leaves out), a mail that
+  came to it is answered from it, and nothing is ever sent from one not confirmed. A server that
+  refuses a From (`SendFailure::SenderNotAllowed`) leaves the draft as it was. Gmail with an app
+  password doesn't refuse one but puts the sign-in address there, so nothing is suggested or taken
+  there (`fromRewritten`); any other server whose copy in Sent is from another address than the one
+  chosen is said in `Account.identity_facts` (`passed` false, why "rewritten"). The
+  last message says: a later one whose copy is right takes that back. Recent conversations are sorted
+  again in portions after the answer; `addresses-to-sort.json` in the profile's folder says what a quit
+  cut off, and the next start finishes it.
 - **Send size** (89960d2): `Account.send_limit` is what fits once encoded: Gmail about 18.2 MB of
   files in a 25 MB message.
 - **Twin drafts** (b33b1de): `SendFailure::MaybeSentElsewhere { entry }` and `Command::SendAnyway(op)`.

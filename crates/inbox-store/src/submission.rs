@@ -214,7 +214,9 @@ impl Store {
         let mut f = f;
         inbox_mail::normalize_recipients(&mut f);
         let mut d = self.draft(id)?;
-        if from.is_some() {
+        // The address it already has stands, also one it can't be sent from (a draft written in
+        // another program): Send says so, and nothing is put in its place.
+        if from.is_some_and(|v| !d.from.as_deref().is_some_and(|had| had.eq_ignore_ascii_case(v))) {
             d.from = Some(self.select_from(&d.account, from, &[])?.address);
         }
         if let Some(q) = quote {
@@ -699,6 +701,7 @@ pub(super) fn reconcile_copy(
     if entry.contains(":out:") {
         return Ok(());
     }
+    note_from(tx, a, entry, mid)?;
     // Round 12: by the ID the provider answered the send with as well as by Message-ID: Gmail
     // may give a sent message a Message-ID of its own, and the local copy then stayed beside
     // Gmail's for good (two in Sent, the local one refusing every action as unbound).
@@ -720,6 +723,21 @@ pub(super) fn reconcile_copy(
         )?;
         super::imap::refresh_group(tx, a, &old)?;
     }
+    Ok(())
+}
+/// The server's copy of a message sent from an address the person confirmed: whether it is from that
+/// one, or the server put its own in its place, and may have for whoever got it. The last message says
+/// (by when it was sent: an older copy read again changes nothing), kept as what is known of the
+/// address (`IdentityFact`), where the app says so.
+fn note_from(tx: &rusqlite::Transaction<'_>, a: &str, entry: &str, mid: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO identity_check SELECT s.a,d.address,s.due,lower(e.endpoint)=lower(s.sender),iif(lower(e.endpoint)=lower(s.sender),NULL,'rewritten') FROM submission s
+           JOIN account_address d ON d.a=s.a AND d.address=s.sender AND d.confirmed JOIN entries e ON e.a=s.a AND e.id=?2
+         WHERE s.a=?1 AND ?3!='' AND s.mid=?3 AND s.state='accepted' AND s.check_to IS NULL AND e.endpoint IS NOT NULL
+           AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='sent')
+         ON CONFLICT(a,address) DO UPDATE SET at_ms=excluded.at_ms,passed=excluded.passed,why=excluded.why WHERE excluded.at_ms>=at_ms",
+        params![a, entry, mid],
+    )?;
     Ok(())
 }
 

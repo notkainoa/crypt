@@ -1204,7 +1204,7 @@ fn folded<S: Host>(k: &Kit, mail: &Mail, account: &str, m: &ReaderMessage, look:
         // A draft says so where a sent message has its date.
         .child(if draft { text("Draft").font(weight(ty::META, 600.0)).color(i.text).a11y_hidden() } else { text(mail.clock().message_date(m.header.date)).font(ty::META).color(i.faint).a11y_hidden() })
         .on_press_tx(move |s: &mut S, tx| s.send(Event::ToggleMessage(id.clone()), tx));
-    k.interactive(r)
+    tells_sight::<S>(k.interactive(r), mail, m)
 }
 
 /// "6 more messages" between the first and the last two of a long run of folded ones, with who
@@ -1663,6 +1663,32 @@ thread_local! {
     /// top is trimmed; and the reader's viewport top.
     static ROOMS: std::cell::RefCell<std::collections::HashMap<String, (f32, f32)>> = std::cell::RefCell::new(std::collections::HashMap::new());
     static VIEW_TOP: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    /// The viewport's foot, and where the bar or the reply over it was last drawn (nothing: no height).
+    static VIEW_FOOT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    static DOCK: rune::Live<[f32; 4]> = rune::Live::new([0.0; 4]);
+}
+
+/// `head`, the beginning of mail `m`. While the mail has only just come in, it tells when it comes into sight and
+/// when it leaves: over the reader's foot, and not behind the bar or a reply that stands there.
+fn tells_sight<S: Host>(head: El, mail: &Mail, m: &ReaderMessage) -> El {
+    if !mail.came_unseen(&m.header.id) {
+        return head;
+    }
+    let (id, was) = (m.header.id.clone(), std::cell::Cell::new(None));
+    head.on_drawn_layout_tx(move |s: &mut S, [_, y, _, h]: [f32; 4], tx: &mut Tx| {
+        let dock = DOCK.with(rune::Live::get);
+        let on = in_sight([y, h], [VIEW_TOP.get(), VIEW_FOOT.get()], (dock[3] > 0.0).then_some(dock[1]));
+        if was.replace(Some(on)) != Some(on) {
+            s.mail_in_sight(&id, on, tx.clock());
+        }
+        tx.live_only();
+    })
+}
+
+/// Whether all of a mail's beginning, from `y` and `h` high, shows between the reader's `top` and `foot`, and over
+/// what stands at its foot.
+fn in_sight([y, h]: [f32; 2], [top, foot]: [f32; 2], dock: Option<f32>) -> bool {
+    h > 0.0 && y + 1.0 >= top && y + h <= dock.map_or(foot, |d| d.min(foot)) + 1.0
 }
 
 /// A conversation being opened on one of its messages, until its page has been laid out once.
@@ -3483,7 +3509,7 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
         })
         // 12 under the header (the column's 8 and 4 more): with the body's leading, about 20 to
         // the eye, as the card's edges are.
-        .child(header::<S>(k, mail, html, key, m, look, in_html).mb(4.0));
+        .child(tells_sight::<S>(header::<S>(k, mail, html, key, m, look, in_html), mail, m).mb(4.0));
     // A sign of impersonation the engine found speaks first (parts/impostor.rs).
     if let Some(line) = crate::parts::impostor::line(k, m) {
         c = c.child(line);
@@ -4673,6 +4699,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .child(frost_back)
             .child(frost_well)
             .child(inner);
+        let dock = DOCK.with(|d| dock.drawn_rect_into(d));
         if composer.gliding() { dock } else { dock.sticky_bottom(BAR_FOOT + theme::frame::safe()[2]) }
     });
     let sticky_composer = show_composer.then(|| {
@@ -4706,8 +4733,12 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
             .child(foot_cover(i.page).stuck_reveal(16.0))
             .child(back)
             .child(well);
+        let dock = DOCK.with(|d| dock.drawn_rect_into(d));
         if composer.gliding() { dock } else { dock.sticky_bottom(BAR_FOOT + theme::frame::safe()[2]) }
     });
+    if sticky_bar.is_none() && sticky_composer.is_none() {
+        DOCK.with(|d| d.set([0.0; 4]));
+    }
     let doc = col()
         .key("page")
         .w_full()
@@ -4740,6 +4771,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         .key(KEY)
         .on_layout_tx(|_s: &mut S, r: [f32; 4], tx: &mut Tx| {
             VIEW_TOP.set(r[1]);
+            VIEW_FOOT.set(r[1] + r[3]);
             tx.live_only();
         })
         .role("article")
@@ -5265,6 +5297,7 @@ mod tests {
             clipped: false,
         };
         ReaderMessage {
+            code_to_copy: None,
             text_cut: None,
             from_raw: format!("{name} <{address}>"),
             headers: MessageHeaders::default(),

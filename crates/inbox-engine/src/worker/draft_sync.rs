@@ -185,7 +185,12 @@ impl Worker {
         if row.state == "saved" && row.saved_rev >= d.revision {
             return Ok(());
         }
-        let sender = self.store.select_from(&a, d.from.as_deref(), &[])?;
+        // A draft is no send: it is kept under the address it was written from, whichever that is.
+        let (name, from) = match (self.store.select_from(&a, d.from.as_deref(), &[]), &d.from) {
+            (Ok(i), _) => (i.name, i.address),
+            (Err(_), Some(from)) => (self.store.identity(&a)?.0, from.clone()),
+            (Err(e), None) => return Err(e.into()),
+        };
         // A file that couldn't be had is tried for again; until it is here nothing is saved.
         self.fetch_failed(Some(id));
         let files = self.out_files(&d)?;
@@ -194,7 +199,7 @@ impl Worker {
         // for each save (X-Inbox-Draft-Revision): a change elsewhere is told by the marker.
         let stable = row.mid.clone().filter(|m| !m.is_empty());
         let marker = uuid::Uuid::new_v4().to_string();
-        let f = inbox_mail::freeze_draft_at(&d, &sender.name, &sender.address, clock.now_ms, clock.offset_s, &files, stable.as_deref(), Some(&marker)).ok_or(Fault::Invalid)?;
+        let f = inbox_mail::freeze_draft_at(&d, &name, &from, clock.now_ms, clock.offset_s, &files, stable.as_deref(), Some(&marker)).ok_or(Fault::Invalid)?;
         // What the server has: ours as last written, unless a write's answer was lost (found
         // again by the Message-ID it carried), or a provider draft this one continues.
         let prev_mid = row.mid.clone().unwrap_or_default();
@@ -228,7 +233,7 @@ impl Worker {
         let thread = self.store.usable_thread(&a, d.thread.as_deref())?;
         let (rev, raw, id1, a1, tries) = (d.revision, f.raw, id.to_owned(), a.clone(), row.attempt);
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("draft", async {
                 let (src, _, _) = remote.open_source(&dir, false).await?;
                 // Not a draft there any more: sent from another device, or deleted there (round 11:
                 // was made anew without a word, so a send here then went a second time). Round 12:
@@ -299,7 +304,7 @@ impl Worker {
                     (saved, _) => saved?,
                 };
                 Ok::<_, Fault>(Saved::Copy(saved))
-            }
+            })
             .await;
             Done::DraftSaved { id: id1, a: a1, rev, result }
         });

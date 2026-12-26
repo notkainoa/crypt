@@ -29,6 +29,8 @@ pub enum Act {
     /// Put this conversation's sign-in code on the clipboard; mark it done when the person chose
     /// that.
     CopyCode(Key, String),
+    /// The same from the sign-in's notice, with the date of the mail that it showed: that one was seen.
+    CopyNotice(Key, String, i64),
     /// Put a tracking number or a confirmation on the clipboard; the notice names it.
     Copy(String, &'static str),
     /// Open the card's link (https, checked by `glance`) in the browser.
@@ -113,7 +115,7 @@ pub fn of_message(mail: &Mail, m: &ReaderMessage) -> Option<Glance> {
         None => [0u8; 16],
     };
     let at = stamp(&[subject.as_bytes(), text.as_bytes(), &body_sig, from.unwrap_or("").as_bytes(), m.authenticated_domain.as_deref().unwrap_or("").as_bytes()]);
-    MESSAGES.with(|map| {
+    let read = MESSAGES.with(|map| {
         kept(map, &m.header.id, at, || {
             let html = html.map(String::from_utf8_lossy);
             crate::mail::shield::quietly("glance", || {
@@ -125,12 +127,18 @@ pub fn of_message(mail: &Mail, m: &ReaderMessage) -> Option<Glance> {
             .flatten()
         })
     })
-    // Nor a code where the engine, which has read all of it, found that it's for a device: what's here
-    // may be only the start of its text.
+;
+    // A code is the engine's to say, which knows whether all of the message is here: its start can end
+    // inside a number, and its HTML can say that it's a device's.
+    match read {
+        Some(Glance::Flight(_) | Glance::Booking(_)) => read,
+        // Its plain part can be empty: then only the engine has read the HTML's words.
+        read => m.code_to_copy.clone().map(|code| Glance::Code(glance::Code { code })).or(read.filter(|g| !matches!(g, Glance::Code(_)))),
+    }
     .filter(|g| !(matches!(g, Glance::Code(_)) && mail.reader().page.as_ref().and_then(|p| mail.summary(&p.key)).and_then(|t| t.signin.as_ref()).is_some_and(|s| s.device_code)))
 }
 
-/// A row's card, read from its subject and the start of its newest message alone.
+/// A row's card, read from its subject and the start of its newest message; its code from all of that.
 pub fn of_row(t: &Summary) -> Option<Glance> {
     // Under a warning a mark would lend it the app's voice.
     if t.impostor.is_some() || t.warning.is_some() {
@@ -139,7 +147,7 @@ pub fn of_row(t: &Summary) -> Option<Glance> {
     let f = &t.facts;
     let from = f.sender_address.as_deref();
     let at = stamp(&[f.subject.as_bytes(), f.preview.as_bytes(), from.unwrap_or("").as_bytes()]);
-    ROWS.with(|map| {
+    let read = ROWS.with(|map| {
         kept(map, &(t.key.account.clone(), t.key.id.clone()), at, || {
             crate::mail::shield::quietly("glance", || {
                 let source = Source { subject: &f.subject, from, text: &f.preview, html: None, authenticated: None, date_ms: f.date };
@@ -147,8 +155,9 @@ pub fn of_row(t: &Summary) -> Option<Glance> {
             }).flatten()
         })
     })
-    // Nor a code where the engine, which has read all of it, found that it's for a device.
-    .filter(|g| !(matches!(g, Glance::Code(_)) && t.signin.as_ref().is_some_and(|s| s.device_code)))
+    // A code is the engine's to say, which has read all of the message: its start can end inside a number.
+    .filter(|g| !matches!(g, Glance::Code(_)));
+    t.signin.as_ref().and_then(|s| s.code_to_copy.clone()).map(|code| Glance::Code(glance::Code { code })).or(read)
     // An amount only where the engine says that one.
     .filter(|g| match (g, t.triage.as_ref().and_then(|r| r.short_summary.as_deref())) {
         (Glance::Total(total), Some(said)) => said.contains(total.amount.as_str()),
@@ -223,6 +232,11 @@ impl Mail {
                 }
                 self.sync_signins_view(&mut fx);
             }
+            Act::CopyNotice(key, code, date_ms) => {
+                self.saw_notification(Some((key.clone(), date_ms)));
+                fx = self.glance_step(Act::CopyCode(key, code), now);
+                self.saw_notification(None);
+            }
             Act::Copy(text, what) => {
                 fx.push(Effect::Copy(text));
                 self.show_notice(NoticeKind::Info, format!("{what} copied"), None, UndoRef::None, now, &mut fx);
@@ -254,10 +268,16 @@ impl Mail {
         match &self.selection {
             Selection::Reading { thread, .. } => {
                 let page = self.reader.page.as_ref()?;
-                page.messages.iter().rev().filter(|m| m.impostor.is_none()).find_map(|m| match of_message(self, m) {
-                    Some(Glance::Code(c)) => Some((thread.clone(), c.code)),
-                    _ => None,
-                })
+                for m in page.messages.iter().rev().filter(|m| m.impostor.is_none() && !m.from_me) {
+                    if let Some(Glance::Code(c)) = of_message(self, m) {
+                        return Some((thread.clone(), c.code));
+                    }
+                    // It can have a newer code: an earlier mail's would be the wrong one.
+                    if !matches!(m.content, ContentState::Loaded) {
+                        return None;
+                    }
+                }
+                None
             }
             Selection::Cursor(Item::Thread(key)) => {
                 let t = self.summary(key)?;

@@ -730,7 +730,7 @@ fn sender_initials(name: &str, address: Option<&str>) -> String {
 }
 
 /// Circular 28pt sender avatar / brand logo shared by `Last searched` rows and `Sources N` cards:
-/// uses Contacts/BIMI/Gravatar pictures and brand logos (`crate::mail::faces`), falling back to a
+/// uses Contacts/Gravatar pictures and brand logos (`crate::mail::faces`), falling back to a
 /// crisp deterministic tinted initials circle (`theme::face`).
 fn sender_avatar_for(k: &Kit, mail: &Mail, account: &str, sender_name: &str, sender_address: Option<&str>) -> El {
     use crate::mail::faces::Face;

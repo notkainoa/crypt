@@ -20,7 +20,7 @@ tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "time", "sy
 thiserror = "=2.0.21"
 zeroize = "=1.9.2"
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 # Already in the tree (inbox-domain's): a punycode label to Unicode for the impostor guard.
 idna = "=1.1.0"
 # OpenCode's API, on this Mac or the tailnet: plain HTTP/1.1, and TLS checked against the

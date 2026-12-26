@@ -584,7 +584,7 @@ impl Worker {
             // the connection.
             let pace = pacing::Backfill::new(self.link.clone(), false);
             let job = self.jobs.spawn(async move {
-                let result = Lane::new(Priority::Prefetch)
+                let result = caught("preview", Lane::new(Priority::Prefetch)
                     .run(async {
                         s::download::Download::wait(&pace, 0).await;
                         let imap = connect(c, dir, fixture, vec![], true).await?;
@@ -593,8 +593,8 @@ impl Worker {
                         imap.logout().await;
                         pace.charge(items.len() * 4096);
                         Ok(batch.into_iter().zip(read).map(|((key, m, _), r)| (key, m, r.map_err(Fault::from))).collect::<Vec<_>>())
-                    })
-                    .await;
+                    }))
+                .await;
                 Done::Snippet {
                     a: a1,
                     serial,
@@ -766,15 +766,19 @@ impl Worker {
         let account = a.to_owned();
         let epoch = self.accounts[a].epoch;
         let abort = self.jobs.spawn(async move {
-            let result = within(limit, source_imap::INVENTORY_READ.scope(None, async {
-                let (src, _, discovery, _) = remote.open(&dir, true).await?;
+            let result = caught("newMail", within(limit, source_imap::INVENTORY_READ.scope(None, async {
+                let (src, _, discovery, _, loader_fault) = remote.open(&dir, true).await?;
                 let stream = discovery.collections.iter().find(|c| c.role == s::Role::Inbox).ok_or(Fault::Invalid)?.key.clone();
                 let progress = Store::open(&dir, false)?.progress(&account, &stream)?;
-                let page = src.pull(s::PullRequest { new_only: true, stream, progress, page_size: LOOK_MAX }).await?;
+                let page = match src.pull(s::PullRequest { new_only: true, stream, progress, page_size: LOOK_MAX }).await {
+                    Ok(page) => page,
+                    Err(e) => return Err(loader_fault.take().unwrap_or_else(|| Fault::from(e))),
+                };
                 let _closed = src.close().await;
                 if let s::PageEnd::Deferred(f) = page.end { return Err(Fault::Provider(f)) }
                 Ok(page)
-            })).await;
+            })))
+            .await;
             Done::Head { a: account, epoch, result }
         });
         self.heads.insert(a.into(), HeadWatch { behind: true, wait: id.into_iter().collect(), lane: Lane::new(Priority::Fresh), abort });
@@ -817,7 +821,7 @@ impl Worker {
         let dir = self.dir.clone();
         let a1 = a.to_string();
         let handle = self.jobs.spawn(async move {
-            let result = within(limit, run
+            let result = caught("newMail", within(limit, run
                 .run(async {
                     let load = |ids: Vec<String>| -> s::Call<'static, Vec<s::ReplicaEntry>> {
                         let a = a1.clone();
@@ -834,8 +838,8 @@ impl Worker {
                     Ok(Gmail::new(api, c.id, Some(c.email), vec![])
                         .check_visible(p, &load, behind, pass)
                         .await?)
-                }))
-                .await;
+                })))
+            .await;
             Done::Head {
                 a: a1,
                 epoch,

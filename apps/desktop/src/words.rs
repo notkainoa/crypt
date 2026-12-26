@@ -375,6 +375,7 @@ pub fn unusable_short(why: &str) -> &'static str {
 pub fn unusable_line(address: &str, why: &str) -> String {
     let t = match why {
         "notVerified" => "{address} isn't verified in Gmail, so it can't send yet. Choose another From.",
+        "notConfirmed" => "{address} isn't one of this account's addresses here. Add it in Settings, or choose another From.",
         _ => "{address} is no longer an address of this account. Choose another From.",
     };
     fill(t, &[("address", address)])
@@ -409,7 +410,15 @@ pub fn goes_at(clock: &inbox_core::time::LocalClock, at_ms: i64) -> String {
 
 /// The server refused the From address (SMTP 553 5.7.1, Gmail's sender refused): another From
 /// is the way on. Round 18: with only one address to send from, there is no other From to choose.
-pub const SENDER_REFUSED: &str = "The server doesn't let this account send from that address. Choose another From.";
+pub const SENDER_REFUSED: &str = "This account can't send from that address. Choose another From.";
+/// The same, before it is sent: an IMAP account's address that isn't confirmed there.
+pub const FROM_NOT_CONFIRMED: &str = "This From address isn't one of the account's addresses here. Add it in Settings, or choose another From.";
+/// The server's copy in Sent is from another address than the one chosen.
+pub fn from_rewritten(address: &str) -> String {
+    fill("Your mail server put another address on your message from {address}. Check it in Sent.", &[("address", address)])
+}
+/// By From, when an address its server did that to is chosen again.
+pub const FROM_REWRITTEN_BEFORE: &str = "Your mail server put another address on the last message from this one.";
 pub const SENDER_REFUSED_ONE: &str = "The server doesn't let this account send from its address. Ask whoever runs the server why.";
 
 /// Round 18. The engine couldn't make a draft (a reply's original gone, the account without its
@@ -528,7 +537,9 @@ pub fn arrived_to(address: &str) -> String {
 
 pub fn identity_check_failed(why: Option<&str>) -> &'static str {
     let w = why.unwrap_or("").to_ascii_lowercase();
-    if w.contains("from's name") {
+    if w == "rewritten" {
+        FROM_REWRITTEN_BEFORE
+    } else if w.contains("from's name") {
         "Not usable: the last test message from it arrived with another name."
     } else if w.contains("from") {
         "Not usable: the last test message from it went from another address."
@@ -560,6 +571,12 @@ pub fn inbox_refused(account: &str) -> String {
 }
 /// An empty folder the server won't open.
 pub const FOLDER_REFUSED: &str = "The server won't open this folder, so new mail may be missing here.";
+/// Over the inbox while no AI sorts it, until it's read.
+pub const SORTED_HERE: &str = concat!("Your mail is sorted on ", mac!(), " by simple rules, without AI. None of it is sent anywhere for that.");
+/// The way from there to Settings › AI.
+pub const ADD_AI: &str = "Add AI";
+/// The same where there is one already, for drafts and Ask.
+pub const AI_SETTINGS: &str = "AI settings";
 /// On the row of each mail that came into Needs you then (`sorted_again`).
 pub const MOVED_HERE: &str = "Moved here";
 /// The rules that sort mail changed, and mail moved in or out of Needs you (`SortedAgain`): where it
@@ -608,6 +625,29 @@ pub const NO_ARCHIVE_FOLDER: &str = "Aplos Mail doesn't know which folder is thi
 /// Google refused the account's refresh because its access ended (revoked, expired, a password
 /// change): the engine's grantEnded.
 pub const GRANT_ENDED: &str = "Google ended Aplos Mail's access to this account, so it needs to be signed in again.";
+/// Settings, an IMAP account's other addresses.
+pub const OWN_ADDRESS_ADD: &str = "Add an address";
+pub const OWN_ADDRESS_WHOLE: &str = "Type a whole address, like you@example.com.";
+pub const OWN_ADDRESS_HERE: &str = "This account has that address already.";
+pub const OWN_ADDRESS_ELSEWHERE: &str = "That address is an account of its own in Aplos Mail.";
+pub const OWN_ADDRESS_REWRITTEN: &str = "This account's server sends all its mail from the sign-in address.";
+pub const OWN_ADDRESS_NOTE: &str = "Only add addresses that your mail provider lets you send from.";
+pub const OWN_ADDRESS_REMOVE: &str = "Remove address";
+pub const OWN_ADDRESSES_ASK: &str = "Are these yours too?";
+pub const OWN_ADDRESS_YES: &str = "Add";
+pub const OWN_ADDRESS_NOT_SAVED: &str = "Your addresses weren't changed.";
+pub const OWN_ADDRESS_NO: &str = "Not mine";
+/// Why an address is suggested: what of the account's mail it is in.
+pub fn own_address_seen(sent: usize, received: usize) -> String {
+    match (sent, received) {
+        (0, r) => plural(r, "{n} message came to it", "{n} messages came to it"),
+        (s, 0) => plural(s, "You sent {n} message from it", "You sent {n} messages from it"),
+        (s, r) => fill("You sent {s} from it, {r} came to it", &[("s", &s.to_string()), ("r", &r.to_string())]),
+    }
+}
+pub fn own_addresses_add(n: usize) -> String {
+    plural(n, "Add {n} address", "Add {n} addresses")
+}
 /// Settings' addresses: the one new mail starts from (SetDefaultFrom).
 pub const MAKE_DEFAULT: &str = "Use for new mail";
 /// The server names no Archive or Trash folder: the person chooses one, once.
@@ -933,8 +973,6 @@ pub fn took_back(n: usize) -> String {
 pub const CSV_SAVED: &str = "Receipts exported";
 pub const CSV_NOT_SAVED: &str = "Couldn't save the file: it may be open in another app";
 pub const CSV_COPIED: &str = "The save window couldn't open, so the receipts are on the clipboard as CSV.";
-/// Apple Intelligence chosen while OpenCode, which has a switch of its own, still sorts new mail.
-pub const APPLE_AND_OPENCODE: &str = "Ready on this Mac. OpenCode is on too, and new mail still goes to it.";
 /// Under Apple Intelligence in Settings › AI: free, but small.
 pub const APPLE_READS_LITTLE: &str = "Free, with no key. It reads about one email at a time, so a long conversation may not fit.";
 /// Sorting by AI stopped for a while: several batches in a row got no answer in time.
@@ -945,6 +983,7 @@ pub const ACCOUNT_OFF: &str = "AI is off for this account. You can turn it on in
 pub fn draft_problem(reason: &str, offline: bool) -> &'static str {
     match reason {
         "notConfigured" => "To draft with AI, set it up in Settings › AI.",
+        "openCodeAway" => "OpenCode isn't running. Start it in Settings › AI.",
         "auth" => "The AI key was refused. Check it in Settings › AI.",
         "offline" if offline => "You're offline. Try again when you're connected.",
         "offline" => "Couldn't reach the AI. Try again, or check its address in Settings › AI.",
@@ -1250,6 +1289,39 @@ pub fn delete_label_question(name: &str, impact: Option<(usize, usize, usize)>) 
 
 /// Asked to mark done or delete a conversation as new mail came in it, not on screen yet.
 pub const CAME_MEANWHILE: &str = "New mail has just come in this one, so it stays";
+/// The same of one that isn't on the screen any more: which.
+pub fn came_in(subject: &str) -> String {
+    fill("New mail has just come in \u{201c}{subject}\u{201d}, so it stays", &[("subject", &self::subject(subject))])
+}
+/// The same of several, when it came in every one of them.
+pub const CAME_IN_ALL: &str = "New mail has just come in these, so they stay";
+
+/// What was said of `all` conversations ("Marked done: 3"), when mail came to some meanwhile: "Marked done:
+/// 2 of 3 · 1 has new mail, so it stays".
+pub fn some_came(said: &str, all: usize, done: usize) -> String {
+    let stay = |n: usize| plural_grouped(n, "{n} has new mail, so it stays", "{n} have new mail, so they stay");
+    // Some of them stayed before, and that was said: now it's of them all, once.
+    let had = format!(" {} of ", crate::mail::dir::grouped(all));
+    if let Some((before, rest)) = said.split_once(&had) {
+        let total: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == ',').collect();
+        if let Some(n) = total.replace(',', "").parse::<usize>().ok().filter(|n| *n > all) {
+            let rest = rest[total.len()..].replacen(&format!(" · {}", stay(n - all)), "", 1).replacen(&format!(" {}.", stay(n - all)), "", 1);
+            return some_came(&format!("{before} {total}{rest}"), n, done);
+        }
+    }
+    let (n, of) = (crate::mail::dir::grouped(all), fill("{done} of {all}", &[("done", &crate::mail::dir::grouped(done)), ("all", &crate::mail::dir::grouped(all))]));
+    // (Some notices write it without its comma.)
+    let counted = [format!(": {n}"), format!(": {all}"), format!(" {n}"), format!(" {all}")].into_iter().find(|c| said.contains(c.as_str())).map_or_else(|| said.to_owned(), |c| said.replacen(&c, &format!("{}{of}", c.trim_end_matches(|x: char| x.is_ascii_digit() || x == ',')), 1));
+    and_some_came(&counted, all - done)
+}
+
+/// The same after words that don't say how many as others do ("Reminder set for 2:00 PM today"): only that `left`
+/// of them stay.
+pub fn and_some_came(said: &str, left: usize) -> String {
+    let came = plural_grouped(left, "{n} has new mail, so it stays", "{n} have new mail, so they stay");
+    // (After "Kept: “Tickets”." it's a sentence of its own.)
+    if said.ends_with('.') { format!("{said} {came}.") } else { format!("{said} · {came}") }
+}
 
 /// The question before many of a sender's mails go to Trash at once, and what of theirs stays.
 pub fn delete_sender_question(name: &str, count: usize, left: &[String]) -> (String, String) {
@@ -1885,20 +1957,47 @@ pub fn no_place(key: char) -> Option<&'static str> {
     })
 }
 
-// Settings › OpenCode: what leaves this Mac, and how it stands (the model and the free tier's
-// end are values, not words).
+// Settings › AI, OpenCode's row: how it stands, the next step, and what leaves this Mac.
 pub const OPENCODE: &str = "OpenCode";
-pub const OPENCODE_NOT_RUNNING: &str = concat!("OpenCode isn't running on ", mac!(), ".");
+pub const OPENCODE_LOOKING: &str = "Checking…";
+pub const OPENCODE_STARTING: &str = "Starting…";
+pub const OPENCODE_CONNECTING: &str = "Connecting…";
+pub const OPENCODE_STOPPED: &str = "OpenCode isn't running";
+pub const OPENCODE_MISSING: &str = concat!("Not installed on ", mac!());
+pub const OPENCODE_START: &str = "Start OpenCode";
+pub const OPENCODE_GET: &str = "Get OpenCode";
+pub const OPENCODE_LOOK: &str = "Check again";
+/// Where the button goes.
+pub const OPENCODE_SITE: &str = "https://opencode.ai/download";
+pub const OPENCODE_INSTALL: &str = "Install version 2.2 or later, then check again.";
+pub const OPENCODE_OLD: &str = "This OpenCode is too old";
+/// (A newer one leaves the old server running, and restarting it ends what it is doing.)
+pub const OPENCODE_UPDATE: &str = "Aplos Mail needs 2.2 or later. Update OpenCode, run \"opencode service restart\" in a terminal, then check again.";
+pub const OPENCODE_SENDS_NOTHING: &str = "Starting or connecting it sends none of your mail.";
+pub const OPENCODE_SENDS_ASKED: &str = "Nothing is sent until you ask, or turn on Sort new mail with AI below.";
+pub const OPENCODE_SENDS_NEW: &str = "New mail goes to the model for sorting. Opening a mail that asks you something sends it to the model for questions and drafts, to suggest replies.";
+/// Sorting by itself went off as OpenCode was chosen or connected, said there and then.
+pub const SORTING_WENT_OFF: &str = "Sort new mail with AI is off now, because you chose OpenCode. To have new mail sorted by your AI provider, turn it on below.";
+pub const OPENCODE_SENDS_BESIDE: &str = "Only used when you ask for it, such as to draft with OpenCode.";
+/// Under the model for questions and drafts, while OpenCode has only its free ones.
+pub const OPENCODE_FREE_ONLY: &str = "OpenCode's free models only answer inside OpenCode. To ask, sum up and draft here, connect a provider in OpenCode, then refresh.";
+/// Under the model for questions and drafts, while none is chosen: Aplos Mail takes none by itself
+/// that may cost.
+pub const OPENCODE_PICK_WRITER: &str = "Choose one to ask, sum up and draft here. It may cost, depending on its provider.";
+/// Under the model for sorting, for one that answers set questions and writes nothing.
+pub const OPENCODE_SORTS_ONLY: &str = "Sorts new mail into Important and Other. This model doesn't write, so there are no one-line summaries.";
 pub const OPENCODE_OTHER: &str = "Use another server…";
-pub fn opencode_sorting(model: &str) -> String {
-    fill("Sorting new mail with {model}", &[("model", model)])
-}
 pub fn opencode_limit(time: &str) -> String {
-    fill("Free limit reached, resumes at {time}", &[("time", time)])
+    fill("Free limit reached. Sorting goes on at {time}.", &[("time", time)])
 }
-/// Why connecting to an OpenCode server didn't work, in one sentence.
-pub fn opencode_problem(problem: inbox_api::OpenCodeProblem) -> &'static str {
+/// Why connecting to an OpenCode server didn't work, and what to do. `typed`: another server's
+/// address, not this Mac's own.
+pub fn opencode_problem(problem: inbox_api::OpenCodeProblem, typed: bool) -> &'static str {
     match problem {
+        inbox_api::OpenCodeProblem::Address if !typed => "OpenCode didn't answer as expected. Update it, then connect again.",
+        inbox_api::OpenCodeProblem::NoModels => "OpenCode offers no models yet. Try again in a moment.",
+        inbox_api::OpenCodeProblem::Old => "This OpenCode is too old: Aplos Mail needs 2.2 or later. Update it, then start it here.",
+        inbox_api::OpenCodeProblem::Start => "OpenCode didn't start. Run \"opencode service start\" in a terminal to see why.",
         inbox_api::OpenCodeProblem::Password => "That password wasn't accepted.",
         inbox_api::OpenCodeProblem::Address => "That address isn't an OpenCode server.",
     }
@@ -1976,6 +2075,7 @@ pub const WRITE_ASK: &str = "Ask the AI for a change";
 pub const WRITE_SAY: &str = "Tell the AI what to say";
 pub const WRITING: &str = "Writing…";
 pub const WRITE_CONNECT: &str = "Connect…";
+pub const WRITE_CHOOSE: &str = "Choose…";
 pub const TRY_AGAIN: &str = "Try again";
 pub fn write_problem(problem: inbox_api::WriteProblem, until: Option<&str>) -> String {
     match (problem, until) {
@@ -1984,6 +2084,8 @@ pub fn write_problem(problem: inbox_api::WriteProblem, until: Option<&str>) -> S
         (inbox_api::WriteProblem::Limit, Some(time)) => fill("OpenCode's model is at its limit until {time}.", &[("time", time)]),
         (inbox_api::WriteProblem::Limit, None) => "OpenCode's model is at its limit for now.".to_owned(),
         (inbox_api::WriteProblem::AccountOff, _) => ACCOUNT_OFF.to_owned(),
+        (inbox_api::WriteProblem::NoModel, _) => "No OpenCode model is chosen for drafts. Choose OpenCode in Settings › AI, then a model.".to_owned(),
+        (inbox_api::WriteProblem::FreeModel, _) => "OpenCode's free models only answer inside OpenCode. Choose another model in Settings › AI.".to_owned(),
         (inbox_api::WriteProblem::Empty, _) => "OpenCode didn't write anything.".to_owned(),
     }
 }
@@ -2017,12 +2119,8 @@ pub const SETTINGS_ADVANCED: &str = "Settings: Advanced";
 pub const SETTINGS_SNIPPETS: &str = "Settings: Snippets";
 /// Settings › General: this Mac's notifications, badge, login and email links.
 pub const GENERAL: &str = "General";
-/// Settings › OpenCode, the one sentence: what goes out while it's connected.
-pub const OPENCODE_GOES: &str = "While it's connected, parts of your mail go through OpenCode to its models.";
 /// Settings › AI with Google chosen: what a free key allows, by Google's Gemini API terms.
 pub const GOOGLE_FREE_KEY: &str = "With a free key, Google may use what's sent to improve its products, and people may read it. With billing turned on, it doesn't use it that way.";
-/// The menu of OpenCode's models: the one new mail is sorted with.
-pub const OPENCODE_SORTS_WITH: &str = "Sorting new mail with";
 pub const AGENTS_NOTE: &str = concat!("Agents on ", mac!(), " can search, read, organize and draft your mail.");
 pub const CLAUDE_CODE: &str = "Claude Code";
 pub const COPY_SETUP: &str = "Copy setup";

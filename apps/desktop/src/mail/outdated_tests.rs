@@ -297,3 +297,79 @@ fn a_page_whose_second_read_failed_isnt_shown() {
     m.open_reader(key(1), true);
     assert_eq!(opens(&mut m, &key(0)), None);
 }
+
+/// A list of the three as the engine had them at `revision`.
+fn list_at(m: &mut Mail, revision: u64, now: f64) {
+    let mut list = List { revision, total: 3, engine_rows: 3, held: rows(3).iter().map(row).collect(), base: Some(0), ..List::default() };
+    list.reindex();
+    m.last_now = now;
+    m.land(list, true, &mut Effects::new());
+}
+
+fn new_mail_at(m: &mut Mail, revision: u64) {
+    m.changed(Changed { revision, accounts: vec!["a".into()], threads: vec![key(0)], directory: true, list: true, reader: true, whole_account: false });
+}
+
+/// The engine had moved on since the list was read, so what's done to a mail goes at its newer revision. A
+/// list read at that revision, before the change, can land after its answer, however long after: the mail
+/// stays away. In one read later it is as the engine says.
+#[test]
+fn a_list_read_before_a_change_never_brings_its_mail_back() {
+    for many in [false, true] {
+        let mut m = resting(3);
+        m.changed(Changed { revision: 5, accounts: vec!["a".into()], threads: Vec::new(), directory: false, list: false, reader: false, whole_account: false });
+        let act = if many {
+            m.all_acts.push_back((900, "@inboxes".to_owned(), MailAction::Archive, Vec::new(), Some(vec![key(0)])));
+            let e = LocalEdit { act: 900, target: Target::Thread(key(0)), edit: Edit::Archive, revision: 1, answered: false, answered_at: 0.0, op: None, stays: false };
+            m.list.apply(&e);
+            m.local.push(e);
+            m.pump().into_iter().find(|r| matches!(r, Req::ActAll { revision: 5, .. })).expect("sent")
+        } else {
+            let _ = m.step(Event::ArchiveItem(Item::Thread(key(0))), 1.0);
+            m.pump().into_iter().find(|r| matches!(r, Req::Act { revision: 5, .. })).expect("sent")
+        };
+        let here = |m: &Mail| m.list.position(&Item::Thread(key(0))).is_some();
+        assert!(!here(&m));
+        let done = if many { Answer::Bulk { op: 41, conversations: 1, left: Vec::new() } } else { Answer::Action(41) };
+        let _ = m.answer(act, Ok(done), 1.1);
+        for (revision, now) in [(3, 1.2), (5, 1.3), (5, 60.0)] {
+            list_at(&mut m, revision, now);
+            assert!(!here(&m), "many {many}: a list of revision {revision} at {now}");
+        }
+        // The engine had moved on further before it took it, and says so.
+        new_mail_at(&mut m, 9);
+        list_at(&mut m, 8, 61.0);
+        assert!(!here(&m), "many {many}: a list from just before it");
+        list_at(&mut m, 9, 62.0);
+        assert!(here(&m), "many {many}: the engine has it here since");
+    }
+}
+
+/// Busy with other mail, the engine is a step further each time a Done reaches it, and refuses it for that
+/// alone: it goes again until it's taken. Refused at the engine's own newest revision, it's given up soon.
+#[test]
+fn a_change_is_not_given_up_because_the_engine_is_busy() {
+    let sends = |m: &mut Mail| m.pump().into_iter().find(|r| matches!(r, Req::Act { .. }));
+    for busy in [true, false] {
+        let mut m = resting(3);
+        m.dir.leaves_replies = true;
+        let _ = m.step(Event::ArchiveItem(Item::Thread(key(0))), 1.0);
+        let mut refused = 0;
+        while refused < 30
+            && let Some(act) = sends(&mut m)
+        {
+            refused += 1;
+            let _ = m.answer(act, Err(Fault::Stale), 1.0);
+            // Read again, as the demo's lists are before it goes again.
+            m.load = None;
+            list_at(&mut m, if busy { 1 + refused } else { 1 }, 1.0);
+        }
+        assert_eq!(refused, if busy { 30 } else { 5 }, "busy {busy}");
+        assert_eq!(m.list.position(&Item::Thread(key(0))).is_none(), busy);
+        if busy {
+            let act = sends(&mut m).expect("it goes again");
+            let _ = m.answer(act, Ok(Answer::Action(41)), 1.0);
+            assert!(m.acts.is_empty() && m.list.position(&Item::Thread(key(0))).is_none(), "taken");
+        }
+    }
+}

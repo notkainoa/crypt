@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 serde = { version = "=1.0.229", features = ["derive"] }
 thiserror = "=2.0.21"
+html2text = "=0.17.4"
 inbox-domain = { path = "../inbox-domain" }
 
 [lints]

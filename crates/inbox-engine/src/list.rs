@@ -161,7 +161,7 @@ const CODE_FRESH: Range<i64> = -65 * 60 * 1000..2 * 60 * 60 * 1000;
 /// guard is not asked about it. A necessary condition, never the rule itself.
 const CODE_WORDS: &[&str] = &["code", "password", "otp"];
 /// Whether `s` has one of CODE_WORDS, ASCII case-insensitively and without a copy.
-fn says_code(s: &str) -> bool {
+pub(crate) fn says_code(s: &str) -> bool {
     let b = s.as_bytes();
     CODE_WORDS.iter().any(|w| b.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes())))
 }
@@ -190,14 +190,22 @@ fn impostor_of(st: &Store, c: &Card, now_ms: i64, owners: &Owners) -> Result<Opt
 /// The age range a row's newest message is read for a sign-in in: up to the longest a sign-in
 /// counts (an hour), and a few minutes ahead (a sender's clock).
 const SIGNIN_FRESH: Range<i64> = -inbox_core::signin::AHEAD_MS..inbox_core::signin::LONGEST_MS;
+/// Whether a message is read for a code or a sign-in: it just came, and its subject or preview speaks of
+/// one. The row and the notification ask the same.
+pub(crate) fn may_hold_a_code(subject: &str, preview: &str, date_ms: i64, now_ms: i64) -> bool {
+    SIGNIN_FRESH.contains(&(now_ms - date_ms)) && (says_code(subject) || says_code(preview) || inbox_core::signin::intent(subject, preview))
+}
 /// What a row's newest message holds of a sign-in beyond the row's own words (its link, when it
 /// stops working): read only while it's fresh and its subject or preview says sign in, and never
 /// for mail the impostor guard flags. None for every other row.
 fn signin_of(st: &Store, c: &Card, now_ms: i64, flagged: bool) -> Result<Option<SignInFacts>, Fault> {
-    if flagged || !SIGNIN_FRESH.contains(&(now_ms - c.date)) || !inbox_core::signin::intent(&c.subject, &c.preview) {
+    if flagged || !may_hold_a_code(&c.subject, &c.preview, c.date, now_ms) {
         return Ok(None);
     }
-    Ok(crate::read::newest_signin(st, &c.account, &c.id, &c.subject, c.date)?)
+    let signs_in = inbox_core::signin::intent(&c.subject, &c.preview);
+    let facts = crate::read::newest_signin(st, &c.account, &c.id, &c.subject, &inbox_store::text::preview(&c.preview, 300), c.date)?;
+    // "Your code is 4417", in a mail that doesn't speak of signing in: its code alone.
+    Ok(facts.and_then(|f| if signs_in { Some(f) } else { f.code_to_copy.map(|code| SignInFacts { code_to_copy: Some(code), ..SignInFacts::default() }) }))
 }
 fn summary(st: &Store, c: Card, now_ms: i64, fresh: bool, a: p::Addresses, owners: &Owners) -> Result<Summary, Fault> {
     summary_in(st, c, now_ms, fresh, a, owners, false)

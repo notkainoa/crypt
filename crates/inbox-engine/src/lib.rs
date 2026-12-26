@@ -10,14 +10,22 @@ pub mod mesh;
 pub use log::{LogLine, mirror_to_stderr, mirrored, recent_log};
 mod read;
 mod worker;
+/// This computer's own OpenCode, when it runs and is itself: where it listens, and its password.
+pub async fn opencode_here() -> Option<(String, zeroize::Zeroizing<String>)> {
+    worker::opencode::live().await
+}
 mod impostor;
 mod shown;
 pub use api::*;
 /// The test-only environment readers (inbox-source), for the app.
 pub use inbox_source::{lab_var, lab_var_os};
+pub use inbox_source::html::catching as catching_decode;
 pub use inbox_store::image_cache;
 pub use inbox_store::private_folder;
 pub use source_gmail::oauth::client_callback;
+/// What an address is, from the app's own table and nothing looked up: the first run's try-out.
+#[cfg(feature = "lab")]
+pub use source_gmail::discover::offline as known_provider;
 #[cfg(target_os = "linux")]
 pub use source_imap::secrets::{enable_file_credentials, has_secret_service};
 /// Whether this build has the test mode (the `lab` feature): test profiles, loopback servers,
@@ -647,6 +655,7 @@ mod adaptive_tests {
                     scope: "@inboxes".into(),
                     revision: rev,
                     action: MailAction::Archive,
+                    seen: vec![],
                 },
             );
             assert!(matches!(ans, Answer::Action(_)));

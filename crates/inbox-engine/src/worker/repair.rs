@@ -39,7 +39,7 @@ impl Worker {
         let serial = self.epoch;
         let account = a.to_owned();
         let job = self.jobs.spawn(async move {
-            let result = Lane::new(Priority::Backfill)
+            let result = caught("repair", Lane::new(Priority::Backfill)
                 .run(async {
                     let (source, _, _) = remote.open_source(&dir, false).await?;
                     let mut changes = vec![];
@@ -55,8 +55,8 @@ impl Worker {
                     }
                     let _closed = source.close().await;
                     Ok((changes, gone))
-                })
-                .await;
+                }))
+            .await;
             Done::Repair { a: account, serial, result }
         });
         self.repairs.insert(a.into(), (serial, job));

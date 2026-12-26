@@ -1111,7 +1111,7 @@ fn verify_llm_item(
         let k = k.trim();
         let v = v.trim();
         if !k.is_empty() && !v.is_empty() && numbers_copied(v, verify_src.as_ref()) && may_say(k) && may_say(v) && !of_hushed(k) {
-            let copyable = !pre.device_code && v.bytes().any(|b| b.is_ascii_digit());
+            let copyable = !pre.no_code_in(k) && v.bytes().any(|b| b.is_ascii_digit());
             facts.push(SummaryFact {
                 label: k.chars().take(32).collect(),
                 value: v.chars().take(80).collect(),
@@ -1236,7 +1236,7 @@ fn verify_llm_item(
         prompt_injection: false,
         trust_tier: pre.trust_tier,
         nothing_to_pay: super::verify::nothing_to_pay(pre),
-        device_code: pre.device_code,
+        no_code: pre.no_code(),
     };
     let reader_actions = sanitize_reader_actions(reader_candidates, &reader_ctx);
     let quick_replies = sanitize_quick_replies(item.heuristic.record.quick_replies.clone(), &reader_ctx);
@@ -1279,7 +1279,7 @@ fn resolve_llm_action(
     let pre = &snap.pre;
     let link = spec.link.and_then(|idx| resolve_link_index(&pre.links, idx));
     match spec.kind.trim().to_ascii_lowercase().as_str() {
-        "copy_code" if pre.device_code => None,
+        "copy_code" if pre.no_code() => None,
         "copy_code" => {
             let code = spec
                 .code
@@ -1743,6 +1743,7 @@ mod tests {
     ) -> (usize, TriageBatchResult) {
         let (base_url, hits) = spawn_counting_mock(status, body.into()).await;
         let target = ProviderTarget {
+            own_process: None,
             provider,
             model: model.into(),
             base_url,
@@ -1865,6 +1866,7 @@ mod tests {
     #[tokio::test]
     async fn apple_intelligence_sorts_one_at_a_time_and_leaves_the_rest_to_the_rules() {
         let target = ProviderTarget {
+            own_process: None,
             provider: inbox_api::AiProviderId::AppleIntelligence,
             model: inbox_api::APPLE_MODEL.into(),
             base_url: String::new(),
@@ -1934,6 +1936,7 @@ mod tests {
         .await;
 
         let target = ProviderTarget {
+            own_process: None,
             provider: inbox_api::AiProviderId::OpenAi,
             model: "gpt-5-mini".into(),
             base_url,
@@ -1982,6 +1985,7 @@ mod tests {
         .await;
 
         let target = ProviderTarget {
+            own_process: None,
             provider: inbox_api::AiProviderId::OpenAi,
             model: "gpt-5-mini".into(),
             base_url,

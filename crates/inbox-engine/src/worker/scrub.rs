@@ -129,7 +129,7 @@ impl Worker {
         let dir = self.dir.clone();
         FILLING.store(true, std::sync::atomic::Ordering::Relaxed);
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("look", async {
                 let (src, _, _) = remote.open_source(&dir, false).await?;
                 let mut got = vec![];
                 for e in entries {
@@ -142,14 +142,24 @@ impl Worker {
                     }
                 }
                 Ok(got)
-            }
+            })
             .await;
             Done::AuthFill { a, result }
         });
     }
     pub(super) fn finish_auth_fill(&mut self, a: String, result: Result<Vec<(String, Option<inbox_source::MailHeaders>)>>) {
         FILLING.store(false, std::sync::atomic::Ordering::Relaxed);
-        let Ok(got) = result else { return };
+        let got = match result {
+            Ok(got) => got,
+            Err(f) => {
+                // The same headers would be asked for again at once, and nobody waits for them: at the next
+                // start. (A server that can't be reached is waited for elsewhere.)
+                if !f.unavailable() {
+                    AUTH_LEFT.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                return;
+            }
+        };
         let mut keys = vec![];
         for (e, h) in got {
             let none = inbox_source::MailHeaders { unsubscribe: None, unsubscribe_post: false, bcc: vec![], delivery_addresses: Default::default(), mid: String::new(), refs: vec![], reply_to: vec![], subject: String::new(), signals: Default::default(), authenticated: None };

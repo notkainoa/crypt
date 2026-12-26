@@ -457,7 +457,7 @@ pub(super) fn dispatch(cl: &mut Client, c: &[&str]) -> Result<()> {
         ["reschedule", op, at] => status(&outgoing(cl.ask(e::Command::Reschedule { op: op.parse()?, at_ms: at.parse()? })?)?),
         ["later-now"] => println!("{:?}", cl.ask(e::Command::LaterNow)?),
         // Round 11: snooze a conversation until a time; back now; the snoozed.
-        ["snooze", a, thread, until] => println!("{:?}", cl.ask(e::Command::Snooze { key: e::Key::new(*a, *thread), until_ms: until.parse()? })?),
+        ["snooze", a, thread, until] => println!("{:?}", cl.ask(e::Command::Snooze { key: e::Key::new(*a, *thread), until_ms: until.parse()?, seen: vec![] })?),
         ["unsnooze", a, thread] => println!("{:?}", cl.ask(e::Command::Unsnooze(e::Key::new(*a, *thread)))?),
         ["snoozed", rest @ ..] => {
             if let e::Answer::Snoozes(v) = cl.ask(e::Command::Snoozes(rest.first().map(|s| s.to_string())))? {
@@ -515,6 +515,19 @@ pub(super) fn dispatch(cl: &mut Client, c: &[&str]) -> Result<()> {
         },
         // Round 12: the address new mail starts from, chosen in Inbox (--clear: Gmail's own).
         ["default-from", a, v] => println!("{:?}", cl.ask(e::Command::SetDefaultFrom { account: a.to_string(), address: (*v != "--clear").then(|| v.to_string()) })?),
+        // An IMAP account's other addresses: those its mail suggests, one confirmed, one taken off.
+        ["addresses", a] => {
+            if let e::Answer::SuggestedAddresses(v) = cl.ask(e::Command::SuggestedAddresses { account: a.to_string() })? {
+                for s in v {
+                    println!("suggested address={} name={:?} sent={} received={}", s.address, s.name, s.sent, s.received);
+                }
+            }
+        }
+        ["address-add", a, address, name @ ..] if name.len() < 2 => println!(
+            "{:?}",
+            cl.ask(e::Command::ChangeAddresses { account: a.to_string(), confirm: vec![e::mail::OwnAddress { address: address.to_string(), name: name.first().map(|n| n.to_string()) }], drop: vec![] })?
+        ),
+        ["address-remove", a, address] => println!("{:?}", cl.ask(e::Command::ChangeAddresses { account: a.to_string(), confirm: vec![], drop: vec![address.to_string()] })?),
         // Round 12: a message's invitations; answer one (accepted, tentative, declined).
         ["invitation", a, message] => {
             let thread = inbox_store::Store::open(&cl.path, false)?.conversation_for(a, message)?.ok_or("message not synced")?;

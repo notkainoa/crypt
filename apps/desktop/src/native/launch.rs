@@ -258,6 +258,9 @@ fn damaged(s: &mut App, dir: &Path, file: &Path) {
                 if ask_dialog("Start again with empty mail?", &confirm, &[w::START_AGAIN, "Cancel"]) != Some(0) {
                     continue;
                 }
+                // (The reader keeps two small files open in it.)
+                #[cfg(not(target_arch = "wasm32"))]
+                s.html.quits();
                 match std::fs::rename(dir, &aside) {
                     Ok(()) => {
                         log(&format!("started again: the damaged folder is now {}", aside.display()));

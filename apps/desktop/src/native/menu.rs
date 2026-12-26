@@ -109,6 +109,10 @@ const KEYED: [Keyed; 28] = [
 
 /// Runs the command item `I`'s key runs, as pressing it would.
 fn run_keyed<const I: usize>(s: &mut App, tx: &mut Tx) {
+    // The first run's setup has the window: nothing acts on the mail behind it.
+    if s.onboard.setup.is_some() {
+        return;
+    }
     let commands = s.mail.commands();
     if let Some(event) = keyed_command(s, &commands, I).map(|(c, _)| c.event.clone()) {
         s.send(event, tx);
@@ -349,7 +353,7 @@ pub(super) fn run_ctrl_chord(s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx) -> b
     if !ev.mods.cmd || tx.key_repeat() {
         return false;
     }
-    let sheet = matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::AddAccount { .. } | crate::mail::Overlay::DeleteLabel { .. } | crate::mail::Overlay::DeleteSender { .. } | crate::mail::Overlay::Rule { .. } | crate::mail::Overlay::Shortcuts | crate::mail::Overlay::ReceiptsExport);
+    let sheet = s.onboard.setup.is_some() || matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::AddAccount { .. } | crate::mail::Overlay::DeleteLabel { .. } | crate::mail::Overlay::DeleteSender { .. } | crate::mail::Overlay::Rule { .. } | crate::mail::Overlay::Shortcuts | crate::mail::Overlay::ReceiptsExport);
     let looks = !sheet || (matches!(s.mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && s.mail.directory().none());
     // Ctrl+Alt+0 resets text zoom (Ctrl+0 belongs to the 10th sidebar destination).
     if ev.mods.alt && !ev.mods.shift && ev.is_command('0') && looks {
@@ -453,7 +457,7 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
     // A sheet over the window (Settings, Add Account, the first run's): only what still makes
     // sense under it stays on (About, Settings…, Quit, the window's own items, and Edit's for
     // typing in its fields); everything that would act on the mail behind it is off.
-    let sheet = matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::AddAccount { .. } | crate::mail::Overlay::DeleteLabel { .. } | crate::mail::Overlay::DeleteSender { .. } | crate::mail::Overlay::Rule { .. } | crate::mail::Overlay::Shortcuts | crate::mail::Overlay::ReceiptsExport);
+    let sheet = s.onboard.setup.is_some() || matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::AddAccount { .. } | crate::mail::Overlay::DeleteLabel { .. } | crate::mail::Overlay::DeleteSender { .. } | crate::mail::Overlay::Rule { .. } | crate::mail::Overlay::Shortcuts | crate::mail::Overlay::ReceiptsExport);
     let free = shown && !sheet;
     // The first run's page isn't over any mail: how the window looks is still the person's.
     let looks = !sheet || (matches!(s.mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && s.mail.directory().none());

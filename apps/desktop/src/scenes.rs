@@ -53,6 +53,26 @@ fn open_sender(s: &mut App, n: usize) {
     }
 }
 
+/// Settings on the page of an iCloud account with other addresses: offered, or added.
+fn own_addresses(s: &mut App, added: bool) {
+    preset(s, PresetId::Column);
+    s.step(Event::OpenSettings);
+    let others = [("jordan@fieldnote.example", 212, 640), ("hello@fieldnote.example", 38, 171), ("jordan@postbox.example", 9, 94), ("orders@postbox.example", 0, 57)];
+    s.mail.show_addresses(std::iter::once("jordan.reed@icloud.example").chain(others.iter().filter(|_| added).map(|o| o.0)).map(str::to_owned).collect());
+    let id = s.mail.directory().accounts.first().map(|a| a.info.id.clone()).unwrap_or_default();
+    for (_, address, _) in crate::compose::identities(s.mail.directory(), None) {
+        s.composer.signatures.insert(address.to_lowercase(), TextEdit::new(""));
+    }
+    s.accounts.detail = Some(id.clone());
+    s.accounts.own = crate::accounts::OwnAddresses {
+        account: id,
+        suggested: others.iter().filter(|_| !added).map(|(address, sent, received)| inbox_api::mail::SuggestedAddress { address: (*address).into(), name: String::new(), sent: *sent, received: *received }).collect(),
+        ..Default::default()
+    };
+    s.settings_section = crate::parts::settings::Section::Accounts;
+    s.accounts.revision += 1;
+}
+
 /// The add account form on Google, saying `status`.
 fn google(s: &mut App, status: Status) {
     s.step(Event::OpenSettings);
@@ -106,8 +126,30 @@ fn scope(s: &mut App, id: &str) {
 /// Settings › OpenCode's section in a state the engine might have answered: the sheet opened on
 /// it, whatever it asked the engine for has landed, and this is what it says.
 fn opencode(s: &mut App, status: inbox_api::OpenCode) {
+    opencode_with(s, status, "anthropic/claude-sonnet-5-6");
+}
+
+/// `writes`: the model chosen for questions and drafts; "" as for a person who connected no
+/// provider in OpenCode, and has its free models only.
+fn opencode_with(s: &mut App, status: inbox_api::OpenCode, writes: &str) {
+    let sorts = "opencode/jev-1.13-free";
+    s.scene_choose_opencode(sorts, writes);
     s.step(Event::OpenSettingsAt("opencode-row"));
     s.step(Event::DismissNotice);
+    // Chosen as the provider, with the models it would list: two that write (from a provider
+    // connected in OpenCode) and those that only sort.
+    let model = |id: &str, name: &str, sorts_only: bool| inbox_api::AiModelInfo { id: id.into(), display_name: Some(name.into()), sorts_only, ..Default::default() };
+    let mut models = vec![model("anthropic/claude-haiku-5-5", "Claude Haiku 5.5", false), model("anthropic/claude-sonnet-5-6", "Claude Sonnet 5.6", false)];
+    if writes.is_empty() {
+        models.clear();
+    }
+    models.extend(status.models.iter().map(|m| model(&format!("{}/{}", m.provider, m.id), &m.name, true)));
+    let mut config = s.mail.ai.config.clone().unwrap_or_default();
+    config.provider = inbox_api::AiProviderId::OpenCode;
+    config.triage_model = sorts.into();
+    config.chat_model = writes.into();
+    s.mail.ai.config = Some(config);
+    s.mail.ai.models.insert(inbox_api::AiProviderId::OpenCode, inbox_api::AiModelsList { provider: inbox_api::AiProviderId::OpenCode, models, source: inbox_api::AiModelsSource::Live, fetched_ms: None, error: None });
     s.mail.set_opencode(status);
 }
 
@@ -141,7 +183,7 @@ fn opencode_models() -> Vec<inbox_api::OpenCodeModel> {
 }
 
 fn opencode_status() -> inbox_api::OpenCode {
-    inbox_api::OpenCode { on: false, model: None, models: Vec::new(), address: None, absent: false, problem: None, resumes_at_ms: None }
+    inbox_api::OpenCode { on: false, model: None, models: Vec::new(), address: None, absent: false, here: inbox_api::OpenCodeHere::Running, problem: None, resumes_at_ms: None, sorting_off: false, writes: false }
 }
 
 /// Accounts whose mail comes through Mac Studio: the first one's here, the second as of when it
@@ -336,6 +378,7 @@ type Scene = (&'static str, fn(&mut App));
 pub fn all() -> &'static [Scene] {
     let mut list = SCENES.to_vec();
     list.extend_from_slice(crate::onboard::scenes::SCENES);
+    list.extend_from_slice(crate::onboard::setup::scenes::SCENES);
     Box::leak(list.into_boxed_slice())
 }
 
@@ -388,6 +431,13 @@ pub const SCENES: &[Scene] = &[
         let at_ms = s.mail.clock().now_ms;
         let moved = inbox_api::SortedAgain { at_ms, came: 2, left: 18, came_keys: s.mail.list().held().iter().filter_map(|r| if let Row::Thread(t) = r { Some(t.key.clone()) } else { None }).skip(1).collect(), to_updates: 16, done: true };
         s.mail.ai.status = Some(inbox_api::TriageStatus { sorted_again: Some(moved), ..Default::default() });
+    }),
+    // The first inbox after "Not now" about AI: who sorted it, and the way to add one.
+    ("needs-sorted-here", |s| {
+        needs(s, USUAL);
+        s.mail.ai.config = Some(inbox_api::AiConfigView::default());
+        s.onboard.arrived_at = Some(0.0);
+        s.onboard.dock_in = true;
     }),
     // Its worst case: names, summaries and reasons far too long, and one with none of them.
     ("needs-long", |s| {
@@ -500,6 +550,15 @@ pub const SCENES: &[Scene] = &[
         preset(s, PresetId::Column);
         s.step(Event::OpenSettings);
     }),
+    // An iCloud account whose own mail names other addresses of the person's.
+    ("settings-own-addresses", |s| own_addresses(s, false)),
+    ("settings-own-addresses-typed", |s| {
+        own_addresses(s, true);
+        s.accounts.own.typing = true;
+        s.accounts.form.own_address = TextEdit::new("jordan");
+        s.accounts.own.problem = Some(crate::words::OWN_ADDRESS_WHOLE);
+    }),
+    ("settings-own-addresses-added", |s| own_addresses(s, true)),
     // Settings › Remote access, on, and with a link to connect a device.
     ("settings-remote", |s| {
         preset(s, PresetId::Column);
@@ -704,12 +763,35 @@ pub const SCENES: &[Scene] = &[
     }),
     ("settings-opencode-not-running", |s| {
         preset(s, PresetId::Column);
-        opencode(s, inbox_api::OpenCode { absent: true, ..opencode_status() });
+        opencode(s, inbox_api::OpenCode { absent: true, here: inbox_api::OpenCodeHere::Stopped, ..opencode_status() });
     }),
     ("settings-opencode-on", |s| {
         preset(s, PresetId::Column);
         let models = opencode_models();
         opencode(s, inbox_api::OpenCode { on: true, model: models.first().cloned(), models, ..opencode_status() });
+    }),
+    ("settings-opencode-free", |s| {
+        preset(s, PresetId::Column);
+        let models = opencode_models();
+        opencode_with(s, inbox_api::OpenCode { on: true, model: models.first().cloned(), models, ..opencode_status() }, "");
+    }),
+    ("settings-opencode-missing", |s| {
+        preset(s, PresetId::Column);
+        opencode(s, inbox_api::OpenCode { absent: true, here: inbox_api::OpenCodeHere::Missing, ..opencode_status() });
+    }),
+    ("settings-opencode-starting", |s| {
+        preset(s, PresetId::Column);
+        opencode(s, inbox_api::OpenCode { absent: true, here: inbox_api::OpenCodeHere::Stopped, ..opencode_status() });
+        let m = s.mail.opencode_mut();
+        (m.busy, m.starting) = (true, true);
+    }),
+    ("settings-opencode-old-runs", |s| {
+        preset(s, PresetId::Column);
+        opencode(s, inbox_api::OpenCode { absent: true, here: inbox_api::OpenCodeHere::Old, ..opencode_status() });
+    }),
+    ("settings-opencode-old", |s| {
+        preset(s, PresetId::Column);
+        opencode(s, inbox_api::OpenCode { absent: true, here: inbox_api::OpenCodeHere::Stopped, problem: Some(inbox_api::OpenCodeProblem::Old), ..opencode_status() });
     }),
     ("settings-opencode-limit", |s| {
         preset(s, PresetId::Column);
@@ -772,6 +854,8 @@ pub const SCENES: &[Scene] = &[
     // by XDG_STATE_HOME), Ana's "Saturday?" open; a script presses ⌘J.
     ("write-reply", |s| {
         preset(s, PresetId::Column);
+        // (With a model picked for writing; connecting then turns sorting by itself off again.)
+        s.scene_sort_with_opencode("standin/writes");
         s.write_scene("Saturday?", true);
     }),
     // The same before Settings › OpenCode is connected: ⌘J says so, with Connect….
@@ -783,7 +867,10 @@ pub const SCENES: &[Scene] = &[
     // its short replies come under the reply box once OpenCode answers.
     ("chips-reply", |s| {
         preset(s, PresetId::Column);
-        s.write_scene("Lunch?", true);
+        // Connected first: connecting turns sorting by itself off, and these come only with it on.
+        s.write_scene("Saturday?", true);
+        s.scene_sort_with_opencode("standin/writes");
+        s.write_scene("Lunch?", false);
     }),
     // Snippets (snippets.rs): three of them, Theo's message open (a script presses R, types ";de"
     // and Tab), or Settings › Snippets with one open.
@@ -819,6 +906,7 @@ pub const SCENES: &[Scene] = &[
     ("rules-model", |s| {
         preset(s, PresetId::Column);
         s.scene_connect_opencode("http://127.0.0.1:4196", "standin");
+        s.scene_sort_with_opencode("standin/writes");
         rule(s, crate::mail::rules::Act::New("anything Stripe sends me about money should go under Finance and out of my inbox".to_owned()));
     }),
     ("rules-empty", |s| {

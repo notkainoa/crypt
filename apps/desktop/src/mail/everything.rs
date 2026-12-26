@@ -117,10 +117,10 @@ impl Mail {
     /// The engine has moved on from the list a whole-mailbox action was made on: the list is read
     /// again before anything goes. False when that has been tried often enough.
     pub(super) fn all_reads_again(&mut self, id: u64) -> bool {
-        if self.all_stale >= STALE_TRIES {
+        if !self.all_stale.again() {
             return false;
         }
-        self.all_stale += 1;
+        self.all_stale.tries += 1;
         self.all_again = Some(id);
         self.act_rev = 0;
         // From its top: that's where mail comes.
@@ -167,7 +167,7 @@ impl Mail {
     /// Nothing was done, and why.
     pub(super) fn all_given_up(&mut self, id: u64, now: f64, fx: &mut Effects) {
         self.all_again = None;
-        self.all_stale = 0;
+        self.all_stale = Stale::default();
         self.all_acts.retain(|a| a.0 != id);
         self.all_fixed.remove(&id);
         self.all_done.remove(&id);

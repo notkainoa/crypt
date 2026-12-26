@@ -730,6 +730,7 @@ fn ai_provider_config_and_triage_control_dtos_round_trip() {
         custom_base_url: None,
         clear_custom_base_url: true,
         auto_triage: Some(true),
+        from_now: true,
         daily_token_cap: Some(300_000),
         personal_context: Some("Prefer concise replies.".into()),
         catchup_scope: Some(TriageCatchupScope::Last90Days),

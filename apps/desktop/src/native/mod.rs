@@ -127,6 +127,8 @@ pub struct Native {
     status: status::Status,
     /// The window coming back as it was left, and what was last kept of it.
     restore: session::Restore,
+    /// When this run came back to the conversation that was open, until it has stood for a while.
+    came_back: Option<Instant>,
     kept: crate::mail::Place,
     kept_at: Option<Instant>,
     /// The composer's revision the crash copy of the open draft was taken at.
@@ -237,6 +239,7 @@ pub fn run() {
     rune::set_app_id(APP_ID);
     let mut mail_upgrade = MailUpgrade::None;
     let mut compact = None;
+    let mut first = false;
     // A second launch hands over to the running copy and leaves before it opens a window.
     let primary = if headless {
         None
@@ -275,7 +278,13 @@ pub fn run() {
         if matches!(profile_check, inbox_api::ProfileCheck::Ready { schema } if schema < crate::mailer::SCHEMA) {
             mail_upgrade = MailUpgrade::Waiting(Instant::now());
         }
-        compact = first_run(&profile, profile_check).then_some(crate::onboard::WINDOW);
+        first = trying() || first_run(&profile, profile_check);
+        compact = if first {
+            Some(crate::onboard::WINDOW)
+        } else {
+            // Closed halfway through its setup: that's what opens, at its own size.
+            crate::store::setting_up(APP_ID, &profile.path).then_some(crate::onboard::setup::WINDOW)
+        };
         primary
     };
     // A debug build's way to prove the reader's caught panics leave no alert and no first
@@ -286,7 +295,7 @@ pub fn run() {
     if headless {
         rune::prewarm_gpu();
     }
-    let size = if headless { FALLBACK_SIZE } else { compact.unwrap_or_else(window_size) };
+    let size = if headless { FALLBACK_SIZE } else { compact.map_or_else(|| window_size(None), |size| within(size, visible_room())) };
     let spec = AppSpec {
         min_size: Some(MIN_SIZE),
         scenes: scenes::all(),
@@ -391,8 +400,11 @@ pub fn run() {
         s.native.headless = headless;
         s.native.mail_upgrade = mail_upgrade;
         s.native.compact = compact;
-        s.onboard.expected = compact.is_some();
-        s.onboard.shown = compact.is_some();
+        s.onboard.expected = first;
+        s.onboard.shown = first || s.onboard.setup.is_some();
+        if !headless && trying() {
+            s.try_out();
+        }
         s
     });
     if std::env::var_os("INBOX_METRICS").is_some() {
@@ -405,23 +417,53 @@ pub fn run() {
 /// (AppKit then puts it back in place once it exists, `tend`), else the first launch's: most
 /// of a small display, a page on a large one, centred (winit centres a window opened without a
 /// position).
-fn window_size() -> (f32, f32) {
-    if inbox_mac::saved_frame_shows(FRAME) == Some(true)
+#[cfg(not(target_arch = "wasm32"))]
+fn window_size(room: Option<(f64, f64)>) -> (f32, f32) {
+    // A try-out is a new person's first time, whatever size this Mac's test builds last had.
+    if !trying()
+        && inbox_mac::saved_frame_shows(FRAME) == Some(true)
         && let Some(size) = rune_mac::saved_size(FRAME)
     {
-        return size;
+        return within(size, room);
     }
-    // The display's room: AppKit's on macOS, the shell's on Windows.
-    #[cfg(target_os = "windows")]
-    let Some((w, h)) = inbox_platform::visible_screen() else { return FALLBACK_SIZE };
-    #[cfg(not(target_os = "windows"))]
-    let Some((w, h)) = inbox_mac::visible_screen() else { return FALLBACK_SIZE };
+    let Some((w, h)) = room.or_else(visible_room) else { return FALLBACK_SIZE };
     let fit = |share: f64, lo: f64, hi: f64, room: f64| (share * room).clamp(lo, hi).min(room).floor() as f32;
     let size = (fit(FIRST_SHARE, FIRST_MIN.0, FIRST_MAX.0, w), fit(FIRST_SHARE, FIRST_MIN.1, FIRST_MAX.1, h));
     if std::env::var_os("INBOX_METRICS").is_some() {
         eprintln!("inbox: the first window is {}x{} on a screen with {w}x{h} points of room", size.0, size.1);
     }
     size
+}
+
+/// A window on the first run to click through, over the demo's mail (INBOX_TRY_SETUP=1 with INBOX_DEMO=1;
+/// a test build only): `scripts/try-onboarding.sh`.
+#[cfg(not(target_arch = "wasm32"))]
+fn trying() -> bool {
+    let on = |v: Option<std::ffi::OsString>| v.is_some_and(|v| v == "1");
+    on(inbox_api::lab_var_os!("INBOX_TRY_SETUP")) && on(inbox_api::lab_var_os!("INBOX_DEMO"))
+}
+
+/// The room the first display has: AppKit's word on macOS, the shell's on Windows.
+#[cfg(not(target_arch = "wasm32"))]
+fn visible_room() -> Option<(f64, f64)> {
+    #[cfg(target_os = "windows")]
+    return inbox_platform::visible_screen();
+    #[cfg(not(target_os = "windows"))]
+    inbox_mac::visible_screen()
+}
+
+/// `size`, no larger than the screen has room for.
+#[cfg(not(target_arch = "wasm32"))]
+fn within(size: (f32, f32), room: Option<(f64, f64)>) -> (f32, f32) {
+    room.map_or(size, |(w, h)| (size.0.min(w as f32), size.1.min(h as f32)))
+}
+
+/// The size the window grows into as the inbox arrives: the app's own (`app`), or what the person made
+/// of the small window (`now`, asked to be `was`) where they made it larger. It never draws in.
+#[cfg(not(target_arch = "wasm32"))]
+fn grown(app: (f32, f32), was: (f32, f32), now: Option<(f64, f64)>) -> (f32, f32) {
+    let Some((w, h)) = now.map(|(w, h)| (w as f32, h as f32)) else { return app };
+    if (w - was.0).abs() < 3.0 && (h - was.1).abs() < 3.0 { app } else { (app.0.max(w), app.1.max(h)) }
 }
 
 /// Whether this launch opens on the first run: a profile not made yet, or one with no account
@@ -440,32 +482,40 @@ fn first_run(profile: &crate::backend::Profile, check: inbox_api::ProfileCheck) 
 /// AppKit keeps the frame only at the app's size. A window in full screen waits until it's out.
 #[cfg(not(target_arch = "wasm32"))]
 fn fit_first_run(s: &mut App, tx: &mut Tx) {
-    let asked = s.onboard.shown.then(|| s.onboard.stage.window());
+    let asked = s.onboard.shown.then(|| if s.onboard.setup.is_some() { crate::onboard::setup::WINDOW } else { s.onboard.stage.window() });
     if asked != s.native.compact && !rune_mac::is_full_screen() {
         let was = std::mem::replace(&mut s.native.compact, asked);
+        let spot = inbox_mac::window_spot();
+        let room = spot.map(|s| s.room);
         let size = if let Some(size) = asked {
             if was.is_none() {
                 inbox_mac::keep_frame(None);
                 s.native.framed = false;
                 s.native.grown_at = None;
             }
-            size
+            within(size, room.or_else(visible_room))
         } else {
             s.native.grown_at = Some(Instant::now() + GROWN_AFTER);
             tx.wake_after(GROWN_AFTER);
-            window_size()
+            grown(window_size(room), was.unwrap_or_default(), spot.map(|s| s.size))
         };
-        if s.mail.settings().reduce_motion {
+        if s.mail.settings().reduce_motion || shell::turn::reduced() {
             tx.resize_window_instant(size);
         } else {
             tx.motion(GROW);
             tx.resize_window(size);
         }
-        if was.is_none() || asked.is_none() {
+        // A window the person moved grows where they put it, as far as its screen lets it.
+        let steps = was.is_some() && asked.is_some() && asked != Some(crate::onboard::setup::WINDOW);
+        if !steps && (was.is_none() || spot.is_none_or(|s| s.centred)) {
             tx.center_window();
         }
     }
     if s.native.compact.is_some() || s.native.framed {
+        return;
+    }
+    // Nor is a try-out's window the next test build's.
+    if trying() {
         return;
     }
     match s.native.grown_at {
@@ -1187,6 +1237,9 @@ fn on_quit(s: &mut App, _: &mut Tx) {
     if !s.native.headless {
         inbox_mac::hide_windows();
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    s.html.quits();
+    session::ended_well(s);
     let started = Instant::now();
     // What's being written is saved first, and the engine's answer waited for: a quit right
     // after a keystroke keeps it.
@@ -1257,4 +1310,28 @@ fn frame_meter() -> impl FnMut(&rune::FrameEncoded) {
 /// For a scene: which app opens email links, as the system would have answered.
 pub(crate) fn sample_mail_links(s: &mut App, links: inbox_mac::MailLinks) {
     s.native.mail_links = Some(links);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod grow_tests {
+    use super::*;
+
+    #[test]
+    fn the_window_grows_into_the_apps_size_and_never_draws_in() {
+        let (app, setup) = ((1391.0, 875.0), (1000.0, 700.0));
+        assert_eq!(grown(app, setup, Some((1000.0, 700.0))), app);
+        assert_eq!(grown(app, setup, None), app);
+        // Made larger by hand, one way or both.
+        assert_eq!(grown(app, setup, Some((1410.0, 860.0))), (1410.0, 875.0));
+        assert_eq!(grown(app, setup, Some((1512.0, 949.0))), (1512.0, 949.0));
+        // Made smaller: it still grows.
+        assert_eq!(grown(app, setup, Some((900.0, 600.0))), app);
+    }
+
+    #[test]
+    fn nothing_is_larger_than_the_screen_its_on() {
+        assert_eq!(within((1391.0, 875.0), Some((1280.0, 775.0))), (1280.0, 775.0));
+        assert_eq!(within((1000.0, 700.0), Some((1512.0, 949.0))), (1000.0, 700.0));
+        assert_eq!(within((1000.0, 700.0), None), (1000.0, 700.0));
+    }
 }

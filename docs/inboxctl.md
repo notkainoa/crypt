@@ -413,6 +413,8 @@ For Ryan, after round 9's adoption left items in the keychain (quit Crypt first)
 | `mail send-anyway OP` | Send a message refused as MaybeSentElsewhere. |
 | `mail invitation A MESSAGE`, `mail invitation-answer A MESSAGE UID accepted\|tentative\|declined [INSTANCE]` | Read and answer an invitation. A series and its moved dates can share a UID in one message: INSTANCE, as `invitation` prints it, says which. |
 | `mail default-from A ADDRESS\|--clear` | The address new mail starts from. |
+| `mail addresses A` | Addresses in an IMAP account's own mail that may be the person's too. |
+| `mail address-add A ADDRESS [NAME]`, `mail address-remove A ADDRESS` | Confirm one as theirs (From, "me", replies), or take it off. |
 | `mail policy A [--archive BOX] [--trash BOX]` | Writes on for an IMAP or Microsoft account. |
 | `account add microsoft --name N [--app ID [--tenant T]] [--paste]` | A Microsoft account (without --app: the built-in registration). |
 | `directory`, `directory --boxes` | Also print `provider_inbox`, `provider_starred`, and each place's `provider`. |

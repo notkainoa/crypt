@@ -134,7 +134,7 @@ impl Worker {
                 let search = Lane::new(Priority::Interactive);
                 let result = tokio::time::timeout(
                     remaining.min(Duration::from_secs(20)),
-                    search.run(async {
+                    caught("search", search.run(async {
                         let (src, _, _) = remote.open_source(&dir, false).await?;
                         let mut hits = AccountHits::default();
                         let mut seen = std::collections::HashSet::new();
@@ -180,7 +180,7 @@ impl Worker {
                             }
                         }
                         Ok(hits)
-                    }),
+                    })),
                 )
                 .await
                 .unwrap_or(Err(Fault::Offline));

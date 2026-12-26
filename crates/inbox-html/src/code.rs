@@ -80,6 +80,9 @@ fn holds_break(base: &BaseDocument, id: NodeId, depth: u32) -> bool {
     n.children.iter().any(|&c| tag(base, c).as_deref() == Some("br") || block_like(base, c) || holds_break(base, c, depth + 1))
 }
 
+/// The most words of code kept from breaking at their hyphens.
+const MAX_WORDS: usize = 40_000;
+
 /// Sets machine mail's code in the fixed-width face. Returns how many elements changed; the
 /// caller resolves again when any.
 pub(crate) fn code_lines(doc: &mut HtmlDocument) -> usize {
@@ -209,6 +212,11 @@ pub(crate) fn code_lines(doc: &mut HtmlDocument) -> usize {
                 stack.extend(node.children.iter().copied());
             }
         }
+    }
+    // Each word becomes a box of its own, after the message's boxes were counted (limits.rs): with this
+    // many the lines break where they may.
+    if words.iter().flat_map(|(_, pieces)| pieces).filter(|(_, word)| *word).count() > MAX_WORDS {
+        words.clear();
     }
     let n = faces.len() + lines.len();
     let mut m = doc.mutate();

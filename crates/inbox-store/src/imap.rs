@@ -347,8 +347,8 @@ pub(super) fn fold_legacy_location(tx: &Transaction<'_>, a: &str, old: &str, new
 /// A day in milliseconds: how far either side of a message its subject hint reaches.
 const DAY_MS: i64 = 86_400_000;
 
-/// The addresses that are the person's on this account (its address, and an IMAP sign-in that is
-/// an address), trimmed and lowercased: submission.rs's `Store::own_addresses`, which a
+/// The addresses that are the person's on this account (its address, an IMAP sign-in that is
+/// an address, and those they confirmed), trimmed and lowercased: submission.rs's `Store::own_addresses`, which a
 /// transaction cannot reach, read from the same tables.
 fn own_addresses(tx: &Transaction<'_>, a: &str) -> Result<Vec<String>> {
     let mut v: Vec<String> = vec![];
@@ -358,6 +358,7 @@ fn own_addresses(tx: &Transaction<'_>, a: &str) -> Result<Vec<String>> {
     if let Some(u) = tx.query_row("SELECT username FROM imap_accounts WHERE a=?1", [a], |r| r.get::<_, String>(0)).optional()? && u.contains('@') {
         v.push(u);
     }
+    v.extend(tx.prepare_cached("SELECT address FROM account_address WHERE a=?1 AND confirmed")?.query_map([a], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?);
     Ok(v.into_iter().map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()).collect())
 }
 

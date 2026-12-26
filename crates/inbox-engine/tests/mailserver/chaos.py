@@ -23,9 +23,12 @@ Commands (every answer has "ok"):
   {"do":"others", "user":u, "n":n}  n random changes, as another device makes them
   {"do":"deliver", "user":u, "n":n} n new messages in INBOX
   {"do":"put", "user":u, "in":folder, "raw":text}  this very message, by another device
-                                    ("{now}" in it: the date of this moment)
+                                    ("{now}" in it: the date of this moment; "ago": it came
+                                    so many seconds earlier)
   {"do":"take", "user":u, "in":folder, "mid":id}  the message with this Message-ID goes from there,
                                     by another device (none there: nothing)
+  {"do":"read", "user":u, "in":folder, "mid":id}  the message with this Message-ID is read there,
+                                    by another device
   {"do":"mark", "user":u, "in":folder, "seen":bool}  the newest message there, by another device
   {"do":"silent", "user":u, "in":folder}  the read mark of the newest message there turns, and
                                     nothing says that it changed
@@ -36,6 +39,8 @@ Commands (every answer has "ok"):
                                     and of the messages made here, those "lost" (no other device
                                     deleted them) and "doubled"
   {"do":"smtp", "reject":line|null} what SMTP answers to every message ("451 4.3.0 Try later")
+  {"do":"smtp", "own":[address]}    any other From is refused in iCloud's words
+  {"do":"smtp", "sends_as":address}  every message is taken, and its copy in Sent is from that address
   {"do":"smtp", "file_as":address}  the next message is taken, filed in Sent from that address,
                                     and the connection goes before the answer
   {"do":"smtp", "new_id":true, "late":bool}  the next message is taken, its copy in Sent gets a
@@ -112,6 +117,8 @@ class Chaos:
         self.list_extra: list[str] = []
         # The next message SMTP takes: filed in Sent under this sender, its answer lost.
         self.file_as: str | None = None
+        # Every one: from this address, as Gmail does with a From it doesn't know.
+        self.sends_as: str | None = None
         # The next one: filed under a Message-ID of the server's own, at once or when told ("late").
         self.new_id = ""
         self.late: list[tuple[str, bytes]] = []
@@ -178,6 +185,10 @@ class Chaos:
             if self.file_as and data.startswith(b"250 2.0.0 OK queued"):
                 self._file(conn.server.store)
                 return False
+            if self.sends_as and data.startswith(b"250 2.0.0 OK queued"):
+                self.file_as = self.sends_as
+                self._file(conn.server.store)
+                return None
             if self.new_id and data.startswith(b"250 2.0.0 OK queued"):
                 self._renamed(conn.server.store)
                 return False
@@ -204,7 +215,7 @@ class Chaos:
         to = sent["delivered_to"][0]
         raw = store.ensure_user(to).folders["INBOX"].messages[-1].raw_bytes(to)
         raw = re.sub(rb"(?im)^From:.*(\r?\n[ \t].*)*", f"From: {self.file_as}".encode(), raw, count=1)
-        store.add_message(sent["from"].strip("<>"), "Sent", raw, flags=["\\Seen"])
+        store.add_message(self.sends_as or sent["from"].strip("<>"), "Sent", raw, flags=["\\Seen"])
         self.file_as = None
         self.made["filed as another"] += 1
 
@@ -336,7 +347,7 @@ class Driver:
                 self._new("INBOX", user, bool(c.get("seen")))
         elif what == "put":
             raw = c["raw"].replace("{now}", formatdate())
-            store.add_message(user, c["in"], raw.encode(), flags=[], ts=int(time.time()))
+            store.add_message(user, c["in"], raw.encode(), flags=[], ts=int(time.time()) - c.get("ago", 0))
         elif what == "take":
             for m in list(store.ensure_user(user).get_folder(c["in"]).messages):
                 if m.message_id(user).strip("<>") == c["mid"]:
@@ -354,6 +365,10 @@ class Driver:
                 assert was.encode() in raw, was
                 raw = raw.replace(was.encode(), now.encode())
             store.add_message(user, "Sent", raw, ts=int(time.time()))
+        elif what == "read":
+            for m in list(store.ensure_user(user).get_folder(c["in"]).messages):
+                if m.message_id(user).strip("<>") == c["mid"]:
+                    store.flag_message(user, c["in"], m.uid, add=["\\Seen"])
         elif what == "mark":
             uid = store.ensure_user(user).get_folder(c["in"]).messages[-1].uid
             store.flag_message(user, c["in"], uid, **({"add": ["\\Seen"]} if c.get("seen") else {"remove": ["\\Seen"]}))
@@ -390,7 +405,9 @@ class Driver:
             }
         elif what == "smtp":
             self.server.fault.smtp_reject = c.get("reject")
+            self.server.fault.smtp_own = c.get("own")
             self.chaos.file_as = c.get("file_as")
+            self.chaos.sends_as = c.get("sends_as")
             self.chaos.new_id = "twice" if c.get("twice") else "" if not c.get("new_id") else "late" if c.get("late") else "now"
         elif what == "deny":
             self.chaos.deny = c.get("asked")

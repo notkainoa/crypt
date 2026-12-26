@@ -31,7 +31,7 @@ impl Worker {
         if self.ai_off_for(&a) {
             return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, crate::ai::chat_engine::ACCOUNT_OFF)));
         }
-        let Some((base, password)) = self.open_agent() else {
+        let Some(client) = self.open_agent() else {
             return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "openCodeOff")));
         };
         if self.path == NetworkPath::Offline {
@@ -47,11 +47,14 @@ impl Worker {
         let test = self.fixture;
         crate::log::note("unsubscribe: handed to OpenCode's agent", &host);
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("unsubscribe", async {
                 // One-click's own rule for where a message may send anyone (nothing is sent here).
                 source_gmail::one_click_gate(&url, test).await.map_err(Fault::from)?;
-                Ok(session::unsubscribe(&base, &password, &url, &address, &title).await)
-            }
+                if !client.answers().await {
+                    return Ok(Outcome::Away);
+                }
+                Ok(session::unsubscribe(&client.base, &client.password, &url, &address, &title).await)
+            })
             .await;
             Done::UnsubscribedAgent { id, a, message, run: Run(place), result }
         });

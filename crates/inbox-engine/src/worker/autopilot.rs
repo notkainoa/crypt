@@ -498,7 +498,8 @@ impl Worker {
 
 impl Worker {
     fn rule_connection(&mut self) -> Option<(opencode::Client, OpenCodeModel)> {
-        if !self.open.link.on
+        // The app asks as the sentence is typed: never before the person let words go by themselves.
+        if !self.open_by_itself()
             || self
                 .open
                 .link
@@ -520,14 +521,12 @@ impl Worker {
         if !local.unread.is_empty()
             && let Some((client, model)) = self.rule_connection()
         {
-            // Only the sentence goes (Settings › OpenCode says so): the choices are its own words,
+            // Only the sentence goes: the choices are its own words,
             // never the person's label names.
             let ask = rule_request(sentence, &model, std::iter::empty());
             let generation = self.open.generation.load(std::sync::atomic::Ordering::SeqCst);
             self.jobs.spawn(async move {
-                let merged = opencode::decision_rows(&client, &ask)
-                    .await
-                    .and_then(|rows| merge_rule(&local, &ask, &rows));
+                let merged = caught_or("rule", async { opencode::decision_rows(&client, &ask).await.and_then(|rows| merge_rule(&local, &ask, &rows)) }, || None).await;
                 Done::RuleRead {
                     id,
                     generation,

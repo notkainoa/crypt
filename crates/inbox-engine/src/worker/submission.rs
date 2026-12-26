@@ -21,20 +21,10 @@ impl Worker {
             .map(|e| self.store.origin(a, e))
             .transpose()?
             .flatten();
-        // Round 12: the address it arrived at first (inbox_mail::arrived_at), then To, Cc and
-        // the delivery headers, for select_from to take the first verified identity among them.
+        // Its own address where they sent it themselves, else the one it arrived at, then To, Cc and the
+        // delivery headers, for select_from to take the first verified identity among them.
         let primary = self.store.identity(a).ok().map(|v| v.1);
-        let addressed = origin
-            .as_ref()
-            .map(|o| {
-                inbox_mail::arrived_at(&owners, primary.as_deref(), &o.delivery_addresses, &o.to, &o.cc)
-                    .into_iter()
-                    .chain(o.to.iter().cloned())
-                    .chain(o.cc.iter().cloned())
-                    .chain(o.delivery_addresses.iter().cloned())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let addressed = origin.as_ref().map(|o| inbox_mail::answer_from(&owners, primary.as_deref(), o)).unwrap_or_default();
         let selected = self.store.select_from(a, from, &addressed)?;
         // The quote's date in the person's zone at the time it was sent, in the app's own words.
         let clock = inbox_core::LocalClock::now();
@@ -282,7 +272,7 @@ impl Worker {
         let public = remote && !fixture;
         let epoch = self.accounts[&a].epoch;
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("signIn", async {
                 let at = match public {
                     true => network::public_addresses(&settings.host, settings.port).await?.first().map(|v| v.ip()),
                     false => None,
@@ -301,7 +291,7 @@ impl Worker {
                 let imap = connect(c, dir, fixture, vec![], false).await?;
                 imap.validate_sent(&settings.sent, settings.filing == SentFiling::Append).await?;
                 Ok(size)
-            }
+            })
             .await;
             Done::SmtpTest {
                 id,
@@ -442,9 +432,9 @@ impl Worker {
         w.limit = limit;
         w.state = SyncState::Syncing { pages: 0 };
         w.job = Some(self.jobs.spawn(async move {
-            let result = Lane::new(Priority::Interactive)
-                .run(deliver(remote, settings, p, &sent, dir, fixture, &*progress, &cancel, copies, look, &sendoff))
-                .await;
+            let result = caught("send", Lane::new(Priority::Interactive)
+                .run(deliver(remote, settings, p, &sent, dir, fixture, &*progress, &cancel, copies, look, &sendoff)))
+            .await;
             Done::Delivery {
                 a,
                 epoch,
@@ -990,7 +980,7 @@ impl Worker {
         let (sent_mid, remote) = (p.status.mid, p.status.remote_entry);
         let epochs = (self.accounts[&a].epoch, self.accounts[&b].epoch);
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("check", async {
                 let (src_a, _, _) = ra.open_source(&dir, false).await?;
                 let (src_b, _, _) = rb.open_source(&dir, false).await?;
                 // Round 12 (real Gmail replaces the Message-ID it is sent with on some
@@ -1002,7 +992,7 @@ impl Worker {
                 };
                 let (x, y) = tokio::try_join!(src_a.find_mail(&mid, &sa), src_b.find_mail(&mid, &sb))?;
                 Ok::<_, Fault>((x, y, mid))
-            }
+            })
             .await;
             Done::CheckMail {
                 id,

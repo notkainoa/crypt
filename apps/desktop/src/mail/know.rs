@@ -68,7 +68,7 @@ pub struct Know {
     /// last reading: the words, and the search's own words for them when it found good ones.
     interpreting: Option<(String, bool)>,
     interpreted: Option<(String, Option<String>)>,
-    /// OpenCode is connected on the server, as last heard from an answer.
+    /// OpenCode is connected on the server, with a model picked, as last heard from an answer.
     connected: Option<bool>,
 }
 
@@ -144,10 +144,14 @@ impl Mail {
         self.finder().is_some_and(|f| matches!(&self.know.interpreting, Some((t, true)) if *t == f.query.trim()))
     }
 
-    /// Whether OpenCode is connected on the server: Settings' word when it has one, else the last
-    /// answer's.
+    /// Whether OpenCode is connected, as Settings last heard.
     pub fn opencode_on(&self) -> Option<bool> {
-        self.opencode.status.as_ref().map(|s| s.on).or(self.know.connected)
+        self.opencode.status.as_ref().map(|s| s.on)
+    }
+    /// Whether it would write or read something asked here: connected on the server, with a model
+    /// picked for it. Settings' word when it has one, else the last answer's.
+    fn opencode_writes(&self) -> Option<bool> {
+        self.opencode.status.as_ref().map(|s| s.writes).or(self.know.connected)
     }
 
     /// A conversation an answer names, as rows show it.
@@ -239,17 +243,17 @@ impl Mail {
             }
             KnowEvent::Interpret => {
                 // Only words the rules can't read, of three or more, whose own results are in and
-                // found nothing; once each; never where OpenCode is known not to be connected.
+                // found nothing; once each; never where OpenCode is known not to read them.
                 let Some(f) = self.finder() else { return fx };
                 let q = f.query.trim().to_owned();
                 let current = !f.answered.is_empty() && f.answered == super::find::engine_text(&f.query) && f.hits.is_empty();
                 let done = self.know.interpreted.as_ref().is_some_and(|(t, _)| *t == q) || self.know.interpreting.as_ref().is_some_and(|(t, _)| *t == q);
-                if !current || done || q.contains(':') || q.split_whitespace().count() < 3 || self.natural_read(&q).is_some() || self.opencode_on() == Some(false) {
+                if !current || done || q.contains(':') || q.split_whitespace().count() < 3 || self.natural_read(&q).is_some() || self.opencode_writes() == Some(false) {
                     return fx;
                 }
                 // The quiet line only where a model is known to be reading; an earlier reading
                 // still out isn't waited for (its answer keeps its own words).
-                self.know.interpreting = Some((q.clone(), self.opencode_on() == Some(true)));
+                self.know.interpreting = Some((q.clone(), self.opencode_writes() == Some(true)));
                 self.know.read = Slot { want: Some(Request::Interpret { text: q }), busy: false };
             }
             KnowEvent::Ask(q) => {

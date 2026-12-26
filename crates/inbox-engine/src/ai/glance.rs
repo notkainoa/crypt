@@ -363,6 +363,35 @@ pub fn read(s: &Source<'_>) -> Option<Glance> {
     text_total(s).map(Glance::Total)
 }
 
+/// The code to copy of what the first words show of one: the whole of it, as all of the mail has it, or
+/// none. It only completes or drops what the subject and the preview give: a number further down can be
+/// anything ("the code ... now starts on line 1482"). Completed is only one that the preview's end cuts;
+/// one that goes on behind it stands there whole.
+pub(crate) fn completed(subject: &str, preview: &str, text: &str, html: Option<&str>) -> Option<String> {
+    let start = Source { subject, from: None, text: preview, html: None, authenticated: None, date_ms: 0 };
+    let code = Code { code: code(subject, preview)? };
+    if !may_say(&start, &Glance::Code(code.clone()), true) {
+        return None;
+    }
+    let cut = {
+        let mut end = preview.trim_end().chars().rev();
+        code.code.chars().rev().all(|c| end.by_ref().find(|e| !matches!(e, ' ' | '-' | '\u{a0}')) == Some(c)) && preview.trim_end().ends_with(char::is_alphanumeric)
+    };
+    // As it is; or on one line, as the preview has it ("Your code to sign in is:", the code, and the next
+    // sentence are three in the mail). There two lines' numbers would grow into one: "4829" over "2026".
+    let lines: Vec<String> = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect();
+    let on_a_line = |code: &String| lines.iter().any(|l| l.chars().filter(char::is_ascii_alphanumeric).collect::<String>().contains(code.as_str()));
+    let whole = code_to_copy(subject, text, html).or_else(|| code_to_copy(subject, &lines.join(", "), html)).or_else(|| code_to_copy(subject, &lines.join(" "), html).filter(on_a_line))?;
+    (whole == code.code || cut && whole.starts_with(&code.code)).then_some(whole)
+}
+
+/// The code of a mail whose words are all here, where it may be offered.
+pub(crate) fn code_to_copy(subject: &str, text: &str, html: Option<&str>) -> Option<String> {
+    let s = Source { subject, from: None, text, html, authenticated: None, date_ms: 0 };
+    let code = Code { code: code_of(&s)? };
+    may_say(&s, &Glance::Code(code.clone()), true).then_some(code.code)
+}
+
 /// The code of a whole mail. The sender writes both its parts: what only the HTML calls a device code is one.
 fn code_of(s: &Source<'_>) -> Option<String> {
     let for_a_device = || s.html.is_some_and(|h| inbox_core::signin::asks_for_device_code(s.subject, &inbox_core::html_to_text(cut(h, HTML_MAX))));
@@ -378,6 +407,12 @@ pub fn code(subject: &str, text: &str) -> Option<String> {
 
 /// The same, of whatever kind the code is: for saying what a mail was, not for offering it.
 pub(crate) fn written_code(subject: &str, text: &str) -> Option<String> {
+    // Every email goes through here, in the engine's own thread: one that can't be read has no code, and
+    // the engine goes on.
+    std::panic::catch_unwind(|| find_written_code(subject, text)).unwrap_or_default()
+}
+
+fn find_written_code(subject: &str, text: &str) -> Option<String> {
     let subj = subject.to_ascii_lowercase();
     if VETO.iter().any(|word| has_word(&subj, word)) {
         return None;
@@ -433,8 +468,8 @@ pub fn registrable(domain: &str) -> String {
 
 /// How much of a message is read: the text and HTML kept, the JSON-LD blocks taken, their size,
 /// and how deep and wide the JSON is walked.
-const TEXT_MAX: usize = 64 * 1024;
-const HTML_MAX: usize = 512 * 1024;
+pub(crate) const TEXT_MAX: usize = inbox_store::body::TEXT_READ;
+const HTML_MAX: usize = inbox_store::body::HTML_READ;
 const BLOCK_MAX: usize = 64 * 1024;
 const BLOCKS: usize = 8;
 const DEPTH: usize = 10;
@@ -665,7 +700,7 @@ const NUMBERED: &[&str] = &[
 
 /// Whether the number at a place is named as something else, or is one to ring.
 fn named_otherwise(low: &str, start: usize) -> bool {
-    let word = low[..start].rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    let word = last_word(&low[..start]);
     let before = low[..word].trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
     let last = before.rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
     let sentence = low[..start].rfind(['\n', '.', '!', '?', ';']).map_or(0, |i| i + 1);
@@ -739,6 +774,12 @@ fn promo_before(low: &str, at: usize) -> bool {
     })
 }
 
+/// Where the last word of `s` begins. A space can be more than one byte long: the one that doesn't break a
+/// line, the wide one of Japanese mail.
+fn last_word(s: &str) -> usize {
+    s.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8())
+}
+
 /// Whether a code stands alone: a code is a token of its own, not part of a longer word, a URL,
 /// a phone number or a percentage.
 fn code_ok(s: &str, low: &str, start: usize, end: usize) -> bool {
@@ -762,7 +803,7 @@ fn code_ok(s: &str, low: &str, start: usize, end: usize) -> bool {
             return false;
         }
     }
-    let word = s[..start].rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    let word = last_word(&s[..start]);
     if low[word..start].contains("http") {
         return false;
     }
@@ -2207,6 +2248,22 @@ mod tests {
         }
     }
 
+    /// The preview's end cuts a number, or it stands there whole.
+    #[test]
+    fn a_code_is_completed_only_where_the_preview_cuts_it() {
+        const LOGIN: &str = "Your Harbor login code";
+        for (preview, text, code) in [
+            ("Your login code is 4829", "Your login code is 482913. It expires in 10 minutes.", Some("482913")),
+            ("Your login code is 482913", "Your login code is 482913", Some("482913")),
+            ("Your login code is 482913. It", "Your login code is 482913. It expires in 10 minutes.", Some("482913")),
+            ("482913 is your Harbor login code.", "482913 is your Harbor login code.\n\nSupport code: 4829-1300", None),
+            ("Your verification code is: Enter 4829", "Your verification code is:\n\nEnter 4829\n2026 Harbor Inc.", Some("4829")),
+            ("Your verification code is: Enter 4829 2026", "Your verification code is:\n\nEnter 4829\n2026 Harbor Inc.", None),
+        ] {
+            assert_eq!(completed(LOGIN, preview, text, None).as_deref(), code, "{preview} / {text}");
+        }
+    }
+
     #[test]
     fn a_code_for_a_door_or_a_locker_is_no_sign_in() {
         assert_eq!(code("Ready to collect", "Order number 558120. Your pick-up code is 9031."), None);
@@ -2470,6 +2527,17 @@ mod tests {
         assert_eq!(read(&source("", None, &digits, Some(&html))), None);
         assert_eq!(read(&source("", None, "", Some(&html))), None);
         assert_eq!(read(&source("", None, "Your code is 482913 ✅ — é", None)), code_glance("482913"));
+    }
+
+    /// `find_written_code`, which nothing catches, so that a fault in it shows.
+    #[test]
+    fn a_code_is_read_after_every_kind_of_space() {
+        for space in [' ', '\u{a0}', '\u{2003}', '\u{2009}', '\u{202f}', '\u{3000}'] {
+            let text = format!("Your login code is{space}482913.{space}It expires in 10 minutes.");
+            assert_eq!(find_written_code("Your Harbor login code", &text).as_deref(), Some("482913"), "{space:?}");
+            assert_eq!(find_written_code(&format!("Your login code:{space}482913"), "").as_deref(), Some("482913"), "{space:?} in the subject");
+            assert_eq!(find_written_code("Your order", &format!("Order{space}number{space}482913. Thank you.")), None, "{space:?}");
+        }
     }
 
     #[test]

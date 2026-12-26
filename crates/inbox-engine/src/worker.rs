@@ -1,3 +1,4 @@
+mod broke;
 mod carry;
 mod check;
 mod damage;
@@ -45,7 +46,9 @@ mod autopilot;
 mod unsub_agent;
 mod screener;
 mod ai_triage;
+mod addresses;
 mod ai_chat;
+use broke::{broke, caught, caught_or};
 use super::*;
 use inbox_source::{self as s, Source};
 use inbox_store::{ImapAccount, Store};
@@ -342,6 +345,8 @@ enum Done {
         host: String,
         result: Result<Option<source_gmail::oauth::ClientProblem>>,
     },
+    /// The next portion of an account's conversations to sort again, its addresses changed.
+    Resort(addresses::Resort),
     /// Sent copies looked for once more.
     Sure {
         a: String,
@@ -390,7 +395,28 @@ enum Done {
         generation: u64,
         /// The address and password were typed (another server), not this Mac's own.
         typed: bool,
-        result: std::result::Result<(opencode::Client, Vec<OpenCodeModel>), opencode::Failed>,
+        /// This computer's own OpenCode, looked at after the attempt.
+        here: Option<inbox_api::OpenCodeHere>,
+        result: std::result::Result<(opencode::Client, opencode::Offered), opencode::Failed>,
+    },
+    /// Short replies OpenCode wrote, or didn't, and what they took of the day's tokens.
+    RepliesSuggested {
+        id: u64,
+        reserved: u64,
+        model: String,
+        usage: crate::ai::provider::TokenUsage,
+        answer: Answer,
+    },
+    /// New mail OpenCode read, or didn't.
+    OpenCodeRead {
+        generation: u64,
+        asked: usize,
+        results: Vec<opencode::Read>,
+    },
+    /// Settings › OpenCode: whether this computer's own server answers.
+    OpenCodeLooked {
+        id: u64,
+        here: inbox_api::OpenCodeHere,
     },
     ImapSnoozeFolder {
         a: String,
@@ -733,7 +759,7 @@ struct Worker {
     /// AdoptClientNow requests waiting for their account's adoption to end (round 11).
     adopt_waiting: BTreeMap<String, u64>,
     /// Snoozes waiting for the app's snooze label to be made (round 11).
-    snooze_waiting: BTreeMap<String, Vec<(u64, Key, i64)>>,
+    snooze_waiting: BTreeMap<String, Vec<(u64, Key, i64, Vec<Shown>)>>,
     /// Accounts whose unreadable messages are being read again, the requests waiting for it,
     /// and how many were read meanwhile (round 12).
     rereading: BTreeSet<String>,
@@ -764,6 +790,8 @@ struct Worker {
     /// Pending coalesced Notice::Changed merged across back-to-back queued commands.
     pending_change: Option<PendingChange>,
     coalescing: bool,
+    /// Accounts whose mail is sorted again, their addresses changed (worker/addresses.rs).
+    resorts: addresses::Resorts,
     /// Aplos off-actor async triage state (worker/ai_triage.rs).
     triage: ai_triage::TriageRunner,
     /// Active streaming AI chat runs keyed by `run_id` -> `(session_id, cancel_token)` (worker/ai_chat.rs).
@@ -871,7 +899,7 @@ attach::clean_partial(&o.profile);
     store.init_local_journal()?;
     let(push,incoming)=mpsc::channel(32);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),clean_held:Default::default(),snooze_held:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
       auto:o.automatic_sync,prefetch:o.prefetch,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),rereading:Default::default(),reread_waiting:vec![],reread_fixed:0,
-      jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),sure:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).map_or(true,|v|v.trim()!="0"),next_signin_cache:std::cell::Cell::new(None),pending_change:None,coalescing:false,triage:Default::default(),chat_runs:Default::default()};
+      jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),sure:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).map_or(true,|v|v.trim()!="0"),next_signin_cache:std::cell::Cell::new(None),pending_change:None,coalescing:false,resorts:Default::default(),triage:Default::default(),chat_runs:Default::default()};
     w.meta.told_path.store(read::path_code(o.network_path),std::sync::atomic::Ordering::Relaxed);
     // Copies of attached files nothing names any more (sent, discarded, removed).
     crate::log::ok_or_note("store: collect_blobs failed", w.store.collect_blobs(&w.dir));
@@ -948,6 +976,7 @@ attach::clean_partial(&o.profile);
     w.launch_check();
     w.resume_drafts();
     w.compare_folders_once();
+    w.finish_resorts();
     w.sure_open();
     crate::log::ok_or_note("check messages", w.tidy_checks());
     // Set up any outstanding outgoing transport.
@@ -1048,7 +1077,8 @@ attach::clean_partial(&o.profile);
           let id=w.step_id;w.step_id+=1;w.check_steps.lock().unwrap_or_else(|p|p.into_inner()).insert(id,reply);
           if let Err(f)=w.command(id,command,Asker::ThisComputer).await{w.reply(id,Err(f))}
         },other=>w.push_page(other).await}},
-        done=w.jobs.join_next(), if !w.jobs.is_empty()=>match done{Some(Ok(d))=>w.finish(d).await,Some(Err(e)) if e.is_cancelled()=>(),_=>break},
+        // (A job that a fault ended after its work, in what it says: nothing waits for it any more.)
+        done=w.jobs.join_next(), if !w.jobs.is_empty()=>match done{Some(Ok(d))=>w.finish(d).await,Some(Err(e)) if !e.is_cancelled()=>crate::log::note("a job broke as it ended",""),_=>()},
         _=tokio::time::sleep_until(due.unwrap_or_else(Instant::now).into()), if due.is_some()=>{
           // Each at most once here: one that can't start is due again later.
           for _ in 0..w.accounts.len(){
@@ -1075,6 +1105,15 @@ attach::clean_partial(&o.profile);
     #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]{w.monitor=None;}
     w.store.checkpoint()?;Ok(())
  })
+}
+/// Whether it was said of each of `keys` what the person saw. Then a change is taken at any revision: what could
+/// have come to them since is looked at itself, and mail the engine reads meanwhile holds nothing up.
+fn all_seen(seen: &[Shown], keys: &[Key]) -> bool {
+    !keys.is_empty() && keys.iter().all(|k| seen.iter().any(|s| s.key == *k))
+}
+/// Not done: mail came to the conversation that the person hadn't seen (`Shown`).
+pub(super) fn came_meanwhile() -> Fault {
+    Fault::Provider(s::ProviderFailure::local(s::FailureKind::InvalidRequest, "cameMeanwhile"))
 }
 impl Worker {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -1430,12 +1469,12 @@ impl Worker {
         let epoch = self.accounts.get(a).ok_or(Fault::Invalid)?.epoch;
         let a1 = a.to_owned();
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("counts", async {
                 let (src, _, _) = remote.open_source(&dir, false).await?;
                 let counts = src.place_counts(&places).await?;
                 let _closed = src.close().await;
                 Ok::<_, Fault>(counts)
-            }
+            })
             .await;
             Done::StepCounts { request, a: a1, epoch, result }
         });
@@ -1533,11 +1572,19 @@ impl Worker {
         q: ViewQuery,
         revision: u64,
         edit: Edit,
+        left: &[Key],
+        seen: &[Shown],
     ) -> Result<Option<i64>> {
-        if self.store.version()? != revision {
+        let told = match &target {
+            Target::Thread(k) => all_seen(seen, std::slice::from_ref(k)),
+            Target::Threads(keys) => all_seen(seen, keys),
+            Target::Stack(_) => false,
+        };
+        if !told && self.store.version()? != revision {
             return Err(Fault::Stale);
         }
-        let keys = list::targets(&self.store, &target, &q, LocalClock::now())?;
+        let mut keys = list::targets(&self.store, &target, &q, LocalClock::now())?;
+        keys.retain(|k| !left.contains(k));
         if keys.iter().any(|k| self.accounts.contains_key(&k.account)) {
             return Err(Fault::ReadOnly);
         }
@@ -1550,7 +1597,7 @@ impl Worker {
         };
         let mut entries = vec![];
         for k in &keys {
-            let ids = self.store.action_targets(scope, &act, &k.account, &k.id)?;
+            let Some(ids) = self.store.targets_seen(scope, &act, &k.account, &k.id, seen)? else { continue };
             if ids.is_empty() {
                 // A receipt filed already is done: nothing to change, and still in Receipts.
                 if matches!(edit, Edit::Archive) && !self.store.scoped_targets(scope, &k.account, &k.id)?.is_empty() {
@@ -1612,7 +1659,7 @@ impl Worker {
                 self.jobs.spawn(async move {
                     Done::FinishedCheck {
                         request: id,
-                        result: check::run(id, from, to, reply, push, progress, wake).await,
+                        result: caught("check", check::run(id, from, to, reply, push, progress, wake)).await,
                     }
                 });
                 return Ok(());
@@ -1645,10 +1692,10 @@ impl Worker {
                         let remote = self.remote(&account)?;
                         let dir = self.dir.clone();
                         self.jobs.spawn(async move {
-                            let result = async {
+                            let result = caught("check", async {
                                 let (src, _, _) = remote.open_source(&dir, false).await?;
                                 Ok(src.send_as().await?)
-                            }
+                            })
                             .await;
                             Done::CheckIdentities {
                                 id,
@@ -1732,10 +1779,10 @@ impl Worker {
                     let entry = m.clone();
                     let epoch = self.accounts[&a].epoch;
                     self.jobs.spawn(async move {
-                        let result = async {
+                        let result = caught("draft", async {
                             let (src, _, _) = remote.open_source(&dir, false).await?;
                             Ok(src.compose_headers(&entry).await?)
-                        }
+                        })
                         .await;
                         Done::Origin {
                             from,
@@ -1769,7 +1816,14 @@ impl Worker {
             Command::DisconnectOpenCode => {
                 return self.open_disconnect().map(|a| self.reply(id, Ok(a)));
             }
-            Command::OpenCodeStatus => Answer::OpenCode(self.open_status()),
+            Command::StartOpenCode => {
+                self.open_start(id);
+                return Ok(());
+            }
+            Command::OpenCodeStatus => {
+                self.open_look(id);
+                return Ok(());
+            }
             Command::SetOpenCodeModel { provider, id: model } => return self.open_model(&provider, &model).map(|a| self.reply(id, Ok(a))),
             Command::Know(k) => return self.know(id, k),
             Command::WriteDraft { account, conversation, message, to, draft, instruction, signature } => {
@@ -1915,7 +1969,7 @@ impl Worker {
                     Answer::DiscoveredAccount { discovery: d, google_clients: if google { fits } else { vec![] } }
                 } else {
                     self.jobs.spawn(async move {
-                        let d = source_gmail::discover::discover(&address, public).await;
+                        let Ok(d) = caught("discover", async { Ok(source_gmail::discover::discover(&address, public).await) }).await else { return Done::FinishedCheck { request: id, result: Err(broke()) } };
                         let google = d.provider == source_gmail::discover::ProviderKind::Google;
                         if google {
                             *google::GOOGLE_HINT.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), d.address.clone()));
@@ -1934,7 +1988,7 @@ impl Worker {
                     Answer::Discovered(d)
                 } else {
                     self.jobs.spawn(async move {
-                        let d = source_gmail::discover::discover(&address, public).await;
+                        let Ok(d) = caught("discover", async { Ok(source_gmail::discover::discover(&address, public).await) }).await else { return Done::FinishedCheck { request: id, result: Err(broke()) } };
                         if d.provider == source_gmail::discover::ProviderKind::Google {
                             *google::GOOGLE_HINT.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), d.address.clone()));
                         }
@@ -1958,7 +2012,7 @@ impl Worker {
                     .map(|(r, s)| (r, Duration::from_secs(s)))
                     .collect();
                 self.jobs.spawn(async move {
-                    let result = api.probe_newest(&steps).await.map_err(Fault::from);
+                    let result = caught("check", async { api.probe_newest(&steps).await.map_err(Fault::from) }).await;
                     Done::FinishedCheck { request: id, result: result.map(Answer::QuotaProbed) }
                 });
                 return Ok(());
@@ -2073,13 +2127,13 @@ impl Worker {
                         let (ua, um) = (a.clone(), message.clone());
                         let test = self.fixture;
                         self.jobs.spawn(async move {
-                            let result = async {
+                            let result = caught("unsubscribe", async {
                                 let (src, _, _) = remote.open_source(&dir, false).await?;
                                 if src.one_click_check(&um).await.map_err(Fault::from)?.is_none() {
                                     return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "oneClickUnsigned")));
                                 }
                                 source_gmail::one_click_post(&url, test).await.map_err(Fault::from)
-                            }
+                            })
                             .await;
                             Done::Unsubscribed { id, result, a: ua, message: um }
                         });
@@ -2325,6 +2379,7 @@ impl Worker {
                 Answer::OutgoingList(self.store.outgoing_list(&self.account_id(&a)?)?.into_iter().map(|o| self.explained(o)).collect())
             }
             Command::People { .. }
+            | Command::SuggestedAddresses { .. }
             | Command::Directory
             | Command::View(_)
             | Command::StackPreview { .. }
@@ -2368,6 +2423,8 @@ impl Worker {
                         view,
                         revision,
                         Edit::Read(true),
+                        &[],
+                        &[],
                     )?
                 };
                 let focus = if self.google_config(&key.account)?.is_some() {
@@ -2393,8 +2450,17 @@ impl Worker {
                 view,
                 revision,
                 edit,
+                seen,
             } => {
                 self.space_ok()?;
+                let left = self.store.came_since(&seen)?;
+                let many = match &target {
+                    Target::Threads(keys) => keys.len(),
+                    _ => 1,
+                };
+                if !left.is_empty() && left.len() >= many {
+                    return Err(came_meanwhile());
+                }
                 let thread_key = match &target {
                     Target::Thread(k) => Some(k.clone()),
                     _ => None,
@@ -2406,7 +2472,7 @@ impl Worker {
                 } else {
                     None
                 };
-                match self.edit(target, view, revision, edit)? {
+                match self.edit(target, view, revision, edit, &left, &seen)? {
                     Some(op) => {
                         let now = submission::now();
                         match edit {
@@ -2436,8 +2502,9 @@ impl Worker {
                             }
                             _ => {}
                         }
-                        Answer::Action(op)
+                        if left.is_empty() { Answer::Action(op) } else { Answer::Bulk { op, conversations: many - left.len(), left } }
                     }
+                    None if !left.is_empty() => return Err(came_meanwhile()),
                     None => Answer::NoChange,
                 }
             }
@@ -2561,10 +2628,10 @@ impl Worker {
                     let remote = self.remote(&a)?;
                     let dir = self.dir.clone();
                     self.jobs.spawn(async move {
-                        let result = async {
+                        let result = caught("identities", async {
                             let (src, _, _) = remote.open_source(&dir, false).await?;
                             Ok(src.send_as().await?)
-                        }
+                        })
                         .await;
                         Done::IdentitiesRead { id, a, epoch, result }
                     });
@@ -2578,7 +2645,7 @@ impl Worker {
                 };
                 self.jobs.spawn(async move {
                     let g = source_gmail::Gmail::new(api, c.id.clone(), Some(c.email.clone()), vec![]);
-                    let result = Lane::new(Priority::Interactive).run(g.look_up(mid.as_deref(), &entries)).await.map_err(Fault::from);
+                    let result = caught("look", async { Lane::new(Priority::Interactive).run(g.look_up(mid.as_deref(), &entries)).await.map_err(Fault::from) }).await;
                     Done::LookedUp { id, a, result }
                 });
                 return Ok(());
@@ -2629,6 +2696,11 @@ impl Worker {
                 self.changed(vec![a], vec![], true, false, false, false)?;
                 Answer::Configured
             }
+            Command::ChangeAddresses { account, confirm, drop } => {
+                let a = self.account_id(&account)?;
+                self.change_addresses(a, confirm, drop)?;
+                Answer::Configured
+            }
             Command::SendAnyway(op) => {
                 // It may have come to Sent since the question was asked.
                 let o = self.store.outgoing(op)?;
@@ -2645,8 +2717,8 @@ impl Worker {
                 self.retry_unreadable(id, account)?;
                 return Ok(());
             }
-            Command::Snooze { key, until_ms } => {
-                self.snooze(id, key, until_ms)?;
+            Command::Snooze { key, until_ms, seen } => {
+                self.snooze(id, key, until_ms, seen)?;
                 return Ok(());
             }
             Command::Unsnooze(key) => self.unsnooze(&key)?,
@@ -2886,12 +2958,12 @@ impl Worker {
                 let dir = self.dir.clone();
                 let fixture = self.fixture;
                 self.jobs.spawn(async move {
-                    let result = async {
+                    let result = caught("folders", async {
                         Ok(connect(c, dir, fixture, vec![], false)
                             .await?
                             .writable_folders()
                             .await?)
-                    }
+                    })
                     .await;
                     Done::Policy {
                         id,
@@ -2909,13 +2981,20 @@ impl Worker {
                 scope,
                 revision,
                 action,
+                seen,
             } => {
                 self.space_ok()?;
                 self.require_mail_writes(&key.account)?;
-                if revision != self.store.version()? {
+                if !self.store.came_since(&seen)?.is_empty() {
+                    return Err(came_meanwhile());
+                }
+                if !all_seen(&seen, std::slice::from_ref(&key)) && revision != self.store.version()? {
                     return Err(Fault::Stale);
                 }
-                let ids = self.store.action_targets(&scope, &action, &key.account, &key.id)?;
+                let Some(ids) = self.store.targets_seen(&scope, &action, &key.account, &key.id, &seen)? else {
+                    self.reply(id, Ok(Answer::NoChange));
+                    return Ok(());
+                };
                 let unopened = if matches!(action, MailAction::Archive | MailAction::Trash) {
                     self.store.unopened_unread_target(&key.account, &key.id).ok().flatten()
                 } else {
@@ -3101,14 +3180,21 @@ impl Worker {
                 Answer::ActionSummary(ActionSummary { done, changed_elsewhere, refused, gone, pending, conversations: ConversationCounts { done: c.0, changed_elsewhere: c.1, refused: c.2, gone: c.3, pending: c.4 } })
             }
             bulk @ (Command::SubmitMailAll { .. } | Command::SubmitMailKeys { .. }) => {
-                let (scope, revision, action, except, chosen) = match bulk {
-                    Command::SubmitMailAll { scope, revision, action, except } => (scope, revision, action, except, None),
-                    Command::SubmitMailKeys { scope, revision, action, keys } => (scope, revision, action, vec![], Some(keys)),
+                let (scope, revision, action, except, mut chosen, seen) = match bulk {
+                    Command::SubmitMailAll { scope, revision, action, except } => (scope, revision, action, except, None, vec![]),
+                    Command::SubmitMailKeys { scope, revision, action, keys, seen } => (scope, revision, action, vec![], Some(keys), seen),
                     _ => return Err(Fault::Invalid),
                 };
                 self.space_ok()?;
-                if revision != self.store.version()? {
+                if !chosen.as_ref().is_some_and(|keys| all_seen(&seen, keys)) && revision != self.store.version()? {
                     return Err(Fault::Stale);
+                }
+                let left = self.store.came_since(&seen)?;
+                if let Some(keys) = chosen.as_mut().filter(|_| !left.is_empty()) {
+                    keys.retain(|k| !left.contains(k));
+                    if keys.is_empty() {
+                        return Err(came_meanwhile());
+                    }
                 }
                 let t_bulk = Instant::now();
                 let now = jiff::Timestamp::now().as_millisecond();
@@ -3145,7 +3231,7 @@ impl Worker {
                 for a in accounts {
                     let got = match &chosen {
                         None => self.store.action_targets_all(&scope, &action, &a),
-                        Some(ks) => ks.iter().filter(|k| k.account == a).map(|k| self.store.action_targets(&scope, &action, &a, &k.id).map(|ids| (k.id.clone(), ids))).filter(|r| r.as_ref().map_or(true, |(_, ids)| !ids.is_empty())).collect::<inbox_store::Result<Vec<_>>>(),
+                        Some(ks) => ks.iter().filter(|k| k.account == a).map(|k| self.store.targets_seen(&scope, &action, &a, &k.id, &seen).map(|ids| (k.id.clone(), ids.unwrap_or_default()))).filter(|r| r.as_ref().map_or(true, |(_, ids)| !ids.is_empty())).collect::<inbox_store::Result<Vec<_>>>(),
                     };
                     let timing = self.fixture && inbox_source::lab_var_os!("INBOX_TEST_TIMING").is_some();
                     if timing {
@@ -3203,13 +3289,18 @@ impl Worker {
                     self.schedule_mail(&a)?;
                 }
                 let Some(lead) = lead else {
+                    // (The others were so already: what there is to say is that these stay. Not of the first half of
+                    // a move on labels: the second one takes the others out, and says it.)
+                    if !left.is_empty() && !matches!(action, MailAction::Label { apply: true, .. }) {
+                        return Err(came_meanwhile());
+                    }
                     self.reply(id, Ok(Answer::NoChange));
                     return Ok(());
                 };
                 {
                     let accounts: Vec<String> = keys.iter().map(|k| k.account.clone()).collect::<BTreeSet<_>>().into_iter().collect();
                     self.changed(accounts, keys, true, true, true, false)?;
-                    Answer::Bulk { op: lead, conversations }
+                    Answer::Bulk { op: lead, conversations, left }
                 }
             }
             Command::UndoMail(op) if op >= inbox_store::pins::PIN_OP_BASE => {
@@ -3524,7 +3615,7 @@ impl Worker {
                 writes: false,
                 at: vec![],
             };
-            let result = async {
+            let result = caught("signIn", async {
                 if public {
                     config.at = network::public_addresses(&config.host, config.port).await?;
                 }
@@ -3567,7 +3658,7 @@ impl Worker {
                     None => None,
                 };
                 Ok((d, source.capabilities().join(" "), tested))
-            }
+            })
             .await;
             Done::Dial {
                 id,
@@ -3596,7 +3687,7 @@ impl Worker {
         let epoch = self.accounts.get(&a).ok_or(Fault::Invalid)?.epoch;
         let fixture = self.fixture;
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("signIn", async {
                 let cfg = Config {
                     at: network::mail_server(&c).await?,
                     name: c.name,
@@ -3618,7 +3709,7 @@ impl Worker {
                     Err(e) if !cfg.at.is_empty() => Err(e.into()),
                     Err(e) => Err(diagnose::explained(e.into(), &cfg.host, cfg.port).await),
                 }
-            }
+            })
             .await;
             Done::Password {
                 id,
@@ -3772,7 +3863,8 @@ impl Worker {
         self.meta.history.write().unwrap_or_else(|p| p.into_inner()).insert(a.to_owned(), Arc::downgrade(&progress));
         let handle = self.jobs.spawn(async move {
             let mut pages = 0;
-            let result = loop {
+            let result = caught("round", async {
+                loop {
               use s::download::Download;
               let (wait, recovering) = {
                   let c = cooldown.lock().unwrap_or_else(|p| p.into_inner());
@@ -3795,7 +3887,7 @@ impl Worker {
                 });
                 let deep = Lane::new(Priority::Backfill);
                 let fresh = Lane::new(Priority::Fresh);
-                let (mut src, folders, d, caps) = foreground.run(remote.clone().open(&dir, true)).await?;
+                let (mut src, folders, d, caps, mut loader_fault) = foreground.run(remote.clone().open(&dir, true)).await?;
                 if !gmail {
                     meta.folders_listed(&a1, &folders);
                 }
@@ -3816,7 +3908,9 @@ impl Worker {
                             let Fault::Provider(mut p) = Fault::from(e) else { return Err(Fault::Invalid) };
                             p.domain = "client at IMAP SELECT rights: unexpected response";
                             folder_problem = Some(p);
-                            src = foreground.run(remote.clone().open_source(&dir, true)).await?.0;
+                            let (fresh_src, _, _, fresh_fault) = foreground.run(remote.clone().open_source_tracked(&dir, true)).await?;
+                            src = fresh_src;
+                            loader_fault = fresh_fault;
                             None
                         }
                         Err(e) => return Err(e.into()),
@@ -3856,7 +3950,11 @@ impl Worker {
                     let walk = front_due || !source_gmail::front_settled(&main, &front, &live);
                     if let Some(mut progress) = source_gmail::front_start(&main, &front).filter(|_| walk) {
                         loop {
-                            let page = match fresh.run(src.pull(s::PullRequest { new_only: false, stream: FRONT_STREAM.into(), progress: progress.clone(), page_size: 256 })).await {
+                            let pulled = fresh.run(src.pull(s::PullRequest { new_only: false, stream: FRONT_STREAM.into(), progress: progress.clone(), page_size: 256 })).await;
+                            if pulled.is_err() && let Some(f) = loader_fault.take() {
+                                return Err(f);
+                            }
+                            let page = match pulled {
                                 // An answer that can't be read isn't a reason to hold the pass up.
                                 Err(e @ (s::SourceError::Protocol | s::SourceError::Limit | s::SourceError::InvalidCheckpoint)) => {
                                     crate::log::note("the newest mail's walk stopped", format!("{a1}: {e:?}"));
@@ -3879,7 +3977,11 @@ impl Worker {
                         && let Some(mut progress) = source_gmail::front_history(&main, &live)
                     {
                         loop {
-                            let page = match fresh.run(src.pull(s::PullRequest { new_only: false, stream: LIVE_STREAM.into(), progress: progress.clone(), page_size: 256 })).await {
+                            let pulled = fresh.run(src.pull(s::PullRequest { new_only: false, stream: LIVE_STREAM.into(), progress: progress.clone(), page_size: 256 })).await;
+                            if pulled.is_err() && let Some(f) = loader_fault.take() {
+                                return Err(f);
+                            }
+                            let page = match pulled {
                                 // Older than the provider keeps: followed from the walk on. (The
                                 // pass's own end lists the mailbox again for what came before.)
                                 Err(e @ (s::SourceError::Protocol | s::SourceError::Limit)) => {
@@ -3985,19 +4087,23 @@ impl Worker {
                                 },
                             }));
                         if gmail { pace.progress.stage("Gmail inventory", None); }
-                        let page = if background {
+                        let pulled = if background {
                             {
                                 let _wait = pace.progress.waiting(s::download::Wait::Budget);
                                 tokio::time::sleep(s::download::WINDOW_PAUSE).await;
                             }
                             let meter: Arc<dyn s::download::Download> = pace.clone();
-                            source_imap::INVENTORY_READ.scope(Some(meter.clone()), source_gmail::INVENTORY_READ.scope(meter, pull)).await?
+                            source_imap::INVENTORY_READ.scope(Some(meter.clone()), source_gmail::INVENTORY_READ.scope(meter, pull)).await
                         } else if gmail_imap {
                             // Even the first (and recent) Gmail IMAP pages transfer inventory;
                             // a large Inbox must not spend its daily cap on the foreground lane.
                             let meter: Arc<dyn s::download::Download> = pace.clone();
-                            source_imap::INVENTORY_READ.scope(Some(meter), pull).await?
-                        } else { pull.await? };
+                            source_imap::INVENTORY_READ.scope(Some(meter), pull).await
+                        } else { pull.await };
+                        let page = match pulled {
+                            Ok(page) => page,
+                            Err(e) => return Err(loader_fault.take().unwrap_or_else(|| Fault::from(e))),
+                        };
                         if let Some(oldest) = page.changes.iter().filter_map(|c| match c {
                             s::Change::Entry(e) => Some(e.date_ms), _ => None,
                         }).min() {
@@ -4097,7 +4203,9 @@ impl Worker {
               cooldown.lock().unwrap_or_else(|p| p.into_inner()).slow(f.retry_after());
               // Reopen from the last committed page (also required after BYE). The old session
               // has gone out of scope, so a retry never keeps two inventory connections open.
-            };
+            }
+            })
+            .await;
             Done::Sync {
                 a: a1,
                 epoch,
@@ -4439,7 +4547,7 @@ impl Worker {
         let Ok(google::Remote::Google(c, api)) = self.remote(a) else { return };
         let account = a.to_owned();
         let job = self.jobs.spawn(async move {
-            let result = Lane::new(Priority::Backfill)
+            let result = caught("files", Lane::new(Priority::Backfill)
                 .run(async {
                     let g = source_gmail::Gmail::new(api, c.id, Some(c.email), vec![]);
                     let (mut keys, mut page) = (vec![], None);
@@ -4452,8 +4560,8 @@ impl Worker {
                         }
                     }
                     Ok(keys)
-                })
-                .await;
+                }))
+            .await;
             Done::AttachScan { a: account, result }
         });
         self.scanning.insert(a.to_owned(), job);
@@ -4728,7 +4836,7 @@ impl Worker {
             false,
         )?;
         let handle = self.jobs.spawn(async move {
-            let result = lane
+            let result = caught("mail", lane
                 .run(async {
                     let mut candidates = candidates;
                     let mut metadata = None;
@@ -4839,8 +4947,8 @@ impl Worker {
                         let _ = cid;
                     }
                     Ok(Bodies::Parts(metadata, out, cut))
-                })
-                .await;
+                }))
+            .await;
             Done::Body {
                 id: serial,
                 key,
@@ -4885,10 +4993,13 @@ impl Worker {
         let epoch = self.accounts.get(&key.account).map_or(0, |w| w.epoch);
         let k2 = key.clone();
         self.jobs.spawn(async move {
-            let result = Lane::new(Priority::Interactive)
+            let result = caught("mail", async {
+                Lane::new(Priority::Interactive)
                 .run(source_gmail::Gmail::new(api, c.id, Some(c.email), vec![]).materialize_thread(&k2.id, 16 * 1024 * 1024))
                 .await
-                .map_err(Fault::from);
+                .map_err(Fault::from)
+            })
+            .await;
             Done::ThreadBodies { key: k2, epoch, result }
         });
         self.thread_bodies.insert(key.clone(), if id == 0 { vec![] } else { vec![(id, msg.to_owned())] });
@@ -4997,7 +5108,10 @@ impl Worker {
                 });
                 self.reply(id, r)
             }
-            Done::OpenCodeConnected { id, generation, typed, result } => self.open_connected(id, generation, typed, result),
+            Done::OpenCodeConnected { id, generation, typed, here, result } => self.open_connected(id, generation, typed, here, result),
+            Done::RepliesSuggested { id, reserved, model, usage, answer } => self.replies_suggested(id, reserved, &model, usage, answer),
+            Done::OpenCodeRead { generation, asked, results } => self.open_read(generation, asked, results),
+            Done::OpenCodeLooked { id, here } => self.open_looked(id, here),
             Done::Asked { id, asked, reply } => self.finish_asked(id, asked, reply),
             Done::Interpreted { id, text, query } => self.reply(id, Ok(Answer::Know(inbox_api::know::KnowAnswer::Interpreted { text, query, read: true }))),
             Done::ImapSnoozeFolder { a, epoch, result } => {
@@ -5018,6 +5132,7 @@ impl Worker {
             Done::Batch { a, epoch, result } => self.finish_batch(a, epoch, result),
             Done::LaunchChecked => {}
             Done::Scrubbed { ok } => self.finish_scrub(ok),
+            Done::Resort(r) => self.resort_addresses(r),
             Done::ImapBatch { a, epoch, result } => self.finish_imap_batch(a, epoch, result),
             Done::AuthFill { a, result } => {
                 let result = if self.fetches(&a) { result } else { Err(Fault::Stale) };

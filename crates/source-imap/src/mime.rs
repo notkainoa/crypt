@@ -250,6 +250,70 @@ pub fn header(
 ) -> Result<Vec<s::Change>> {
     let (uid, unread, starred) = flags(items).ok_or(Error::Protocol)?;
     let id = format!("{stream}:{generation}:{uid}");
+    s::html::decode_guarded(
+        || header_inner(authserv, account, stream, &id, unread, starred, items),
+        || {
+            let conv = format!("{id}:t");
+            let date = items
+                .iter()
+                .find_map(|x| match x {
+                    Item::InternalDate(t) => Some(t.as_ref().timestamp_millis()),
+                    _ => None,
+                })
+                .filter(|ms| (-62_135_596_800_000..=s::MAX_DATE_MS).contains(ms))
+                .unwrap_or(0);
+            Ok(vec![
+                s::Change::Conversation(s::Conversation {
+                    key: conv.clone(),
+                    title: "(no subject)".into(),
+                    last_ms: date,
+                    category: "People".into(),
+                    team: false,
+                }),
+                s::Change::Entry(s::Entry {
+                    size_estimate: items.iter().find_map(|v| match v {
+                        Item::Rfc822Size(n) => Some(*n),
+                        _ => None,
+                    }),
+                    key: id.clone(),
+                    conversation: conv,
+                    author: s::Actor { name: "Unknown".into(), endpoint: None },
+                    to: vec![],
+                    cc: vec![],
+                    date_ms: date,
+                    preview: s::html::UNREADABLE_TEXT.into(),
+                    unread,
+                    starred,
+                    collections: vec![stream.into()],
+                    parts: vec![s::Part {
+                        charset: Some("utf-8".into()),
+                        cid: None,
+                        key: "1:text/plain:8bit:utf-8".into(),
+                        media_type: "text/plain".into(),
+                        filename: None,
+                        bytes: 0,
+                        size_estimated: true,
+                        downloadable: true,
+                    }],
+                    quoted: None,
+                    invite: None,
+                }),
+                s::Change::Problem { entry: id.clone(), reason: "unreadableHeader".into() },
+            ])
+        },
+    )
+}
+
+fn header_inner(
+    authserv: Option<&str>,
+    account: &str,
+    stream: &str,
+    id: &str,
+    unread: bool,
+    starred: bool,
+    items: &[Item<'_>],
+) -> Result<Vec<s::Change>> {
+    let id = id.to_owned();
     let mut problem: Option<&'static str> = None;
     let raw: &[u8] = items
         .iter()
@@ -475,53 +539,29 @@ pub fn decode(part: &str, wire: &[u8]) -> Result<(Vec<u8>, String)> {
     if !matches!(*mime, "text/html" | "text/plain") || !token(encoding) || !token(charset) {
         return Err(Error::Protocol);
     }
-    let mut buf = format!(
-        "Content-Type: {mime}; charset={charset}\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n"
+    s::html::decode_guarded(
+        || {
+            let mut buf = format!(
+                "Content-Type: {mime}; charset={charset}\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n"
+            )
+            .into_bytes();
+            buf.extend_from_slice(wire);
+            let m = MessageParser::new().parse(&buf).ok_or(Error::Protocol)?;
+            let p = m.root_part();
+            // Text is read forgivingly: base64 with stray characters or lost padding, QP with a bad
+            // escape ("=ZZ" stays as written) decode as far as they go instead of failing the open.
+            // (Attachments stay strict: a damaged file is worse than a clear failure.)
+            let (raw, _problems) = p.decoded_checked();
+            let text = inbox_mail::html_body::decode(&raw, Some(charset));
+            let display = if *mime == "text/html" {
+                s::html::html_to_text_or_fallback(&text)
+            } else {
+                text
+            };
+            Ok((raw.into_owned(), display))
+        },
+        || Err(Error::Protocol),
     )
-    .into_bytes();
-    buf.extend_from_slice(wire);
-    let m = MessageParser::new().parse(&buf).ok_or(Error::Protocol)?;
-    let p = m.root_part();
-    // Text is read forgivingly: base64 with stray characters or lost padding, QP with a bad
-    // escape ("=ZZ" stays as written) decode as far as they go instead of failing the open.
-    // (Attachments stay strict: a damaged file is worse than a clear failure.)
-    let (raw, _problems) = p.decoded_checked();
-    let text = inbox_mail::html_body::decode(&raw, Some(charset));
-    let display = if *mime == "text/html" {
-        html_to_text(&text).map_err(|_| Error::Protocol)?
-    } else {
-        text
-    };
-    Ok((raw.into_owned(), display))
-}
-
-/// Convert HTML to plain text while clamping oversized table spans so html2text cannot overflow
-/// column totals on hostile `colspan` / `rowspan` attributes.
-fn html_to_text(html: &str) -> std::result::Result<String, html2text::Error> {
-    let cfg = html2text::config::plain();
-    let dom = cfg.parse_html(html.as_bytes())?;
-    let mut stack = vec![dom.document.clone()];
-    while let Some(node) = stack.pop() {
-        if let html2text::Element { ref attrs, .. } = node.data {
-            for attr in attrs.borrow_mut().iter_mut() {
-                if &attr.name.local == "colspan" {
-                    if let Ok(n) = attr.value.parse::<usize>()
-                        && n > 1000
-                    {
-                        attr.value = "1000".into();
-                    }
-                } else if &attr.name.local == "rowspan"
-                    && let Ok(n) = attr.value.parse::<usize>()
-                    && n > 65_534
-                {
-                    attr.value = "65534".into();
-                }
-            }
-        }
-        stack.extend(node.children.borrow().iter().cloned());
-    }
-    let tree = cfg.dom_to_render_tree(&dom)?;
-    cfg.render_to_string(tree, 100)
 }
 
 /// Decode only complete transfer units. A prefix has no authority to satisfy full hydration.
@@ -535,89 +575,93 @@ pub(super) fn prefix_text(part: &str, wire: &[u8], cut: bool) -> Result<String> 
     let [_, mime, encoding, charset] = fields.as_slice() else {
         return Err(Error::Unsupported);
     };
-    let mut raw = match encoding.to_ascii_lowercase().as_str() {
-        "base64" => {
-            use base64::Engine;
-            // Only the alphabet counts (stray characters and padding dropped, as the reader
-            // does); a lone last character can't be a byte.
-            let mut b: Vec<u8> = wire
-                .iter()
-                .copied()
-                .take_while(|v| *v != b'=')
-                .filter(|v| v.is_ascii_alphanumeric() || matches!(v, b'+' | b'/'))
-                .collect();
-            if cut {
-                b.truncate(b.len() / 4 * 4);
-            } else if b.len() % 4 == 1 {
-                b.pop();
-            }
-            base64::engine::general_purpose::STANDARD_NO_PAD
-                .decode(b)
-                .map_err(|_| Error::Protocol)?
-        }
-        "quoted-printable" => {
-            let mut out = Vec::new();
-            let mut i = 0;
-            while i < wire.len() {
-                if wire[i] != b'=' {
-                    out.push(wire[i]);
-                    i += 1;
-                    continue;
-                }
-                let tail = &wire[i + 1..];
-                // A soft break with spaces left before its line end ("= \r\n").
-                let blanks = tail.iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
-                if blanks > 0 && (tail[blanks..].starts_with(b"\r\n") || tail[blanks..].starts_with(b"\n")) {
-                    i += 1 + blanks;
-                    continue;
-                }
-                if tail.starts_with(b"\r\n") {
-                    i += 3;
-                    continue;
-                }
-                if tail.starts_with(b"\n") {
-                    i += 2;
-                    continue;
-                }
-                if cut && tail.len() < 2 {
-                    break;
-                }
-                // A bad escape ("=ZZ", or "=" at the end) is kept as written (RFC 2045 6.7).
-                match tail.get(..2).and_then(|p| std::str::from_utf8(p).ok()).and_then(|s| u8::from_str_radix(s, 16).ok()) {
-                    Some(h) => {
-                        out.push(h);
-                        i += 3;
+    s::html::decode_guarded(
+        || {
+            let mut raw = match encoding.to_ascii_lowercase().as_str() {
+                "base64" => {
+                    use base64::Engine;
+                    // Only the alphabet counts (stray characters and padding dropped, as the reader
+                    // does); a lone last character can't be a byte.
+                    let mut b: Vec<u8> = wire
+                        .iter()
+                        .copied()
+                        .take_while(|v| *v != b'=')
+                        .filter(|v| v.is_ascii_alphanumeric() || matches!(v, b'+' | b'/'))
+                        .collect();
+                    if cut {
+                        b.truncate(b.len() / 4 * 4);
+                    } else if b.len() % 4 == 1 {
+                        b.pop();
                     }
-                    None => {
-                        out.push(b'=');
-                        i += 1;
+                    base64::engine::general_purpose::STANDARD_NO_PAD
+                        .decode(b)
+                        .map_err(|_| Error::Protocol)?
+                }
+                "quoted-printable" => {
+                    let mut out = Vec::new();
+                    let mut i = 0;
+                    while i < wire.len() {
+                        if wire[i] != b'=' {
+                            out.push(wire[i]);
+                            i += 1;
+                            continue;
+                        }
+                        let tail = &wire[i + 1..];
+                        // A soft break with spaces left before its line end ("= \r\n").
+                        let blanks = tail.iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
+                        if blanks > 0 && (tail[blanks..].starts_with(b"\r\n") || tail[blanks..].starts_with(b"\n")) {
+                            i += 1 + blanks;
+                            continue;
+                        }
+                        if tail.starts_with(b"\r\n") {
+                            i += 3;
+                            continue;
+                        }
+                        if tail.starts_with(b"\n") {
+                            i += 2;
+                            continue;
+                        }
+                        if cut && tail.len() < 2 {
+                            break;
+                        }
+                        // A bad escape ("=ZZ", or "=" at the end) is kept as written (RFC 2045 6.7).
+                        match tail.get(..2).and_then(|p| std::str::from_utf8(p).ok()).and_then(|s| u8::from_str_radix(s, 16).ok()) {
+                            Some(h) => {
+                                out.push(h);
+                                i += 3;
+                            }
+                            None => {
+                                out.push(b'=');
+                                i += 1;
+                            }
+                        }
+                    }
+                    out
+                }
+                "7bit" | "8bit" | "binary" => wire.to_vec(),
+                _ => return Err(Error::Unsupported),
+            };
+            let charset = charset.to_ascii_lowercase();
+            match charset.as_str() {
+                "utf-8" | "utf8" => {
+                    if let Err(e) = std::str::from_utf8(&raw) {
+                        if cut && e.error_len().is_none() {
+                            raw.truncate(e.valid_up_to());
+                        } else {
+                            return Err(Error::Protocol);
+                        }
                     }
                 }
-            }
-            out
-        }
-        "7bit" | "8bit" | "binary" => wire.to_vec(),
-        _ => return Err(Error::Unsupported),
-    };
-    let charset = charset.to_ascii_lowercase();
-    match charset.as_str() {
-        "utf-8" | "utf8" => {
-            if let Err(e) = std::str::from_utf8(&raw) {
-                if cut && e.error_len().is_none() {
-                    raw.truncate(e.valid_up_to());
-                } else {
+                "us-ascii" | "ascii" if !raw.is_ascii() => {
                     return Err(Error::Protocol);
                 }
+                _ => (), // Decode declared legacy encodings or use the same bounded fallback as the reader.
             }
-        }
-        "us-ascii" | "ascii"
-            if !raw.is_ascii() => {
-                return Err(Error::Protocol);
-            }
-        _ => (), // Decode declared legacy encodings or use the same bounded fallback as the reader.
-    }
-    let (_, text) = decode(&format!("1:{mime}:binary:{charset}"), &raw)?;
-    Ok(text)
+            let (_, text) = decode(&format!("1:{mime}:binary:{charset}"), &raw)?;
+            Ok(text)
+        },
+        || Ok(s::html::UNREADABLE_TEXT.to_owned()),
+    )
 }
 /// A preview: the first 48 words of a part's start, at most 220 characters.
 pub(super) fn prefix_cut(part: &str, wire: &[u8], cut: bool) -> Result<String> {

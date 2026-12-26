@@ -121,6 +121,10 @@ pub struct PreExtracted {
     pub otp_code: Option<String>,
     /// It asks for a device code (`signin::asks_for_device_code`): nothing in it is offered to copy as one.
     pub device_code: bool,
+    /// Not all of its words are here (`read::is_whole`): a code in it may be half of one.
+    pub start_only: bool,
+    /// And there is one: the mail is about a code, which is offered once the rest is here.
+    pub code_to_come: bool,
     /// Package tracking references.
     pub tracking: Vec<TrackingRef>,
     /// Flight numbers / booking locator references.
@@ -135,6 +139,19 @@ pub struct PreExtracted {
     pub sender_domain: Option<String>,
     /// Prompt-injection detector hits across visible, hidden, subject, and link labels.
     pub injection_signals: Vec<&'static str>,
+}
+
+impl PreExtracted {
+    /// Whether nothing in it may be offered to copy as a code.
+    pub fn no_code(&self) -> bool {
+        self.device_code || self.start_only
+    }
+    /// The same of a fact with a label: in a mail that isn't read whole an order's number is still one to
+    /// copy, and only a code may be half of one.
+    pub fn no_code_in(&self, label: &str) -> bool {
+        let label = label.to_lowercase();
+        self.device_code || self.start_only && (self.code_to_come || ["code", "otp", "pin", "password"].iter().any(|w| label.contains(w)))
+    }
 }
 
 /// Run the full deterministic O(n) pre-extraction pass over one email.
@@ -255,6 +272,8 @@ pub fn preextract(input: &PreExtractInput<'_>) -> PreExtracted {
         hush: crate::ai::glance::Hush::default(),
         otp_code,
         device_code,
+        start_only: false,
+        code_to_come: false,
         tracking,
         flight_refs,
         links,

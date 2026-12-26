@@ -1351,8 +1351,8 @@ pub struct ReaderActionContext<'a> {
     pub trust_tier: u8,
     /// `nothing_to_pay` of the mail.
     pub nothing_to_pay: bool,
-    /// `PreExtracted::device_code` of the mail.
-    pub device_code: bool,
+    /// `PreExtracted::no_code` of the mail.
+    pub no_code: bool,
 }
 
 /// Whether paying is offered nowhere on this mail, whoever suggests it, the rules or the AI: its bill
@@ -1413,7 +1413,7 @@ pub fn sanitize_reader_actions(
         if act.kind == ActionKind::PayInvoice && (ctx.trust_tier <= 1 || ctx.nothing_to_pay) {
             continue;
         }
-        if act.kind == ActionKind::CopyCode && ctx.device_code {
+        if act.kind == ActionKind::CopyCode && ctx.no_code {
             continue;
         }
         if is_reply_like_action(&act) {
@@ -1539,7 +1539,7 @@ pub fn sanitize_row_actions(
             return false;
         }
         match a.kind {
-            ActionKind::CopyCode if pre.device_code => false,
+            ActionKind::CopyCode if pre.no_code() => false,
             ActionKind::CopyCode => {
                 let fresh = inbox_core::signin::fresh(message_date_ms, None, now_ms);
                 pre.trust_tier >= 2
@@ -1972,7 +1972,7 @@ mod tests {
                 prompt_injection: false,
                 trust_tier: 3,
                 nothing_to_pay: false,
-                device_code: false,
+                no_code: false,
             };
             let cleaned = sanitize_reader_actions(
                 vec![draft.clone(), reply_all.clone(), follow.clone(), unsub.clone(), generic_view.clone()],
@@ -2007,7 +2007,7 @@ mod tests {
             prompt_injection: false,
             trust_tier: 3,
             nothing_to_pay: false,
-            device_code: false,
+            no_code: false,
         };
         let single_acts = sanitize_reader_actions(
             vec![draft.clone(), reply_all.clone(), generic_view.clone()],

@@ -122,7 +122,7 @@ impl Worker {
                 draft: p.draft,
             };
             self.jobs.spawn(async move {
-                let result = tokio::time::timeout(PATIENCE, peers.relay(&to, send))
+                let result = tokio::time::timeout(PATIENCE, caught_or("server", peers.relay(&to, send), || Err(PeerError::Unreachable)))
                     .await
                     .unwrap_or(Err(PeerError::Unreachable));
                 Done::Mesh(roles::Came::Relay(Came { op, result }))

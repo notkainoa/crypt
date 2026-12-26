@@ -11,7 +11,7 @@ impl Worker {
         Ok(self.store.catalog()?.boxes.into_iter().find(|b| b.account == a && b.name == SNOOZE_LABEL).map(|b| b.id))
     }
     /// Snooze: out of the inbox (moved to the app's label, made first if missing) until `until_ms`.
-    pub(super) fn snooze(&mut self, id: u64, key: Key, until_ms: i64) -> Result<()> {
+    pub(super) fn snooze(&mut self, id: u64, key: Key, until_ms: i64, seen: Vec<inbox_api::Shown>) -> Result<()> {
         self.space_ok()?;
         self.require_mail_writes(&key.account)?;
         if until_ms <= submission::now() {
@@ -23,7 +23,7 @@ impl Worker {
         if let Some(label) = &label
             && (!imap_writes || self.store.write_rights(a)?.folders.contains(label))
         {
-            let r = self.snooze_now(&key, until_ms, label);
+            let r = self.snooze_now(&key, until_ms, label, &seen);
             self.reply(id, r);
             return Ok(());
         }
@@ -36,7 +36,7 @@ impl Worker {
                 return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "snoozeFolderMissing")));
             }
         }
-        self.snooze_waiting.entry(a.clone()).or_default().push((id, key, until_ms));
+        self.snooze_waiting.entry(a.clone()).or_default().push((id, key, until_ms, seen));
         Ok(())
     }
     fn prepare_imap_snooze(&mut self, a: &str, create: bool) -> Result<()> {
@@ -45,7 +45,7 @@ impl Worker {
         let a = a.to_owned();
         let dir = self.dir.clone();
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("folders", async {
                 let mut src = connect(c, dir, fixture, vec![], false).await?;
                 let catalog = if create {
                     src.ensure_snooze_folder().await?;
@@ -55,12 +55,16 @@ impl Worker {
                 };
                 // SELECT learns the actual rights, including folders added after setup.
                 Ok((catalog, src.writable_folders().await?))
-            }.await;
+            })
+            .await;
             Done::ImapSnoozeFolder { a, epoch, result }
         });
         Ok(())
     }
-    fn snooze_now(&mut self, key: &Key, until_ms: i64, label: &str) -> Result<Answer> {
+    fn snooze_now(&mut self, key: &Key, until_ms: i64, label: &str, seen: &[inbox_api::Shown]) -> Result<Answer> {
+        if !self.store.came_since(seen)?.is_empty() {
+            return Err(super::came_meanwhile());
+        }
         let ids = self.store.scoped_targets("@inboxes", &key.account, &key.id)?;
         if ids.is_empty() {
             return Err(Fault::Stale);
@@ -137,9 +141,9 @@ impl Worker {
     /// The snooze label was made (or making it failed): the snoozes waiting on it.
     pub(super) fn snooze_label_made(&mut self, a: &str, result: &Result<Answer>) {
         let waiting = self.snooze_waiting.remove(a).unwrap_or_default();
-        for (id, key, until) in waiting {
+        for (id, key, until, seen) in waiting {
             let r = match (result, self.snooze_label(a)) {
-                (Ok(_), Ok(Some(label))) => self.snooze_now(&key, until, &label),
+                (Ok(_), Ok(Some(label))) => self.snooze_now(&key, until, &label, &seen),
                 (Err(f), _) => Err(*f),
                 _ => Err(Fault::Stale),
             };
@@ -864,11 +868,11 @@ mod wishlist_tests {
         let shop = before.rows.iter().find_map(|r| if let Row::Sender(s) = r { (s.name == "Loud Shop").then(|| s.keys()) } else { None }).expect("the shop's row");
         assert_eq!(shop.len(), 88);
         // Asked of a list that has changed since, nothing is done: it is asked again, of the same ones.
-        let old = Command::Act { target: inbox_api::Target::Threads(shop.clone()), view: query(None), revision: before.revision - 1, edit: inbox_api::Edit::Archive };
+        let old = Command::Act { target: inbox_api::Target::Threads(shop.clone()), view: query(None), revision: before.revision - 1, edit: inbox_api::Edit::Archive, seen: vec![] };
         assert!(matches!(ask(&mut engine, old), Err(inbox_api::Fault::Stale)));
         // Its newest came as the key was pressed: only what the row stood for then is done.
         let (late, seen) = shop.split_first().map(|(l, s)| (l.clone(), s.to_vec())).expect("88 of them");
-        let act = Command::Act { target: inbox_api::Target::Threads(seen), view: query(None), revision: before.revision, edit: inbox_api::Edit::Archive };
+        let act = Command::Act { target: inbox_api::Target::Threads(seen), view: query(None), revision: before.revision, edit: inbox_api::Edit::Archive, seen: vec![] };
         let op = match ask(&mut engine, act) {
             Ok(Answer::Action(op)) => op,
             other => panic!("expected Action, got {other:?}"),
@@ -885,7 +889,7 @@ mod wishlist_tests {
             other => panic!("expected View, got {other:?}"),
         };
         assert!(before.rows.iter().any(|r| matches!(r, Row::Sender(s) if s.keys() == shop)), "exactly those are back");
-        let act = Command::Act { target: inbox_api::Target::Threads(shop), view: query(None), revision: before.revision, edit: inbox_api::Edit::Archive };
+        let act = Command::Act { target: inbox_api::Target::Threads(shop), view: query(None), revision: before.revision, edit: inbox_api::Edit::Archive, seen: vec![] };
         let op = match ask(&mut engine, act) {
             Ok(Answer::Action(op)) => op,
             other => panic!("expected Action, got {other:?}"),
@@ -917,6 +921,20 @@ mod wishlist_tests {
             Ok(Answer::View(v)) => v,
             other => panic!("expected View, got {other:?}"),
         };
+        // A reply came to one of two since the person looked: that one stays, and so it does alone.
+        let unread: Vec<&inbox_api::Summary> = flat.iter().filter_map(|r| if let Row::Thread(t) = r { t.facts.unread.then_some(t) } else { None }).take(2).collect();
+        let saw = |t: &inbox_api::Summary, less: usize| inbox_api::Shown { key: t.key.clone(), messages: Some(t.facts.messages - less), date_ms: t.facts.date - less as i64, stays: false };
+        let mut done = |of: Vec<(&inbox_api::Summary, usize)>| {
+            let revision = match ask(&mut engine, Command::View(query(None))) {
+                Ok(Answer::View(v)) => v.revision,
+                other => panic!("expected View, got {other:?}"),
+            };
+            let target = inbox_api::Target::Threads(of.iter().map(|(t, _)| t.key.clone()).collect());
+            ask(&mut engine, Command::Act { target, view: query(None), revision, edit: inbox_api::Edit::Archive, seen: of.iter().map(|(t, less)| saw(t, *less)).collect() })
+        };
+        assert!(matches!(done(vec![(unread[0], 1), (unread[1], 0)]), Ok(Answer::Bulk { conversations: 1, left, .. }) if left == [unread[0].key.clone()]));
+        assert!(matches!(done(vec![(unread[0], 1)]), Err(inbox_api::Fault::Provider(p)) if p.reason == "cameMeanwhile"));
+        assert!(matches!(done(vec![(unread[0], 0)]), Ok(Answer::Action(_))), "seen as it is, it goes");
         assert!(!needs.rows.iter().any(|r| matches!(r, Row::Sender(_))));
         assert_eq!(needs.rows.iter().filter(|r| matches!(r, Row::Thread(t) if t.key.id.starts_with("moved"))).count(), 3, "each its own row, moved there by hand");
     }
@@ -1383,6 +1401,178 @@ mod wishlist_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A preview can end in the middle of a code, and a mail's HTML can say another one than its text. So
+    /// neither the row, the open mail, the notification nor the sorting offers one until all of it is here.
+    #[test]
+    fn a_code_waits_until_all_of_the_mail_is_here() {
+        let tmp = TempProfile::new("code-half");
+        let now = LocalClock::now().now_ms;
+        let filler = "We take care of your account. ".repeat(5);
+        let text = format!("{filler}Your login code is 482913.");
+        let html = format!("<p>{text}</p>");
+        let preview = &text.clone()[..text.len() - 3];
+        let start = text.clone();
+        let part = |key: &str, media_type: &str, bytes: usize| inbox_source::Part { charset: Some("utf-8".into()), cid: None, key: key.into(), media_type: media_type.into(), filename: None, bytes: bytes as u64, size_estimated: false, downloadable: true };
+        let mut store = seed_demo(&tmp.0);
+        register_demo(&mut store);
+        store.arrivals_from("demo", now - 3_600_000).expect("caught up");
+        let mut mail = make_entry("demo", "c_code", "e_code", "Harbor", "login@harbor.example", "me@demo.test", "Your login code", preview, now - 60_000, "Notifications");
+        for change in &mut mail {
+            if let inbox_source::Change::Entry(e) = change {
+                e.parts = vec![part("1", "text/plain", text.len()), part("2", "text/html", html.len())];
+            }
+        }
+        arrive(&mut store, mail);
+        let headers = inbox_source::MailHeaders { unsubscribe: None, unsubscribe_post: false, bcc: vec![], delivery_addresses: Default::default(), mid: String::new(), refs: vec![], reply_to: vec![], subject: "Your login code".into(), signals: Default::default(), authenticated: Some("harbor.example".into()) };
+        store.refresh_headers("demo", "e_code", &headers).expect("headers");
+        // The row's, the open mail's, the notification's, the sorting's
+        // button; and whether that knows it's about a code.
+        let codes = |store: &Store| {
+            let row = crate::read::newest_signin(store, "demo", "c_code", "Your login code", preview, now - 60_000).expect("read").and_then(|f| f.code_to_copy);
+            let new = crate::read::new_mail(store, 0, 10).expect("new mail").items.remove(0);
+            let told = new.code_to_copy;
+            let open = crate::read::reader(store, 1, &Default::default(), Key::new("demo", "c_code"), None).expect("read").messages.remove(0).code_to_copy;
+            let snap = crate::ai::heuristic::snapshot_thread(store, "demo", "c_code").expect("read").expect("there");
+            let sorted = crate::ai::heuristic::classify(&snap, now).record;
+            let button = sorted.row_actions.iter().chain(&sorted.reader_actions).find_map(|a| a.code.clone());
+            (row, open, told, button, sorted.why)
+        };
+        let why = "Sign-in verification code";
+        let none = (None, None, None, None, Some(why.to_owned()));
+        assert_eq!(codes(&store), none, "only the preview is here");
+        store.cache_message_parts("demo", "e_code", None, vec![("1".into(), text.clone().into_bytes(), Some(text.clone()))], None, false).expect("its text");
+        assert_eq!(codes(&store), none, "its HTML isn't here");
+        store.cache_message_parts("demo", "e_code", None, vec![("2".into(), html.into_bytes(), Some(text))], None, false).expect("its HTML");
+        let whole = || Some("482913".to_owned());
+        assert_eq!(codes(&store), (whole(), whole(), whole(), whole(), Some(why.to_owned())));
+        // Only its beginning, for being too large.
+        store.cache_message_parts_cut("demo", "e_code", None, vec![("1".into(), start.clone().into_bytes(), Some(start))], None, false, &["1".into()]).expect("cut");
+        assert_eq!(codes(&store), none, "a part of it was cut");
+    }
+
+    /// A mail's text of one part, all of it here, or not yet (None).
+    fn arrive_with(store: &mut Store, conv: &str, entry: &str, subject: &str, preview: &str, text: Option<&str>, date_ms: i64) {
+        arrive(store, make_html_entry("demo", conv, entry, "Harbor", "login@harbor.example", "me@demo.test", subject, preview, 7, date_ms, "Notifications", true, false));
+        if let Some(text) = text {
+            store.cache_message_parts("demo", entry, None, vec![("1".into(), b"<p></p>".to_vec(), Some(text.into()))], None, false).expect("its text");
+        }
+    }
+
+    /// The notification's code is the one the row has, and each mail's own where a conversation has two. Old
+    /// mail isn't read for one, and a number below the preview is none: it can be anything.
+    #[test]
+    fn a_notification_reads_what_the_row_reads() {
+        let tmp = TempProfile::new("code-told");
+        let now = LocalClock::now().now_ms;
+        let mut store = seed_demo(&tmp.0);
+        register_demo(&mut store);
+        store.arrivals_from("demo", now - 86_400_000).expect("caught up");
+        let hello = "Hello, and thank you for being with Harbor. ".repeat(6);
+        let below = format!("{hello}\n\nYour verification code is 482913.");
+        arrive_with(&mut store, "c_below", "e_below", "Sign in to Harbor", &hello, Some(&below), now - 60_000);
+        arrive_with(&mut store, "c_old", "e_old", "Your login code", "Your login code is 111111.", Some("Your login code is 111111."), now - 7_200_000);
+        let device = format!("{hello}\n\nOn your device, enter W3K9-QT2F.");
+        arrive_with(&mut store, "c_device", "e_device", "Your sign-in code", &hello, Some(&device), now - 60_000);
+        arrive_with(&mut store, "c_two", "e_one", "Your login code", "Your login code is 333333.", Some("Your login code is 333333."), now - 120_000);
+        arrive_with(&mut store, "c_two", "e_two", "Your login code", "Your login code is 444444.", None, now - 60_000);
+        let told = |store: &Store, entry: &str| {
+            let a = crate::read::new_mail(store, 0, 20).expect("new mail").items.into_iter().find(|a| a.message == entry).unwrap_or_else(|| panic!("{entry} is new"));
+            a.code_to_copy
+        };
+        let row = |store: &Store, conv: &str, subject: &str, preview: &str| crate::read::newest_signin(store, "demo", conv, subject, preview, now - 60_000).expect("read").and_then(|f| f.code_to_copy);
+        assert_eq!(told(&store, "e_below"), None, "below the preview");
+        for (n, (subject, preview, text)) in [
+            ("[harbor/app] Login page: split the code", "Nadia asked for your review.", "I moved the code for the redirect into its own file; it now starts on line 1482."),
+            ("News from Harbor", "Log in to see your statement.", "For your file at the front desk the code is 77120."),
+        ].into_iter().enumerate() {
+            let (conv, entry) = (format!("c_far{n}"), format!("e_far{n}"));
+            assert!(crate::ai::glance::code_to_copy(subject, &format!("{preview}\n\n{text}"), None).is_some(), "the whole text gives one, or this tests nothing: {subject}");
+            arrive_with(&mut store, &conv, &entry, subject, preview, Some(&format!("{preview}\n\n{text}")), now - 60_000);
+            assert_eq!((told(&store, &entry), row(&store, &conv, subject, preview)), (None, None), "{subject}");
+        }
+        assert_eq!(told(&store, "e_old"), None, "two hours old");
+        assert_eq!(told(&store, "e_device"), None, "read, and it has none to offer");
+        assert_eq!((told(&store, "e_one"), told(&store, "e_two")), (Some("333333".into()), None));
+        assert_eq!(row(&store, "c_two", "Your login code", "Your login code is 444444."), None, "not the last mail's");
+        store.cache_message_parts("demo", "e_two", None, vec![("1".into(), b"<p></p>".to_vec(), Some("Your login code is 444444.".into()))], None, false).expect("its text");
+        assert_eq!((told(&store, "e_two"), row(&store, "c_two", "Your login code", "Your login code is 444444.")), (Some("444444".into()), Some("444444".into())));
+    }
+
+    /// The open mail offers the code its row has, where only the title says that it's one, or the HTML; and
+    /// neither does where all of it has two.
+    #[test]
+    fn an_open_mail_offers_what_its_row_does() {
+        let tmp = TempProfile::new("code-open");
+        let now = LocalClock::now().now_ms;
+        let mut store = seed_demo(&tmp.0);
+        register_demo(&mut store);
+        let two = format!("Your login code is 482913. It expires in 10 minutes.\n\n{}\n\nIf you contact us, give this support code: 77120.", "We take care of your account. ".repeat(20));
+        for (n, (subject, text, code)) in [
+            ("482913 is your Harbor login code", "Enter it to finish signing in. It expires in 10 minutes.", Some("482913")),
+            ("Your Harbor verification code: 482913", "Enter 482913 to continue. Expires in 10 minutes.", Some("482913")),
+            ("Your Harbor login code", two.as_str(), None),
+        ].into_iter().enumerate() {
+            let (conv, entry) = (format!("c_open{n}"), format!("e_open{n}"));
+            let preview = &text[..text.len().min(50)];
+            arrive_with(&mut store, &conv, &entry, subject, preview, Some(text), now - 60_000);
+            let row = crate::read::newest_signin(&store, "demo", &conv, subject, preview, now - 60_000).expect("read").and_then(|f| f.code_to_copy);
+            let open = crate::read::reader(&store, 1, &Default::default(), Key::new("demo", &conv), None).expect("read").messages.remove(0).code_to_copy;
+            assert_eq!((row.as_deref(), open.as_deref()), (code, code), "{subject}");
+        }
+        // Its plain part is there and empty.
+        let html = "<p>Your verification code is 482913.</p>";
+        arrive(&mut store, make_html_entry("demo", "c_html", "e_html", "Harbor", "login@harbor.example", "me@demo.test", "Sign in to Harbor", "Hello", html.len(), now - 60_000, "Notifications", true, false));
+        store.cache_message_parts("demo", "e_html", None, vec![("1".into(), html.as_bytes().to_vec(), Some(" ".into()))], None, false).expect("its HTML");
+        let open = crate::read::reader(&store, 1, &Default::default(), Key::new("demo", "c_html"), None).expect("read").messages.remove(0).code_to_copy;
+        assert_eq!(open.as_deref(), Some("482913"));
+    }
+
+    /// Its lines are the preview's one line: every one of these had its Copy from there, and keeps it.
+    #[test]
+    fn a_code_on_a_line_of_its_own_keeps_its_copy() {
+        let tmp = TempProfile::new("code-lines");
+        let now = LocalClock::now().now_ms;
+        let mut store = seed_demo(&tmp.0);
+        register_demo(&mut store);
+        store.arrivals_from("demo", now - 3_600_000).expect("caught up");
+        for (n, (subject, text, code)) in [
+            ("Ihr Bestätigungscode für Harbor", "Hallo,\n\nIhr Bestätigungscode zum Anmelden lautet:\n\n482913\n\nDer Code ist 10 Minuten gültig.", Some("482913")),
+            ("Your Harbor login code", "Your login code is 738\u{a0}291. Valid for 10 minutes.", Some("738291")),
+            ("Your Harbor sign-in code", "Sign in to Harbor\n\n731948\n\nEnter this code in your open browser tab within 10 minutes.", Some("731948")),
+            ("Verify your Harbor sign-in", "Hello David,\n\nYour single-use verification code is:\n\n847 305\n\nEnter this code in your browser. It expires in 10 minutes.", Some("847305")),
+            // Whole in the preview: a longer number that begins the same is another's.
+            ("Your Harbor login code", "482913 is your Harbor login code. It expires in 10 minutes. Our support team is there for you day and night, and all of us wish you a good time with Harbor, wherever you are, today and tomorrow and every day.\n\nSupport code: 4829-1300", None),
+            // Two lines' numbers never grow into one: the preview's own line has them so.
+            ("Your Harbor login code", "Your verification code is:\n\nEnter 4829\n2026 Harbor Inc.", None),
+            // Two of them further down.
+            ("Your Harbor login code", "Your login code is 482913. It expires in 10 minutes. Our support team is there for you day and night, and all of us wish you a good time with Harbor, wherever you are, today and tomorrow and every day.\n\nWrite to us with the code 77120.", None),
+        ].into_iter().enumerate() {
+            let (conv, entry) = (format!("c_line{n}"), format!("e_line{n}"));
+            let preview = inbox_store::text::preview(text, 200);
+            arrive_with(&mut store, &conv, &entry, subject, &preview, Some(text), now - 60_000);
+            assert!(crate::ai::glance::code(subject, &preview).is_some(), "the preview has one: {subject}");
+            let row = crate::read::newest_signin(&store, "demo", &conv, subject, &preview, now - 60_000).expect("read").and_then(|f| f.code_to_copy);
+            let told = crate::read::new_mail(&store, 0, 20).expect("new mail").items.into_iter().find(|a| a.message == entry).expect("it's new");
+            assert_eq!(row.as_deref(), code, "{text}");
+            assert_eq!(told.code_to_copy.as_deref(), code, "{text}");
+        }
+    }
+
+    /// Only so many bytes of a text are read, and in a long mail that end can fall inside the number.
+    #[test]
+    fn a_code_at_the_end_of_what_is_read_is_none() {
+        let tmp = TempProfile::new("code-long");
+        let now = LocalClock::now().now_ms;
+        let mut store = seed_demo(&tmp.0);
+        register_demo(&mut store);
+        let text = format!("{}.\n\nYour login code is 482913.", "ж".repeat(32_755));
+        assert_eq!(text.find("2913").map(|at| at + 2), Some(64 * 1024), "four of its digits are read, or this tests nothing");
+        // A preview that has it all the same, as another part's can.
+        let preview = "Your login code is 4829";
+        arrive_with(&mut store, "c_long", "e_long", "Your login code", preview, Some(&text), now - 60_000);
+        assert_eq!(crate::read::newest_signin(&store, "demo", "c_long", "Your login code", preview, now - 60_000).expect("read").and_then(|f| f.code_to_copy), None);
     }
 
     /// The list shows an email's first words; the engine has read the rest.

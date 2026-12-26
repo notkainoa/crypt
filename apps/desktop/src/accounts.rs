@@ -269,6 +269,8 @@ pub enum Field {
     /// A Google client's ID and secret.
     ClientId,
     ClientSecret,
+    /// Another address of an account's, typed on its page in Settings.
+    OwnAddress,
 }
 
 pub struct Form {
@@ -312,6 +314,8 @@ pub struct Form {
     /// A client of the person's own: its ID and its secret (a secure field).
     pub client_id: TextEdit,
     pub client_secret: TextEdit,
+    /// One more address of an account's, as typed on its page.
+    pub own_address: TextEdit,
     /// The client this sign-in uses (its ID).
     pub client: Option<String>,
     /// The provider's page for making an app password was opened from this step.
@@ -446,6 +450,7 @@ impl Default for Form {
             request: None,
             client_id: TextEdit::new(""),
             client_secret: TextEdit::new("").secure(),
+            own_address: TextEdit::new(""),
             client: None,
             app_page_opened: false,
             ways_open: false,
@@ -469,6 +474,7 @@ impl Form {
             Field::Address => &mut self.address,
             Field::ClientId => &mut self.client_id,
             Field::ClientSecret => &mut self.client_secret,
+            Field::OwnAddress => &mut self.own_address,
             Field::Server => &mut self.server,
             Field::Port => &mut self.port,
             Field::Username => &mut self.username,
@@ -499,7 +505,7 @@ impl Form {
             Field::OutServer => self.out_server_set = !self.out_server.text.trim().is_empty(),
             Field::OutPort => self.out_port_set = self.out_port.text != self.out_security.out_port().to_string(),
             // A sign-in in progress keeps its state while the address is pasted.
-            Field::Redirect => return,
+            Field::Redirect | Field::OwnAddress => return,
             // The download Google offers, pasted whole into either field: both filled.
             Field::ClientId | Field::ClientSecret => {
                 let pasted = if field == Field::ClientId { self.client_id.text.clone() } else { self.client_secret.text.clone() };
@@ -934,6 +940,15 @@ fn source_is_loopback(host: &str) -> bool {
 /// What the person asked of an account or the form.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
+    /// An IMAP account's page: which addresses are the person's (with the name each writes under),
+    /// and which aren't, or no longer. One answer for all of them.
+    AnswerAddresses { account: String, yes: Vec<inbox_api::mail::OwnAddress>, no: Vec<String> },
+    /// A suggestion picked, or let go, before they're added together.
+    PickAddress(String),
+    /// The field for one that isn't suggested: shown, kept (Enter), left (Escape).
+    TypeAddress,
+    KeepAddress(String),
+    CancelAddress,
     /// Open the add account form.
     Open,
     /// Start signing in with Google.
@@ -1177,8 +1192,29 @@ pub struct Accounts {
     pub client_more: Option<String>,
     /// The last sign-in's failure (the engine's) has been looked at, once a run.
     pub failed_seen: bool,
+    /// The other addresses of the IMAP account whose page is open.
+    pub own: OwnAddresses,
     /// Bumped when any of this changes, for the views that draw it.
     pub revision: u64,
+}
+
+/// An IMAP account's page: the addresses its own mail says may be the person's, for them to decide.
+#[derive(Clone, Debug, Default)]
+pub struct OwnAddresses {
+    pub account: String,
+    pub suggested: Vec<inbox_api::mail::SuggestedAddress>,
+    /// What the person ticked or unticked themselves. One they haven't touched is ticked when they
+    /// have sent from it: mail that only came to an address may be a list's or somebody else's.
+    pub picked: std::collections::HashMap<String, bool>,
+    /// The field to type one shows, and why what was typed wasn't taken.
+    pub typing: bool,
+    pub problem: Option<&'static str>,
+}
+
+impl OwnAddresses {
+    pub fn ticked(&self, s: &inbox_api::mail::SuggestedAddress) -> bool {
+        self.picked.get(&s.address).copied().unwrap_or(s.sent > 0)
+    }
 }
 
 /// Letting Inbox change an IMAP or Microsoft account's mail.

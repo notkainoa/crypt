@@ -27,7 +27,8 @@ impl Worker {
     pub(super) fn label_command(&mut self, id: u64, a: String, job: LabelJob) -> Result<()> {
         let g = self.gmail_for(&a)?;
         self.jobs.spawn(async move {
-            let result = Lane::new(Priority::Interactive)
+            let result = caught("label", async {
+                Lane::new(Priority::Interactive)
                 .run(async {
                     Ok(match &job {
                         LabelJob::Create { name } => LabelDone::Created(g.create_label(name).await?),
@@ -56,7 +57,9 @@ impl Worker {
                     })
                 })
                 .await
-                .map_err(|e: s::SourceError| Fault::from(e));
+                .map_err(|e: s::SourceError| Fault::from(e))
+            })
+            .await;
             Done::Label { id, a, job, result }
         });
         Ok(())

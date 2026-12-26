@@ -82,6 +82,9 @@ pub enum Command {
         address: Option<String>,
         password: Option<Zeroizing<String>>,
     },
+    /// Start this Mac's own OpenCode with its own command (`opencode service start`), as the person
+    /// asked, then connect to it. Answers as `ConnectOpenCode` does.
+    StartOpenCode,
     /// Stop sorting new mail with OpenCode at once, and drop the verdicts kept here.
     DisconnectOpenCode,
     /// How OpenCode stands here: connected or not, the model in use, and those the server offers.
@@ -304,6 +307,18 @@ pub enum Command {
     /// one of its verified send-as addresses; refused fromNotVerified otherwise), or back to the
     /// provider's own default (None). Gmail's own setting is not changed. Answers Configured.
     SetDefaultFrom { account: String, address: Option<String> },
+    /// The person says which addresses are theirs on this IMAP account (aliases, or ones on their
+    /// own domain that arrive in the same mailbox), all or none. One confirmed is in From, it is
+    /// "me" everywhere, and mail that came to it is answered from it; mail never goes from one they
+    /// haven't confirmed. One dropped isn't theirs, or no longer: out of From, and never suggested
+    /// again. The account's first address is SetImapIdentity's. Refused: of a Google account, whose
+    /// list is Google's; "fromRewritten", where the server sends every message from the sign-in
+    /// address (Gmail with an app password); "addressElsewhere", for an address that is another
+    /// account here. Answers Configured.
+    ChangeAddresses { account: String, confirm: Vec<crate::mail::OwnAddress>, drop: Vec<String> },
+    /// Addresses that look like the person's on this IMAP account, by its own mail, the likeliest
+    /// first: they decide (ChangeAddresses). Answers SuggestedAddresses.
+    SuggestedAddresses { account: String },
     /// Round 12: send a message refused as MaybeSentElsewhere anyway (the person chose to):
     /// held again, its resemblance check off. Answers Submission.
     SendAnyway(i64),
@@ -316,7 +331,13 @@ pub enum Command {
     /// Round 11: snooze a conversation until `until_ms` (it leaves the inbox for the app's own
     /// label or folder, "Snoozed by Inbox"; back at that time, unread, at the top). Answers
     /// Action (the move) or NoChange. IMAP: the server needs that folder ("snoozeFolderMissing").
-    Snooze { key: Key, until_ms: i64 },
+    Snooze {
+        key: Key,
+        until_ms: i64,
+        /// What the person saw of them (`Shown`): one that unread mail came to since is left alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seen: Vec<Shown>,
+    },
     /// Round 11: back to the inbox now (as read as it was). Answers Configured.
     Unsnooze(Key),
     /// Round 11: snoozed conversations (one account, or all). Answers Snoozes.
@@ -476,12 +497,16 @@ pub enum Command {
     /// when every one of them is already as asked. An action that isn't one for where they all
     /// are (MailAction) is refused, Provider InvalidRequest: "archiveInTrash", "archiveInSpam",
     /// "alreadyInTrash". SubmitMailAll and SubmitMailKeys leave those out of `conversations`, and
-    /// refuse when nothing else is left.
+    /// refuse when nothing else is left. With mail in it that `seen` doesn't have: "cameMeanwhile". Stale at any
+    /// `revision` but the engine's newest, unless `seen` says what was seen of it.
     SubmitMail {
         key: Key,
         scope: String,
         revision: u64,
         action: MailAction,
+        /// What the person saw of them (`Shown`): one that unread mail came to since is left alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seen: Vec<Shown>,
     },
     UndoMail(i64),
     /// One action on every conversation in a mailbox ("Select all 3,214 in Inbox", then Archive),
@@ -497,12 +522,16 @@ pub enum Command {
     /// One action on hand-picked conversations or search results, the same way as SubmitMailAll
     /// (one write group per account, bundled, durable before the answer; one UndoMail undoes
     /// them all). `scope` is where they were picked (the list's or search's scope: it says which
-    /// messages of each conversation the action takes). Answers `Bulk` or NoChange.
+    /// messages of each conversation the action takes). Answers `Bulk` or NoChange. Those `seen` says have
+    /// got mail since are in the answer's `left`; when that is all of them, "cameMeanwhile".
     SubmitMailKeys {
         scope: String,
         revision: u64,
         action: MailAction,
         keys: Vec<Key>,
+        /// What the person saw of them (`Shown`): one that unread mail came to since is left alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seen: Vec<Shown>,
     },
     /// One action on up to 500 conversations in one durable transaction. All changed
     /// conversations share one undo operation (bundled across accounts). `action: None`
@@ -756,6 +785,9 @@ pub enum Command {
         view: ViewQuery,
         revision: u64,
         edit: Edit,
+        /// What the person saw of them (`Shown`): one that unread mail came to since is left alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seen: Vec<Shown>,
     },
     Undo(i64),
     /// "Remind me if no reply": back to the inbox at `until_ms` (at least a minute ahead), unread
@@ -1003,7 +1035,7 @@ impl Command {
             Self::NetworkChanged(_) | Self::AdoptClientNow { .. } | Self::ProviderFacts { .. } => true,
             // This Mac's OpenCode server is its own: its registration, or an address and password
             // typed here, kept here.
-            Self::ConnectOpenCode { .. } | Self::DisconnectOpenCode | Self::OpenCodeStatus | Self::SetOpenCodeModel { .. } => true,
+            Self::ConnectOpenCode { .. } | Self::StartOpenCode | Self::DisconnectOpenCode | Self::OpenCodeStatus | Self::SetOpenCodeModel { .. } => true,
             // With no password typed it signs in with the one kept here, at a host the client names.
             Self::TestSmtp { password, .. } => password.is_none(),
             Self::PrepareImap { connection, .. } => connection.names_a_path(),
@@ -1049,6 +1081,7 @@ impl Command {
             | Self::RespondInvitation { .. }
             | Self::CheckStep { .. }
             | Self::SetDefaultFrom { .. }
+            | Self::ChangeAddresses { .. }
             | Self::SendAnyway(_)
             | Self::Unreadable(_)
             | Self::RetryUnreadable(_)
@@ -1091,6 +1124,7 @@ impl Command {
             | Self::MailSummary(_)
             | Self::BulkParts(_)
             | Self::SentCounts { .. }
+            | Self::SuggestedAddresses { .. }
             | Self::AddPrepared(_)
             | Self::DiscardPrepared(_)
             | Self::SetImapPassword { .. }
@@ -1227,6 +1261,7 @@ impl Command {
             | Self::Invitation { .. }
             | Self::LabelImpact { .. }
             | Self::SentCounts { .. }
+            | Self::SuggestedAddresses { .. }
             | Self::Snoozes(_)
             | Self::ImageSenders
             | Self::Unreadable(_)
@@ -1252,6 +1287,7 @@ impl Command {
             | Self::ForbidImages(_)
             | Self::SetAutoImages(_)
             | Self::SetDefaultFrom { .. }
+            | Self::ChangeAddresses { .. }
             | Self::PutDraft { .. }
             | Self::PutRule(_)
             | Self::DeleteRule(_)
@@ -1354,6 +1390,7 @@ impl Command {
             | Self::Open { .. }
             | Self::Act { .. }
             | Self::ConnectOpenCode { .. }
+            | Self::StartOpenCode
             | Self::DisconnectOpenCode
             | Self::OpenCodeStatus
             | Self::SetOpenCodeModel { .. }
@@ -1457,6 +1494,7 @@ impl Command {
             | Self::PutDraft { .. }
             | Self::Mesh
             | Self::ConnectOpenCode { .. }
+            | Self::StartOpenCode
             | Self::DisconnectOpenCode
             | Self::OpenCodeStatus
             | Self::SetOpenCodeModel { .. }
@@ -1494,6 +1532,7 @@ impl Command {
             | Self::CheckStep { .. }
             | Self::ProviderFacts { .. }
             | Self::SetDefaultFrom { .. }
+            | Self::ChangeAddresses { .. }
             | Self::Unreadable(_)
             | Self::RetryUnreadable(_)
             | Self::Snooze { .. }
@@ -1523,6 +1562,7 @@ impl Command {
             | Self::ListOutgoing(_)
             | Self::ConfigureImapWrites { .. }
             | Self::SentCounts { .. }
+            | Self::SuggestedAddresses { .. }
             | Self::PrepareImap { .. }
             | Self::SetImapPassword { .. }
             | Self::Directory
@@ -1654,6 +1694,7 @@ impl Command {
             | Self::SearchMail { .. }
             | Self::Locate(_)
             | Self::DraftRows { .. }
+            | Self::SuggestedAddresses { .. }
             | Self::Files { .. }
             | Self::SenderGroups
             | Self::NewsletterReading

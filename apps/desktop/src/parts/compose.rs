@@ -1661,6 +1661,10 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     if let Some(why) = crate::compose::unusable(mail.directory(), &d.account, &f.from) {
         fields = fields.child(row().key("compose-from-unusable").role("status").label(crate::words::unusable_line(&f.from, why)).w_full().pl(LABEL_W).pb(8.0).child(text(crate::words::unusable_line(&f.from, why)).font(ty::UI).color(k.c.danger.fg).wrap().w_full()));
     }
+    if crate::compose::rewritten(mail.directory()).iter().any(|(a, v, _)| *a == d.account && v.eq_ignore_ascii_case(&f.from)) {
+        let line = crate::words::FROM_REWRITTEN_BEFORE;
+        fields = fields.child(row().key("compose-from-rewritten").role("status").label(line).w_full().pl(LABEL_W).pb(8.0).child(text(line).font(ty::UI).color(i.muted).wrap().w_full().a11y_hidden()));
+    }
     if senders.len() > 1 {
         if c.from_open {
             // A list the arrows and type-ahead move through; Return or Space picks; Escape closes

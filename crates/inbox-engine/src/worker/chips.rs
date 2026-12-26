@@ -5,6 +5,7 @@
 //! nothing: no replies, quietly.
 use super::write::{attr, described, inside, utc};
 use super::*;
+use crate::ai::provider::{TokenUsage, estimate_cost_microusd, estimate_tokens};
 use inbox_api::Suggested;
 use inbox_store::writing::{Context, Example};
 use std::sync::atomic::Ordering;
@@ -15,6 +16,8 @@ const MESSAGES: usize = 3;
 const EXAMPLES: usize = 2;
 /// The most of the newest message used to choose examples, in bytes.
 const WORDS: usize = 300;
+/// The tokens set aside for three short lines.
+const ANSWER: u64 = 200;
 /// How many messages' replies are kept: within a run each message is asked about once.
 const KEEP: usize = 64;
 
@@ -36,7 +39,8 @@ impl Worker {
         account: String,
         conversation: String,
     ) -> Result<()> {
-        if !self.open.link.on || self.ai_off_for(&account) {
+        // The app asks for these as a mail is opened: never before the person let mail go by itself.
+        if !self.open_by_itself() || self.open_writes_with().is_none() || self.ai_off_for(&account) {
             self.reply(id, Ok(no_replies(String::new())));
             return Ok(());
         }
@@ -89,30 +93,42 @@ impl Worker {
         let key = (account, entry.clone());
         let mine = self.open.generation.load(Ordering::SeqCst);
         let generation = self.open.generation.clone();
+        let model = self.open_writes_with().unwrap_or_default();
+        // Nobody asked for these by a press, so they stay within the day's limit as sorting does.
+        let tokens_in = estimate_tokens(&text);
+        let reserved = tokens_in.saturating_add(ANSWER);
+        let cap = self.store.ai_config()?.daily_token_cap;
+        if !self.store.reserve_ai_tokens(submission::now(), "background", reserved, cap)? {
+            self.reply(id, Ok(no_replies(key.1)));
+            return Ok(());
+        }
         self.jobs.spawn(async move {
-            let written = super::write::generate(&client, &text, "").await;
+            let written = caught_or("short replies", super::write::generate(&client, &text, "", &model), || super::write::no_words(inbox_api::WriteProblem::Empty)).await;
+            // (OpenCode doesn't say what it took.)
+            let usage = if written.text.is_empty() { TokenUsage::default() } else { TokenUsage { tokens_in, tokens_out: estimate_tokens(&written.text) } };
+            let done = |answer| Done::RepliesSuggested { id, reserved, model, usage, answer };
             // Connected or disconnected since it was asked: no replies, and none kept.
             if generation.load(Ordering::SeqCst) != mine {
-                return Done::FinishedCheck {
-                    request: id,
-                    result: Ok(no_replies(String::new())),
-                };
+                return done(no_replies(String::new()));
             }
             let replies = if written.problem.is_none() {
-                parse(&written.text)
+                caught_or("short replies", async { parse(&written.text) }, Vec::new).await
             } else {
                 Vec::new()
             };
             remember(key, replies.clone());
-            Done::FinishedCheck {
-                request: id,
-                result: Ok(Answer::Suggested(Suggested {
-                    message: entry,
-                    replies,
-                })),
-            }
+            done(Answer::Suggested(Suggested {
+                message: entry,
+                replies,
+            }))
         });
         Ok(())
+    }
+    pub(super) fn replies_suggested(&mut self, id: u64, reserved: u64, model: &str, usage: TokenUsage, answer: Answer) {
+        let slug = AiProviderId::OpenCode.slug();
+        let cost = estimate_cost_microusd(AiProviderId::OpenCode, model, usage.tokens_in, usage.tokens_out);
+        crate::log::ok_or_note("settle suggested replies", self.store.settle_ai_tokens(submission::now(), "background", slug, model, reserved, usage.tokens_in, usage.tokens_out, cost));
+        self.reply(id, Ok(answer));
     }
 }
 

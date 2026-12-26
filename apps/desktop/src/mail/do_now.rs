@@ -633,7 +633,7 @@ mod tests {
         let mut read = |needs_you: usize, inbox: usize| {
             let count = |n| Count { total: 9, unread: n };
             let page = DirectoryPage {
-                repairing: false, network: inbox_api::NetworkPath::Unknown, download_anyway: false, disk_full: false, damaged: false, repaired: None, failed_sign_in: None, revision: 1,
+                repairing: false, network: inbox_api::NetworkPath::Unknown, download_anyway: false, leaves_replies: true, disk_full: false, damaged: false, repaired: None, failed_sign_in: None, revision: 1,
                 accounts: vec![], boxes: vec![], unified: vec![], inbox: count(inbox), provider_inbox: None, needs_you: vec![("@inboxes".into(), count(needs_you))], provider_starred: None, starred: Count::default(),
             };
             let before = m.sight();
@@ -1144,6 +1144,22 @@ mod tests {
         assert!(mail.sorted_again_line().is_some());
         mail.ai.status = moved(NOW_MS - 25 * HOUR_MS, true);
         assert_eq!(mail.sorted_again_line(), None);
+    }
+
+    /// Mail sorted with no AI added says who sorted it, until it's read, and never once an AI does.
+    #[test]
+    fn mail_sorted_without_ai_says_so_until_it_is_read() {
+        let mut mail = Mail::new(Settings::default(), test_clock(), &HashMap::new());
+        landed(&mut mail, vec![make_summary("a", "Hello", NOW_MS - HOUR_MS, None, false, None, vec![])], false, 1.0);
+        let with = |auto_triage: bool| Some(inbox_api::AiConfigView { auto_triage, ..Default::default() });
+        assert_eq!(mail.sorted_here_line(), None, "the engine hasn't said yet");
+        mail.ai.config = with(true);
+        assert_eq!(mail.sorted_here_line(), None);
+        mail.ai.config = with(false);
+        assert!(mail.sorted_here_line().is_some_and(|w| w.contains("without AI")));
+        let fx = mail.step(Event::SortedHereRead, 2.0);
+        assert!(fx.contains(&crate::mail::Effect::SavePanes), "kept for the next start");
+        assert_eq!(mail.sorted_here_line(), None);
     }
 
     #[test]

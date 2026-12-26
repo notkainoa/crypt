@@ -19,6 +19,8 @@ pub enum ClientAsk {
 
 pub enum Pending {
     Mail(Box<Req>),
+    /// What's in one of the app's places, for the first run's setup (`onboard::setup`).
+    Setup(usize),
     /// What an address is (Discover), for the add steps.
     Discover,
     /// What an address is, asked as it's typed (the same Discover), for the sheet to show whose
@@ -59,6 +61,11 @@ pub enum Pending {
     Writes(String),
     /// SetDefaultFrom: the directory brings the change.
     DefaultFrom,
+    /// An address confirmed or dropped: the directory brings the change, and the rest of the
+    /// account's suggestions are read again.
+    OwnAddress(String),
+    /// The addresses that may be the person's on this account (SuggestedAddresses): a local read.
+    SuggestedAddresses(String),
     /// Settings › OpenCode: how it stands, or how a connect or a model change went.
     OpenCode,
     /// Settings › OpenCode's status: a local read, so a headless run waits for it.
@@ -97,6 +104,7 @@ impl Pending {
             Pending::FollowUps => true,
             Pending::QuietList => true,
             Pending::Snoozes => true,
+            Pending::SuggestedAddresses(_) => true,
             Pending::Rule(a) => a.local(),
             _ => false,
         }
@@ -119,10 +127,10 @@ pub fn command(req: &Req) -> Command {
         Req::Body { key, message } => Command::RichBody { key, message, passive: false },
         // The demo's mail changes on this computer; an account's goes to its server.
         Req::Act { target: Target::Thread(key), until: Some(crate::mail::WAKE), .. } => Command::Unsnooze(key),
-        Req::Act { target: Target::Thread(key), until: Some(until_ms), .. } => Command::Snooze { key, until_ms },
-        Req::Act { target: Target::Thread(key), revision, mail: Some((scope, action)), .. } => Command::SubmitMail { key, scope, revision, action },
-        Req::Act { target, query, revision, edit, .. } => Command::Act { target, view: query, revision, edit },
-        Req::ActAll { scope, revision, action, keys: Some(keys), .. } => Command::SubmitMailKeys { scope, revision, action, keys },
+        Req::Act { target: Target::Thread(key), until: Some(until_ms), seen, .. } => Command::Snooze { key, until_ms, seen },
+        Req::Act { target: Target::Thread(key), revision, mail: Some((scope, action)), seen, .. } => Command::SubmitMail { key, scope, revision, action, seen },
+        Req::Act { target, query, revision, edit, seen, .. } => Command::Act { target, view: query, revision, edit, seen },
+        Req::ActAll { scope, revision, action, keys: Some(keys), seen, .. } => Command::SubmitMailKeys { scope, revision, action, keys, seen },
         Req::ActAll { scope, revision, action, except, .. } => Command::SubmitMailAll { scope, revision, action, except },
         Req::Probe { query, .. } => Command::View(query),
         Req::Months { scope, .. } => Command::MonthCounts { scope },

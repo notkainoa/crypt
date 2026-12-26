@@ -59,6 +59,15 @@ mod box_quick;
 #[cfg(test)]
 mod questions;
 #[cfg(test)]
+mod setup_again;
+#[cfg(test)]
+mod setup_beside;
+#[cfg(all(feature = "lab", not(target_arch = "wasm32")))]
+mod trying;
+#[cfg(not(all(feature = "lab", not(target_arch = "wasm32"))))]
+#[path = "app/not_trying.rs"]
+mod trying;
+#[cfg(test)]
 mod found_keys;
 #[cfg(test)]
 mod box_words;
@@ -72,6 +81,8 @@ mod rows_spoken;
 mod no_nudges;
 #[cfg(test)]
 mod refused;
+#[cfg(test)]
+mod own_addresses;
 #[cfg(test)]
 mod asked;
 // Snippets: the message's offer and Settings › Snippets (parts/snippets.rs).
@@ -122,6 +133,8 @@ pub struct App {
     moved_at: Option<Instant>,
     /// Which server each request only one server can answer was asked of.
     asked_of: HashMap<u64, Option<String>>,
+    /// The first run's try-out: adding an account is played, nothing typed goes anywhere.
+    trying: Option<trying::Trying>,
     /// Those that went with their server, until it's known which the app is on now.
     parted: Vec<(Option<String>, Parted)>,
     /// A way to another Mac's server being made ready, to move to at a quiet moment.
@@ -176,6 +189,10 @@ pub struct App {
     quiet_back: bool,
     /// The refused messages the last such notice was about, and what it said.
     refused_said: (Vec<String>, String),
+    /// When each address's mail was last seen to go out under another (`compose::rewritten`), and when
+    /// this start began.
+    rewritten_said: std::collections::HashMap<(String, String), i64>,
+    began_ms: i64,
     /// The window's width as the view last laid it out (0 before the first frame).
     pub window_width: std::cell::Cell<f32>,
     /// Split view (shell/split.rs): where its divider is being dragged to, and whether the
@@ -439,6 +456,11 @@ impl App {
         }
         let html_ca = inbox_api::lab_var_os!("INBOX_FIXTURE_CA").map(std::path::PathBuf::from).filter(|_| profile.fixture);
         let mut html = Html::new(html_wake, &profile.path, profile.fixture, html_ca);
+        // (Not in a run without a window, unless a test asks for it: the app may have that profile open.)
+        #[cfg(not(target_arch = "wasm32"))]
+        if !headless || inbox_api::lab_var_os!("INBOX_TEST_NOTES").is_some() {
+            html.starts(&profile.path);
+        }
         // Senders whose pictures show without asking, as kept in Settings › Images.
         html.set_trusted_senders(settings.trusted_senders.iter().cloned());
         let service_failure = crate::mailer::ServiceFailure::default();
@@ -481,6 +503,7 @@ impl App {
             macs_said: None,
             moved_at: None,
             asked_of: HashMap::new(),
+            trying: None,
             parted: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             toward: None,
@@ -516,6 +539,8 @@ impl App {
             placed: None,
             quiet_back: false,
             refused_said: (Vec::new(), String::new()),
+            rewritten_said: std::collections::HashMap::new(),
+            began_ms: inbox_core::time::now_ms(),
             window_width: std::cell::Cell::new(0.0),
             split_drag: std::cell::Cell::new(None),
             split_fits: std::cell::Cell::new(None),
@@ -611,6 +636,11 @@ impl App {
             app.mail.set_microsoft(ids);
             app.mail.set_agent_unsub_ok(frame.agent_unsubscribe);
             app.mail.set_sorted_again_read(frame.sorted_again_read);
+            app.mail.set_sorted_here_read(frame.sorted_here_read);
+            // Closed halfway through its setup: that's what opens, from the first frame on.
+            if frame.setting_up.as_ref() == Some(&here) {
+                app.onboard.resume_setup();
+            }
         }
         // OpenCode's state, for what uses it outside Settings (unsubscribing through its agent),
         // and the screener's.
@@ -721,7 +751,7 @@ impl App {
 
     /// Keeps the frame as the person left it (store::Frame).
     pub fn save_panes(&self) {
-        self.store.save_frame(crate::store::Frame { nav_hidden: self.mail.nav_hidden(), sidebar: self.mail.sidebar_pinned(), sidebar_docked: self.mail.sidebar_docked(), bundles: self.mail.bundles(), recent: self.mail.recent().to_vec(), welcomed: self.welcomed, labels: self.mail.labels().clone(), ops_following: self.mail.ops_waiting().into_iter().map(|op| (self.profile.path.display().to_string(), op)).collect(), signing_in: self.waiting_address().map(|a| (self.profile.path.display().to_string(), a)).into_iter().collect(), microsoft: self.ms_other.iter().cloned().chain(self.accounts.ms_accounts.iter().map(|(n, id)| (self.profile.path.display().to_string(), n.clone(), id.clone()))).collect(), agent_unsubscribe: self.mail.agent_unsub_ok(), coached: self.coached, sorted_again_read: self.mail.sorted_again_read() });
+        self.store.save_frame(crate::store::Frame { nav_hidden: self.mail.nav_hidden(), sidebar: self.mail.sidebar_pinned(), sidebar_docked: self.mail.sidebar_docked(), bundles: self.mail.bundles(), recent: self.mail.recent().to_vec(), welcomed: self.welcomed, labels: self.mail.labels().clone(), ops_following: self.mail.ops_waiting().into_iter().map(|op| (self.profile.path.display().to_string(), op)).collect(), signing_in: self.waiting_address().map(|a| (self.profile.path.display().to_string(), a)).into_iter().collect(), microsoft: self.ms_other.iter().cloned().chain(self.accounts.ms_accounts.iter().map(|(n, id)| (self.profile.path.display().to_string(), n.clone(), id.clone()))).collect(), agent_unsubscribe: self.mail.agent_unsub_ok(), coached: self.coached, sorted_again_read: self.mail.sorted_again_read(), sorted_here_read: self.mail.sorted_here_read(), setting_up: self.onboard.unfinished.then(|| self.profile.path.display().to_string()) });
     }
 
     /// A notice that came where none was up isn't drawn until the next frame (`notice_entering`).
@@ -1190,6 +1220,12 @@ impl App {
                     }
                 }
                 Effect::RevealMessage(id) => {
+                    // A reply nobody has seen: the summary in the mails' place hasn't got it.
+                    if self.mail.came_unseen(&id)
+                        && let Some(key) = self.mail.shown_key()
+                    {
+                        thread::summary::ensure_full(key);
+                    }
                     if let Some(tx) = tx.as_deref_mut() {
                         self.place_page(crate::mail::Opening::Message(id), tx);
                     }
@@ -1367,7 +1403,7 @@ impl App {
                 more = true;
                 break;
             }
-            let Some(event) = self.engine.as_mut().and_then(Mailer::try_event) else { break };
+            let Some(event) = self.played_event().or_else(|| self.engine.as_mut().and_then(Mailer::try_event)) else { break };
             match event {
                 EngineEvent::Authorization(a) => {
                     changed = true;
@@ -1513,6 +1549,7 @@ impl App {
                         self.composer.revision += 1;
                         self.sync_drafts();
                     }
+                    Some(Pending::Setup(place)) => self.setup_answer(place, id, result),
                     Some(Pending::Native) => changed |= crate::native::answer(self, id, result),
                     Some(Pending::Write) => {
                         changed = true;
@@ -2356,7 +2393,7 @@ impl App {
         let _sent = self.submit(Command::ListGoogleClients, Pending::Client(crate::backend::ClientAsk::List));
     }
 
-    fn close_form(&mut self) {
+    pub(crate) fn close_form(&mut self) {
         self.accounts.other = None;
         if matches!(self.mail.overlay(), Overlay::AddAccount { .. }) {
             let before = self.mail.overlay().clone();
@@ -2393,8 +2430,9 @@ impl App {
     /// A new account's sheet closed: the keys to its mail, with nothing else open. Asked on the
     /// next polls until the list has them (the first run's page going away left them on the band's
     /// search button), for a few polls at most.
-    fn focus_list_after_add(&mut self) {
-        if *self.mail.overlay() == Overlay::None {
+    pub(crate) fn focus_list_after_add(&mut self) {
+        // (The first run's pages have them until the inbox is opened from there.)
+        if *self.mail.overlay() == Overlay::None && !self.onboard.shown {
             self.focus_list_tries = 12;
         }
     }
@@ -2483,7 +2521,7 @@ impl App {
             return;
         }
         self.accounts.known_at_add = self.mail.directory().accounts.iter().map(|a| a.info.id.clone()).collect();
-        match self.accounts.form.input(self.profile.fixture, self.fixture_ca()) {
+        match self.accounts.form.input(self.profile.fixture && self.trying.is_none(), self.fixture_ca()) {
             Err((field, why)) => {
                 self.accounts.form.status = Status::Incomplete(field, why);
                 if matches!(field, Field::Server | Field::Port | Field::Username | Field::OutServer | Field::OutPort) {
@@ -2890,6 +2928,27 @@ impl App {
         self.composer.swap_signature(&block);
     }
 
+    /// A server that put another address on what was just sent: said once for each time. What was so
+    /// before this start is on the account's page.
+    fn tell_rewritten(&mut self, now: f64) {
+        for (account, address, at) in crate::compose::rewritten(self.mail.directory()) {
+            let new = self.rewritten_said.get(&(account.clone(), address.clone())).is_none_or(|said| at > *said);
+            self.rewritten_said.insert((account, address.clone()), at);
+            if new && at > self.began_ms {
+                let fx = self.mail.compose_late_notice(NoticeKind::Failed, crate::words::from_rewritten(&address), None, UndoRef::None, crate::mail::NOTICE_SECS * 2.0, now);
+                self.run(fx, None);
+            }
+        }
+    }
+    /// Asks which addresses in an IMAP account's own mail may be the person's too.
+    fn ask_own_addresses(&mut self, account: String) {
+        if !self.mail.directory().account(&account).is_some_and(crate::compose::takes_addresses) {
+            return;
+        }
+        self.accounts.own.account.clone_from(&account);
+        let _asked = self.submit(Command::SuggestedAddresses { account: account.clone() }, Pending::SuggestedAddresses(account));
+    }
+
     /// Settings' signature fields, one per send-as address, filled from the settings as the
     /// sheet opens (what's typed then saves as it goes).
     fn fill_signatures(&mut self) {
@@ -2911,7 +2970,7 @@ impl App {
         }
         let settings = self.mail.settings().clone();
         let mut fields = std::collections::BTreeMap::new();
-        for (_, address, _) in crate::compose::identities(self.mail.directory()) {
+        for (_, address, _) in crate::compose::identities(self.mail.directory(), None) {
             let key = address.to_lowercase();
             let text = settings.signatures.get(&key).map(|s| s.text.clone()).unwrap_or_default();
             fields.insert(key, TextEdit::new(text));
@@ -2952,6 +3011,8 @@ impl App {
             // The most sent from; on a tie, the first in the list.
             let pick = dir.accounts.iter().filter(|a| a.info.kind != "synthetic" && !a.identities.is_empty()).rev().max_by_key(|a| used(a)).map(|a| a.info.id.clone());
             if let Some(id) = pick {
+                self.accounts.own = crate::accounts::OwnAddresses::default();
+                self.ask_own_addresses(id.clone());
                 self.accounts.detail = Some(id);
                 self.accounts.revision += 1;
             }
@@ -2966,6 +3027,10 @@ impl App {
     fn overlay_moved(&mut self, before: &Overlay) {
         let form = |o: &Overlay| matches!(o, Overlay::AddAccount { .. });
         let now = self.mail.overlay().clone();
+        if now != Overlay::Settings && *before == Overlay::Settings {
+            // What was picked there may be another model for OpenCode.
+            self.ask_opencode();
+        }
         if now == Overlay::Settings && *before != Overlay::Settings {
             self.fill_signatures();
             self.ask_opencode();
@@ -3881,7 +3946,8 @@ impl App {
             let own = dir.accounts.iter().filter(|a| a.info.kind != "synthetic" && a.rights.can_send).map(|a| a.info.id.clone()).collect::<Vec<_>>();
             self.composer.outbox.sync_accounts(own.into_iter());
             self.composer.own = crate::compose::own_addresses(self.mail.directory());
-            self.composer.own_ids = crate::compose::identities(self.mail.directory());
+            self.composer.own_ids = crate::compose::identities(self.mail.directory(), None);
+            self.tell_rewritten(now);
         }
         // Settings › Images is the engine's list now (`ImageSenders`): the senders the settings
         // file kept go to it once, and leave the file when the engine's list has them.
@@ -3891,6 +3957,17 @@ impl App {
                 self.composer.outbox.images(inbox_api::Command::AllowImages { sender: sender.clone(), account: None, added_ms: None });
             }
             self.composer.outbox.images(inbox_api::Command::ImageSenders);
+        }
+        // An address that came while Settings is open has its signature's field too.
+        if *self.mail.overlay() == Overlay::Settings {
+            for (_, address, _) in crate::compose::identities(self.mail.directory(), None) {
+                let key = address.to_lowercase();
+                if !self.composer.signatures.contains_key(&key) {
+                    let text = self.mail.settings().signatures.get(&key).map(|s| s.text.clone()).unwrap_or_default();
+                    self.composer.signatures.insert(key, TextEdit::new(text));
+                    self.composer.revision += 1;
+                }
+            }
         }
         if let Some(list) = self.composer.outbox.take_images() {
             let senders: Vec<String> = list.iter().map(|s| s.sender.clone()).collect();
@@ -5102,7 +5179,7 @@ impl App {
         }
     }
 
-    fn submit(&mut self, c: Command, p: Pending) -> Option<u64> {
+    pub(crate) fn submit(&mut self, c: Command, p: Pending) -> Option<u64> {
         // A file named by its path here is sent to another Mac as its bytes.
         #[cfg(not(target_arch = "wasm32"))]
         if let Command::AttachFile { draft, path, name, mime } = &c
@@ -5115,6 +5192,10 @@ impl App {
     }
 
     fn submit_now(&mut self, c: Command, p: Pending) -> Option<u64> {
+        if let Some(id) = self.played(&c) {
+            self.pending.insert(id, p);
+            return Some(id);
+        }
         let engine = self.engine.as_mut()?;
         let pinned = pinned(&c).then(|| engine.server());
         let signs_in = matches!(c, Command::Add(_) | Command::AuthorizeGoogleModify { .. });
@@ -5141,6 +5222,15 @@ impl App {
 
     fn account_answer(&mut self, p: Pending, id: u64, result: Result<Answer, Fault>) {
         if matches!(p, Pending::Repair) {
+            return;
+        }
+        if let Pending::SuggestedAddresses(account) = p {
+            if let Ok(Answer::SuggestedAddresses(list)) = result
+                && self.accounts.own.account == account
+            {
+                self.accounts.own.suggested = list;
+                self.accounts.revision += 1;
+            }
             return;
         }
         if matches!(p, Pending::DefaultFrom) {
@@ -5235,9 +5325,22 @@ impl App {
         if matches!(p, Pending::OpenCode | Pending::OpenCodeStatus) {
             // A refusal the engine couldn't ask its server about (closed, a full disk): the
             // button is free again and the row says nothing more than it knows.
+            let asked = matches!(p, Pending::OpenCode);
             match result {
                 Ok(Answer::OpenCode(status)) => self.mail.set_opencode(status),
-                _ => self.mail.opencode_mut().busy = false,
+                _ => {
+                    self.mail.opencode_mut().busy = false;
+                    self.mail.opencode_mut().starting = false;
+                }
+            }
+            // Connected or not any more: the models to pick from, and what the settings say now.
+            if asked {
+                use crate::mail::ai_state::AiReq;
+                self.mail.ai.ask(AiReq::ConfigGet);
+                if self.mail.ai.config.as_ref().is_some_and(|c| c.provider == inbox_api::AiProviderId::OpenCode) {
+                    self.mail.ai.ask(AiReq::FetchModels { provider: inbox_api::AiProviderId::OpenCode, force_refresh: true });
+                }
+                self.pump();
             }
             return;
         }
@@ -5435,6 +5538,16 @@ impl App {
                 self.mail.want_directory();
                 if let Err(f) = result {
                     self.not_done(account, "That change wasn't saved.", f);
+                }
+            }
+            Pending::OwnAddress(account) => {
+                self.mail.want_directory();
+                // Taken or refused, what is left to ask about is read again.
+                if self.accounts.detail.as_ref() == Some(&account) {
+                    self.ask_own_addresses(account.clone());
+                }
+                if let Err(f) = result {
+                    self.not_done(account, crate::words::OWN_ADDRESS_NOT_SAVED, f);
                 }
             }
             Pending::Rename(account) => {
@@ -6045,10 +6158,25 @@ impl Host for App {
                 tx.wake_at(tx.clock());
                 return;
             }
-            Event::OpenCodeModel { provider, id } => {
-                self.mail.opencode_mut().busy = true;
-                self.submit(Command::SetOpenCodeModel { provider: provider.clone(), id: id.clone() }, Pending::OpenCode);
+            Event::OpenCodeStart => {
+                let state = self.mail.opencode_mut();
+                (state.busy, state.starting) = (true, true);
+                self.submit(Command::StartOpenCode, Pending::OpenCode);
                 tx.wake_at(tx.clock());
+                return;
+            }
+            Event::OpenCodeLook => {
+                self.ask_opencode();
+                tx.wake_at(tx.clock());
+                return;
+            }
+            Event::OpenCodeGet => {
+                if self.headless {
+                    eprintln!("inbox: open link {}", crate::words::OPENCODE_SITE);
+                }
+                if self.trying.is_none() {
+                    let _refused = tx.open_url(crate::words::OPENCODE_SITE);
+                }
                 return;
             }
             _ => {}
@@ -6269,6 +6397,9 @@ impl Host for App {
     fn receipt_seen(&mut self, key: &Key, on: bool) {
         self.mail.receipt_seen(key, on);
     }
+    fn mail_in_sight(&mut self, id: &str, on: bool, now: f64) {
+        self.mail.mail_in_sight(id, on, now);
+    }
     fn accounts(&self) -> &Accounts {
         &self.accounts
     }
@@ -6372,6 +6503,40 @@ impl Host for App {
             self.accounts.revision += 1;
         }
         match action {
+            Action::AnswerAddresses { account, yes, no } => {
+                // Gone from the suggestions at once; they are read again as the answer comes.
+                self.accounts.own.suggested.retain(|s| !yes.iter().map(|o| &o.address).chain(&no).any(|v| v.eq_ignore_ascii_case(&s.address)));
+                if !no.is_empty() {
+                    self.composer.signature_open = None;
+                }
+                let _sent = self.submit(Command::ChangeAddresses { account: account.clone(), confirm: yes, drop: no }, Pending::OwnAddress(account));
+            }
+            Action::PickAddress(address) => {
+                if let Some(on) = self.accounts.own.suggested.iter().find(|s| s.address == address).map(|s| self.accounts.own.ticked(s)) {
+                    self.accounts.own.picked.insert(address, !on);
+                }
+            }
+            Action::TypeAddress => {
+                self.accounts.form.own_address = TextEdit::new("");
+                self.accounts.own.typing = true;
+                self.accounts.own.problem = None;
+                tx.focus_when_shown("own-address-field", true);
+            }
+            Action::KeepAddress(account) => {
+                let typed = self.accounts.form.own_address.text.trim().to_owned();
+                self.accounts.own.problem = crate::compose::own_address_problem(self.mail.directory(), &account, &typed);
+                if self.accounts.own.problem.is_none() {
+                    self.accounts.own.typing = false;
+                    let confirm = vec![inbox_api::mail::OwnAddress { address: typed, name: None }];
+                    let _sent = self.submit(Command::ChangeAddresses { account: account.clone(), confirm, drop: vec![] }, Pending::OwnAddress(account));
+                    tx.focus_when_shown("own-address-add", true);
+                }
+            }
+            Action::CancelAddress => {
+                self.accounts.own.typing = false;
+                self.accounts.own.problem = None;
+                tx.focus_when_shown("own-address-add", true);
+            }
             Action::Open => return self.send(Event::AddAccount, tx),
             Action::Continue => {
                 // Return in the field of an address no step can add: it stays (the button there
@@ -6807,6 +6972,8 @@ impl Host for App {
             }
             Action::CancelRemove => self.accounts.confirm = None,
             Action::OpenDetail(account) => {
+                self.accounts.own = crate::accounts::OwnAddresses::default();
+                self.ask_own_addresses(account.clone());
                 self.accounts.detail = Some(account);
                 self.accounts.confirm = None;
                 self.accounts.renaming = None;
@@ -7122,6 +7289,10 @@ impl App {
             changed = true;
         }
 
+        // The setup is waiting for this very answer: its page says it, where a notice would lie behind it.
+        if self.mail.ai.pending_fault_toast.is_some() && self.setup_refused() {
+            changed = true;
+        }
         if let Some(err_msg) = self.mail.ai.pending_fault_toast.take() {
             let now = tx.as_deref().map_or_else(|| self.mail.last_now(), |t| t.clock());
             let fx = self.mail.compose_notice(
@@ -7907,6 +8078,10 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The key that just opened a field doesn't type into it (4N7, 4B2): held, or pressed twice.
     if s.blocks_opener(ev, tx) {
         return true;
+    }
+    // The first run's setup is up: its own keys, and none for the mail behind it.
+    if let Some(taken) = s.setup_key(ev, tx) {
+        return taken;
     }
     // Left sidebar navigation (`⌘1`..`⌘9`, `⌘0` on macOS; `Ctrl+1`..`Ctrl+0` elsewhere) and
     // account switching (`⌥⌘1`..`⌥⌘9`, or `Ctrl+Alt+1`..`9` elsewhere).
@@ -8775,6 +8950,9 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let started = Instant::now();
     let before = (s.mail.revisions(), s.accounts.revision);
     let ai_before = (s.mail.ai.rev, s.mail.ai.triage_rev, s.mail.unified_chat.rev, crate::parts::thread::summary::mode_rev());
+    if s.playing() {
+        tx.wake_after(Duration::from_millis(30));
+    }
     let (changed, more) = s.drain(now, Some(tx));
     s.triage_actions_tick(Some(tx));
     let ai_changed = s.sync_ai_state(Some(tx));
@@ -9180,6 +9358,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let sliding = crate::parts::sidebar::step(&s.mail, now, tx);
     let unified_sliding = crate::parts::unified_sidebar::step(s.mail.unified_chat.open, now, tx);
     changed
+        // The first run's stage is drawn every frame it's up.
+        || s.onboard.setup.is_some()
         || ai_changed
         || narrow_reconciled
         || sliding

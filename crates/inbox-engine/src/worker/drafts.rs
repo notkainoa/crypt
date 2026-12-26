@@ -28,8 +28,13 @@ impl Worker {
         // A new message stays its own conversation's draft, as a reply stays its thread's.
         d.thread = p.thread;
         d.refs = p.refs;
-        // From goes out from the address it was written from, when that is verified here.
-        d.from = Some(self.store.select_from(a, None, p.from.as_slice())?.address);
+        // It goes out from the address it was written from. One that can't be sent from here stays too:
+        // the app says so by From, and Send doesn't go until the person has chosen another.
+        let written = p.from.as_deref().and_then(inbox_mail::email_of);
+        d.from = Some(match written {
+            Some(v) if !self.store.identities(a)?.iter().any(|i| i.verified && i.address.eq_ignore_ascii_case(&v)) => v,
+            v => self.store.select_from(a, v.as_deref(), &[])?.address,
+        });
         self.store.save_new_draft(&d)?;
         self.store.link_continuation(&d.id, a, entry)?;
         // The server draft's files come along, fetched once each into the engine's copies.
@@ -60,7 +65,7 @@ impl Worker {
         let account = a.to_owned();
         self.cleaning.insert(account.clone());
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("draft", async {
                 let (src, _, _) = remote.open_source(&dir, false).await?;
                 let mut done = vec![];
                 for e in due {
@@ -72,7 +77,7 @@ impl Worker {
                     }
                 }
                 Ok(done)
-            }
+            })
             .await;
             Done::DraftCleanup { a: account, id, result }
         });

@@ -87,7 +87,8 @@ impl Worker {
             // An answer isn't given up the first time the server is too slow to sign in to. One that
             // can't be reached at all fails at once, and is said at once.
             let mut tries = 0;
-            let result = loop {
+            let result = caught("invitation", async {
+                loop {
                 let began = Instant::now();
                 let r = async {
                     let (src, _, _) = remote.clone().open_source(&dir, false).await?;
@@ -111,7 +112,9 @@ impl Worker {
                 if answer.is_none() || tries == 3 || !slow || began.elapsed() < Duration::from_secs(10) {
                     break r;
                 }
-            };
+            }
+            })
+            .await;
             Done::Invitations { id, key, message, answer, result }
         });
         Ok(())
