@@ -439,6 +439,131 @@ pub(crate) struct Wire {
     /// Gmail ends a session that has read too much with a BYE and few words; any other server's
     /// BYE is a restart or its own idle limit, and it is there again in a moment.
     gmail: bool,
+    /// Every answer has been read to its end: the next command can follow.
+    clean: bool,
+    caps: Vec<String>,
+    /// What `enable_condstore` answered on this connection.
+    enabled: Option<bool>,
+    /// Where it waits for more work once this is done.
+    home: Option<(Arc<Home>, Login)>,
+}
+/// How long a connection waits for more work: past the minute between two checks for mail, and
+/// far within the half hour a server must allow (RFC 3501 5.4).
+const KEEP: Duration = Duration::from_secs(75);
+/// Whose connection it is. One is used again only for the very same sign-in.
+#[derive(Clone, PartialEq)]
+struct Login {
+    implicit: bool,
+    xoauth2: bool,
+    fixture: bool,
+    test_ca: Option<std::path::PathBuf>,
+    preview: bool,
+    password: zeroize::Zeroizing<String>,
+}
+impl Login {
+    fn of(c: &Config, password: &str, preview: bool) -> Self {
+        Self { implicit: matches!(c.tls, crate::Tls::Implicit), xoauth2: c.xoauth2, fixture: c.fixture, test_ca: c.test_ca.clone(), preview, password: password.to_owned().into() }
+    }
+}
+struct Idle {
+    wire: Wire,
+    login: Login,
+    since: std::time::Instant,
+}
+/// An account's connections. Each small job (a preview, a body, a check for mail) signed in anew,
+/// dozens of times in a new account's first seconds, for which a strict server locks people out.
+/// One whose work is done waits here for the next. Those in use and those waiting are together
+/// never more than there are places.
+struct Home {
+    places: Arc<tokio::sync::Semaphore>,
+    most: usize,
+    idle: std::sync::Mutex<Vec<Idle>>,
+}
+type Homes = std::collections::HashMap<(String, u16, String), Arc<Home>>;
+static HOMES: std::sync::LazyLock<std::sync::Mutex<Homes>> = std::sync::LazyLock::new(Default::default);
+/// Closes the connections no one is using: after a sleep or on another network they are dead.
+pub(crate) fn let_go() {
+    for home in HOMES.lock().unwrap_or_else(|p| p.into_inner()).values() {
+        home.waiting().clear();
+    }
+}
+impl Home {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Vec<Idle>> {
+        self.idle.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// A waiting connection for this sign-in, if it still answers. The caller has a place.
+    async fn again(&self, login: &Login) -> Result<Option<Wire>> {
+        let found = {
+            let mut idle = self.waiting();
+            // (Another password or token: signed in anew.)
+            idle.retain(|i| i.since.elapsed() < KEEP && Login { preview: login.preview, ..i.login.clone() } == *login);
+            match idle.iter().rposition(|i| i.login == *login) {
+                Some(n) => Some(idle.remove(n).wire),
+                None => {
+                    // A new one is opened: where there is no room for it, one of the other kind
+                    // goes. (Always, and the two kinds took turns pushing each other out, a
+                    // sign-in each time.) The caller's place is among those in use.
+                    let used = self.most - self.places.available_permits();
+                    if used + idle.len() > self.most && !idle.is_empty() {
+                        idle.remove(0);
+                    }
+                    None
+                }
+            }
+        };
+        let Some(mut wire) = found else { return Ok(None) };
+        // Asked quickly: a connection that died unnoticed must not hold the work up.
+        match crate::INVENTORY_READ.scope(None, timeout(Duration::from_secs(4), wire.command(CommandBody::Noop))).await {
+            Ok(Ok(_)) => Ok(Some(wire)),
+            // Asked to slow down: signing in at once would be the opposite.
+            Ok(Err(Error::Provider(p))) if p.kind == inbox_source::FailureKind::RateLimited => Err(Error::Provider(p)),
+            _ => {
+                // What ended it (a restart, another network) ended the others.
+                self.waiting().clear();
+                Ok(None)
+            }
+        }
+    }
+}
+/// A connection in use. Let go of, it waits for more work, or is closed where its last answer
+/// wasn't read to the end.
+pub(crate) struct Lease(Option<Wire>);
+impl std::ops::Deref for Lease {
+    type Target = Wire;
+    fn deref(&self) -> &Wire {
+        let Some(wire) = &self.0 else { unreachable!("it has its connection until it is dropped") };
+        wire
+    }
+}
+impl std::ops::DerefMut for Lease {
+    fn deref_mut(&mut self) -> &mut Wire {
+        let Some(wire) = &mut self.0 else { unreachable!("it has its connection until it is dropped") };
+        wire
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let Some(mut wire) = self.0.take().filter(|w| w.clean) else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let Some((home, login)) = wire.home.clone() else { return };
+        let place = wire._slot.take();
+        home.waiting().push(Idle { wire, login, since: std::time::Instant::now() });
+        // Only now: whoever waits for a place finds the connection.
+        drop(place);
+        runtime.spawn(async move {
+            tokio::time::sleep(KEEP).await;
+            let mut old = vec![];
+            {
+                let mut idle = home.waiting();
+                while let Some(n) = idle.iter().position(|i| i.since.elapsed() >= KEEP) {
+                    old.push(idle.remove(n).wire);
+                }
+            }
+            for mut wire in old {
+                wire.logout().await;
+            }
+        });
+    }
 }
 fn options(discard: bool, preview: bool) -> Options {
     let mut o = Options::default();
@@ -758,7 +883,17 @@ fn code_word<'a>(code: Option<&'a Code<'_>>) -> Option<&'a [u8]> {
         _ => None,
     }
 }
+/// Asked for less. As the answer to a sign-in, "too many login attempts" is one of its refusals
+/// (`too_much`): Proton Mail Bridge says so after a few wrong passwords, and waiting alone would try
+/// the same wrong one for ever.
 fn throttle(code: Option<&Code<'_>>, text: &str) -> bool {
+    too_much(code, text) || too_many_logins(text)
+}
+fn too_many_logins(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("too many login")
+}
+/// Too many connections or too much work, whoever asks: the password isn't meant.
+fn too_much(code: Option<&Code<'_>>, text: &str) -> bool {
     let code = code_word(code)
         .is_some_and(|c| c.eq_ignore_ascii_case(b"THROTTLED") || c.eq_ignore_ascii_case(b"LIMIT"));
     let text = text.to_ascii_lowercase();
@@ -985,38 +1120,64 @@ impl Wire {
             _ => Err(Error::Protocol),
         }
     }
-    pub async fn connect(c: &Config, password: &str, preview: bool) -> Result<(Self, Vec<String>)> {
+    /// A connection signed in: one whose last work is done, else a new one.
+    pub async fn connect(c: &Config, password: &str, preview: bool) -> Result<(Lease, Vec<String>)> {
         // Bound concurrent IMAP connections per (host, user) so IDLE, periodic sync, previews,
         // hydration and writes cannot pile onto a server's connection cap (e.g. iCloud, Dovecot,
         // Gmail). Gmail permits 15 simultaneous IMAP connections; general IMAP servers often cap
         // closer to 10 across all devices, so keep one Crypt instance at most 4 per account.
-        type SlotMap = std::collections::HashMap<(String, u16, String), Arc<tokio::sync::Semaphore>>;
-        static SLOTS: std::sync::LazyLock<std::sync::Mutex<SlotMap>> =
-            std::sync::LazyLock::new(|| std::sync::Mutex::new(SlotMap::new()));
         let host = c.host.trim_end_matches('.').to_ascii_lowercase();
         let gmail = host == "imap.gmail.com" || host == "imap.googlemail.com";
         // (Two servers can stand behind one name.)
-        let key = (host, c.port, c.user.to_ascii_lowercase());
-        let sem = {
-            let mut map = SLOTS.lock().unwrap_or_else(|p| p.into_inner());
-            map.entry(key)
-                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(if gmail { 6 } else { 4 })))
-                .clone()
-        };
+        let home = HOMES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry((host, c.port, c.user.to_ascii_lowercase()))
+            .or_insert_with(|| {
+                let most = if gmail { 6 } else { 4 };
+                Arc::new(Home { places: Arc::new(tokio::sync::Semaphore::new(most)), most, idle: Default::default() })
+            })
+            .clone();
         let slot = Some(
-            timeout(Duration::from_secs(15), sem.acquire_owned())
+            timeout(Duration::from_secs(15), home.places.clone().acquire_owned())
                 .await
                 // Our own limit, not the server's word: tried again soon, and nobody is blamed.
                 .map_err(|_| Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::Unavailable, "connectionsInUse")))?
                 .map_err(|_| Error::Offline)?,
         );
+        let login = Login::of(c, password, preview);
+        if let Some(mut w) = home.again(&login).await? {
+            w._slot = slot;
+            let caps = w.caps.clone();
+            // Signed in before, and it has just answered: it lets this round in too.
+            let_in();
+            return Ok((Lease(Some(w)), caps));
+        }
+        // On its own, so that a sign-in under way is finished and waits for the next work where
+        // the job that asked for it is given up meanwhile, not thrown away for another.
+        let (c, password) = (c.clone(), zeroize::Zeroizing::new(password.to_owned()));
+        // (It tells the round that the server let it in, also where it fails after that.)
+        let round = crate::HISTORY.try_with(Arc::clone).ok();
+        tokio::spawn(async move {
+            let signing_in = Self::signed_in(&c, &password, preview, gmail, home, login, slot);
+            match round {
+                Some(round) => crate::HISTORY.scope(round, signing_in).await,
+                None => signing_in.await,
+            }
+        })
+        .await
+        .map_err(|_| Error::Offline)?
+    }
+    async fn signed_in(c: &Config, password: &str, preview: bool, gmail: bool, home: Arc<Home>, login: Login, slot: Option<tokio::sync::OwnedSemaphorePermit>) -> Result<(Lease, Vec<String>)> {
         let connected = std::sync::atomic::AtomicBool::new(false);
         let signing_in = std::sync::atomic::AtomicBool::new(false);
         match timeout(Duration::from_secs(15), Self::open(c, password, preview, &connected, &signing_in)).await {
             Ok(result) => result.map(|(mut w, caps)| {
                 w._slot = slot;
                 w.gmail = gmail;
-                (w, caps)
+                w.caps.clone_from(&caps);
+                w.home = Some((home, login));
+                (Lease(Some(w)), caps)
             }),
             Err(_) => Err(out_of_time(connected.load(std::sync::atomic::Ordering::Relaxed), signing_in.load(std::sync::atomic::Ordering::Relaxed))),
         }
@@ -1042,6 +1203,10 @@ impl Wire {
                 _slot: None,
                 refusal: None,
                 gmail: false,
+                clean: false,
+                caps: vec![],
+                enabled: None,
+                home: None,
                 reply_items: if preview { 128 } else { 100_000 },
                 client: Client::new(options(false, preview)),
             };
@@ -1106,6 +1271,10 @@ impl Wire {
             _slot: None,
             refusal: None,
             gmail: false,
+            clean: false,
+            caps: vec![],
+            enabled: None,
+            home: None,
             reply_items: if preview { 128 } else { 100_000 },
             client: Client::new(options(upgrade, preview)),
         };
@@ -1283,16 +1452,24 @@ impl Wire {
     /// server says QRESYNC is enabled.
     pub async fn enable_condstore(&mut self, qresync: bool) -> Result<bool> {
         use imap_next::imap_types::{core::Vec1, extensions::enable::CapabilityEnable};
+        if let Some(on) = self.enabled {
+            return Ok(on);
+        }
         let mut caps = vec![CapabilityEnable::CondStore];
         if qresync {
             caps.push(CapabilityEnable::try_from("QRESYNC").map_err(|_| Error::Protocol)?);
         }
         let r = match self.command(CommandBody::Enable { capabilities: Vec1::try_from(caps).map_err(|_| Error::Protocol)? }).await {
             // Said it could and won't: the mail is read without it.
-            Err(Error::Refused) => return Ok(false),
+            Err(Error::Refused) => {
+                self.enabled = Some(false);
+                return Ok(false);
+            }
             r => r?,
         };
-        Ok(qresync && r.data.iter().any(|d| matches!(d, Data::Enabled { capabilities } if capabilities.iter().any(|c| c.to_string().eq_ignore_ascii_case("QRESYNC")))))
+        let on = qresync && r.data.iter().any(|d| matches!(d, Data::Enabled { capabilities } if capabilities.iter().any(|c| c.to_string().eq_ignore_ascii_case("QRESYNC"))));
+        self.enabled = Some(on);
+        Ok(on)
     }
     pub async fn query(&mut self, input: &str) -> Result<Reply> {
         self.query_inner(input, QueryMode::Ordinary).await
@@ -1347,6 +1524,8 @@ impl Wire {
     /// Best-effort graceful LOGOUT so the server releases this session slot immediately instead
     /// of keeping an abruptly dropped socket counted against per-user connection limits.
     pub(super) async fn logout(&mut self) {
+        self.clean = false;
+        self.clean = false;
         let Ok(cmd) = Command::new("Z", CommandBody::Logout) else { return };
         self.client.enqueue_command(cmd);
         let _done = timeout(Duration::from_secs(2), async {
@@ -1380,6 +1559,7 @@ impl Wire {
         }
     }
     pub(super) async fn idle(&mut self, max: Duration) -> Result<bool> {
+        self.clean = false;
         let cmd = Command::new("I", CommandBody::Idle).map_err(|_| Error::Protocol)?;
         self.client.enqueue_command(cmd);
         let mut changed = false;
@@ -1418,13 +1598,13 @@ impl Wire {
             }
         }
         self.client.set_idle_done();
-        timeout(Duration::from_secs(30), async {
+        self.clean = timeout(Duration::from_secs(30), async {
             loop {
                 match self.next_idle_event().await? {
-                    Event::StatusReceived { status: Status::Tagged(t) } if t.tag.inner() == "I" => return Ok(()),
+                    Event::StatusReceived { status: Status::Tagged(t) } if t.tag.inner() == "I" => return Ok(true),
                     Event::StatusReceived { status: Status::Bye(b) } => {
                         return if changed {
-                            Ok(())
+                            Ok(false)
                         } else {
                             Err(left(b.code.as_ref(), b.text.inner()))
                         };
@@ -1502,6 +1682,10 @@ impl Wire {
         // Apply unified UID SEARCH accumulation, ESEARCH/SEARCH recovery, and empty-result
         // handling (servers like iCloud omit the untagged `* SEARCH` line on zero matches)
         // to every non-Message-ID UID SEARCH, both Ordinary and Inventory.
+        let login = matches!(body, Some(CommandBody::Login { .. }));
+        let asks_for_less = |code: Option<&Code<'_>>, text: &str| if login { too_much(code, text) } else { throttle(code, text) };
+        // ("Too many login attempts, try again later" is a refusal too, whatever comes after it.)
+        let away = |code: Option<&Code<'_>>, text: &str| !(login && too_many_logins(text)) && unavailable(code, text);
         let uid_search = !message_id_search
             && !esearch_ranges_mode
             && (matches!(body, Some(CommandBody::Search { uid: true, .. }))
@@ -1512,6 +1696,8 @@ impl Wire {
         let download = sync.as_ref().and_then(Option::as_ref);
         self.refusal = None;
         let mut refusal = None;
+        // (Left so when the work is given up part way: the rest of the answer is still to come.)
+        self.clean = false;
         if let Some(d) = download { d.wait(0).await; }
         if let Some(body) = body {
             self.client.enqueue_command(Command::new("G", body).map_err(|_| Error::Protocol)?);
@@ -1649,7 +1835,9 @@ impl Wire {
                 };
                 match ev {
                     Event::StatusReceived { status: Status::Bye(b) } => {
-                        return Err(if gmail_host && sync.is_some() || throttle(b.code.as_ref(), b.text.inner()) {
+                        return Err(if login && too_many_logins(b.text.inner()) {
+                            Error::Authorization
+                        } else if gmail_host && sync.is_some() || throttle(b.code.as_ref(), b.text.inner()) {
                             slow_down()
                         } else {
                             Error::Offline
@@ -1689,13 +1877,13 @@ impl Wire {
                         }
                     }
                     Event::StatusReceived { status: Status::Tagged(t) } if matches!(t.body.kind, StatusKind::No | StatusKind::Bad)
-                        && throttle(t.body.code.as_ref(), t.body.text.inner()) => return Err(slow_down()),
+                        && asks_for_less(t.body.code.as_ref(), t.body.text.inner()) => return Err(slow_down()),
                     Event::StatusReceived { status: Status::Tagged(t) } if matches!(t.body.kind, StatusKind::No | StatusKind::Bad)
-                        && unavailable(t.body.code.as_ref(), t.body.text.inner()) => return Err(server_unavailable()),
+                        && away(t.body.code.as_ref(), t.body.text.inner()) => return Err(server_unavailable()),
                     Event::StatusReceived { status: Status::Untagged(b) } if matches!(b.kind, StatusKind::No | StatusKind::Bad)
-                        && throttle(b.code.as_ref(), b.text.inner()) => return Err(slow_down()),
+                        && asks_for_less(b.code.as_ref(), b.text.inner()) => return Err(slow_down()),
                     Event::StatusReceived { status: Status::Untagged(b) } if matches!(b.kind, StatusKind::No | StatusKind::Bad)
-                        && unavailable(b.code.as_ref(), b.text.inner()) => return Err(server_unavailable()),
+                        && away(b.code.as_ref(), b.text.inner()) => return Err(server_unavailable()),
                     Event::DataReceived { data: Data::Search(ids, _) } if esearch_ranges_mode => {
                         search_lines += 1;
                         if search_lines > drain_limit {
@@ -1829,6 +2017,7 @@ impl Wire {
         };
         let done = if download.is_some() { work.await } else { timeout(cmd_timeout(), work).await.map_err(|_| Error::Offline)? };
         self.refusal = refusal;
+        self.clean = matches!(done, Ok(_) | Err(Error::Refused));
         done
     }
 }
@@ -2028,6 +2217,10 @@ mod gmail_tests {
                 _slot: None,
                 refusal: None,
                 gmail: false,
+                clean: false,
+                caps: vec![],
+                enabled: None,
+                home: None,
             };
 
             assert_eq!(w.inventory("UID SEARCH UID 144350").await?.uids()?, Vec::<u32>::new());
@@ -2114,6 +2307,66 @@ mod gmail_tests {
             let cfg = Config { name: "t".into(), host: "127.0.0.1".into(), port: addr.port(), tls: crate::Tls::Implicit, user: "bea@mail.test".into(), test_ca: None, fixture: false, xoauth2: false, writes: false, at: vec![] };
             let got = Wire::connect(&cfg, "usual-password", false).await.err();
             assert!(matches!(&got, Some(Error::Provider(p)) if p.reason == "appPasswordRequired"), "got: {got:?}");
+            server.await??;
+            Ok(())
+        })
+    }
+
+    /// "Too many login attempts" as the answer to a sign-in is a refusal: waited out, and then the person
+    /// is asked. Too many connections isn't, there either: the password wasn't looked at. Anywhere else
+    /// both ask for less.
+    #[test]
+    fn too_many_sign_ins_is_a_refusal_only_as_the_answer_to_one() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for words in ["Too many login attempts", "Too many logins, slow down"] {
+            assert!(throttle(None, words) && !too_much(None, words), "{words}");
+        }
+        for words in ["Too many simultaneous connections", "Maximum number of connections exceeded", "Rate limit hit"] {
+            assert!(throttle(None, words) && too_much(None, words), "{words}");
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let answers = [
+                "G NO Too many login attempts, please try again later\r\n",
+                "* BYE Too many login attempts\r\n",
+                "G NO [LIMIT] Too many simultaneous connections\r\n",
+            ];
+            let server = tokio::spawn(async move {
+                for answer in answers {
+                    let (socket, _) = listener.accept().await?;
+                    let mut r = BufReader::new(socket);
+                    let mut line = String::new();
+                    r.read_line(&mut line).await?;
+                    r.get_mut().write_all(answer.as_bytes()).await?;
+                    r.get_mut().flush().await?;
+                    let _closed = r.read_line(&mut line).await;
+                }
+                Ok::<_, std::io::Error>(())
+            });
+            let mut said = vec![];
+            for _ in answers {
+                let mut w = Wire {
+                    stream: Stream::insecure(TcpStream::connect(addr).await?),
+                    client: Client::new(options(true, false)),
+                    reply_items: 100_000,
+                    _slot: None,
+                    refusal: None,
+                    gmail: false,
+                    clean: false,
+                    caps: vec![],
+                    enabled: None,
+                    home: None,
+                };
+                said.push(match w.command(CommandBody::login("bea@mail.test", "made-up")?).await {
+                    Err(Error::Refused | Error::Authorization) => "refused",
+                    Err(Error::Provider(p)) => p.reason,
+                    other => return Err(format!("{:?}", other.err()).into()),
+                });
+            }
+            assert_eq!(said, ["refused", "refused", "rateLimited"]);
             server.await??;
             Ok(())
         })
@@ -2539,6 +2792,10 @@ mod gmail_tests {
                 _slot: None,
                 refusal: None,
                 gmail: false,
+                clean: false,
+                caps: vec![],
+                enabled: None,
+                home: None,
             };
 
             assert_eq!(w.esearch_all_ranges().await, EsearchAll::Ranges(vec![(1, 4999), (5001, 10000)]));

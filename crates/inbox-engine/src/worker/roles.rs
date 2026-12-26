@@ -488,7 +488,7 @@ pub(super) enum Came {
     Reached {
         a: String,
         serial: u64,
-        ok: bool,
+        result: Result<()>,
     },
 }
 /// A look at whether the provider answers, for an account this server doesn't fetch now.
@@ -563,7 +563,7 @@ impl Worker {
             Came::Hand(c) => self.hand_came(c),
             Came::Relay(c) => self.relay_came(c),
             Came::Probe { a, lead, term } => self.said_to_lead(&a, lead.as_deref(), term),
-            Came::Reached { a, serial, ok } => self.reached_came(&a, serial, ok),
+            Came::Reached { a, serial, result } => self.reached_came(&a, serial, result),
         }
         self.roles_tick();
     }
@@ -735,7 +735,8 @@ impl Worker {
                 for w in self.accounts.values_mut() {
                     w.sends.clear();
                     w.changes.clear();
-                    if matches!(&w.state, SyncState::Retry { cause, .. } if cause.unavailable()) {
+                    // (Not a refused password: a sleep is no reason to try it sooner.)
+                    if matches!(&w.state, SyncState::Retry { cause, .. } if cause.unavailable() && cause.code() != signin::UNSURE) {
                         w.attempt = 0;
                         w.due = Instant::now();
                     }
@@ -832,7 +833,12 @@ impl Worker {
         if slept {
             self.mesh.reached.clear();
             self.mesh.fresh.clear();
-            self.mesh.reach.clear();
+            // A look in a round's place that was on its way as the computer fell asleep is asked again.
+            for (a, _) in std::mem::take(&mut self.mesh.reach).into_iter().filter(|(_, r)| r.running) {
+                if self.waits_out(&a) && let Some(w) = self.accounts.get_mut(&a) {
+                    w.due = Instant::now();
+                }
+            }
         }
         for a in self.mesh.sides.keys().cloned().collect::<Vec<_>>() {
             if slept {
@@ -1957,55 +1963,107 @@ impl Worker {
             return;
         }
         for a in self.accounts.keys().cloned().collect::<Vec<_>>() {
-            if self.mesh.reached.contains(&a) || self.fetches(&a) || !self.signed_in(&a) {
+            // (While a refused password is waited out, its own time says when it is tried: start_sync.)
+            if self.mesh.reached.contains(&a) || self.fetches(&a) || !self.signed_in(&a) || self.waits_out(&a) {
                 continue;
             }
-            let r = self.mesh.reach.entry(a.clone()).or_default();
-            if r.running || r.next.is_some_and(|t| t > Instant::now()) {
+            if self.mesh.reach.get(&a).is_some_and(|r| r.next.is_some_and(|t| t > Instant::now())) {
                 continue;
             }
             let Ok(remote) = self.remote(&a) else {
                 continue;
             };
-            self.mesh.serial += 1;
-            let serial = self.mesh.serial;
-            if let Some(r) = self.mesh.reach.get_mut(&a) {
-                r.serial = serial;
-                r.running = true;
-            }
-            let dir = self.dir.clone();
-            self.jobs.spawn(async move {
-                let asked = async {
-                    match remote {
-                        // One unit.
-                        google::Remote::Google(_, api) => api
-                            .get::<serde::de::IgnoredAny>(
-                                "profile",
-                                &[("fields".into(), "emailAddress".into())],
-                                1,
-                                65536,
-                            )
-                            .await
-                            .is_ok(),
-                        // One connection: the sign-in and the folders' list.
-                        google::Remote::Imap(c, fixture) => {
-                            connect(c, dir, fixture, vec![], true).await.is_ok()
-                        }
-                    }
-                };
-                let ok = tokio::time::timeout(Duration::from_secs(30), caught_or("reach", asked, || false))
-                    .await
-                    .unwrap_or(false);
-                Done::Mesh(Came::Reached { a, serial, ok })
-            });
+            self.ask_provider(&a, remote);
         }
     }
-    fn reached_came(&mut self, a: &str, serial: u64, ok: bool) {
+    /// An account whose mail another server fetches, or none does yet, and whose password was refused:
+    /// one look at whether the server takes it now, in a round's place, at a round's time or as the
+    /// person asks, and ending as one (reached_came). Without it nothing here would find out: the mail
+    /// isn't fetched before a look was answered, and the gate (signin.rs) lets no other look through.
+    pub(super) fn look_itself(&mut self, a: &str, id: Option<u64>) -> Result<()> {
+        // What the lead does for this one goes on meanwhile.
+        self.hand(a);
+        let leaving = self.mesh.leaving.is_some();
+        let w = self.accounts.get_mut(a).ok_or(Fault::Invalid)?;
+        // Its answer sets the next time; without one, not before this.
+        w.due = Instant::now() + Duration::from_secs(60);
+        if leaving {
+            return if id.is_some() { Err(Fault::Offline) } else { Ok(()) };
+        }
+        if id.is_some() {
+            if w.request.is_some() {
+                return Err(Fault::Full);
+            }
+            w.request = id;
+        }
+        match self.reach(a, true) {
+            Ok(remote) => {
+                self.ask_provider(a, remote);
+                Ok(())
+            }
+            Err(f) => {
+                if let Some(w) = self.accounts.get_mut(a).filter(|_| id.is_some()) {
+                    w.request = None;
+                }
+                Err(f)
+            }
+        }
+    }
+    /// The look itself, one at a time. It hears what a round would (what the server says is wrong).
+    fn ask_provider(&mut self, a: &str, remote: google::Remote) {
+        if self.mesh.reach.get(a).is_some_and(|r| r.running) {
+            return;
+        }
+        self.mesh.serial += 1;
+        let serial = self.mesh.serial;
+        let r = self.mesh.reach.entry(a.to_owned()).or_default();
+        r.serial = serial;
+        r.running = true;
+        let a = a.to_owned();
+        let dir = self.dir.clone();
+        self.jobs.spawn(async move {
+            let asked = async {
+                match remote {
+                    // One unit.
+                    google::Remote::Google(_, api) => api
+                        .get::<serde::de::IgnoredAny>(
+                            "profile",
+                            &[("fields".into(), "emailAddress".into())],
+                            1,
+                            65536,
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(Fault::from),
+                    // One connection: the sign-in and the folders' list.
+                    google::Remote::Imap(c, fixture) => {
+                        source_imap::HISTORY.scope(Default::default(), connect(c, dir, fixture, vec![], true)).await.map(|_| ())
+                    }
+                }
+            };
+            let result = tokio::time::timeout(Duration::from_secs(30), caught("reach", asked)).await.unwrap_or(Err(Fault::Offline));
+            Done::Mesh(Came::Reached { a, serial, result })
+        });
+    }
+    fn reached_came(&mut self, a: &str, serial: u64, result: Result<()>) {
         let Some(r) = self.mesh.reach.get_mut(a).filter(|r| r.serial == serial) else {
             return;
         };
         r.running = false;
-        if ok {
+        // Of the password, the server's word counts alike whoever asked: it is weighed where a round's
+        // is, and that says when the next may ask. (A round that began meanwhile hears it itself.)
+        let refused = matches!(&result, Err(Fault::AuthRequired)) || matches!(&result, Err(Fault::Provider(p)) if p.needs_person());
+        if self.by_password(a)
+            && (refused || self.waits_out(a) || self.proving(a))
+            && self.accounts.get(a).is_some_and(|w| w.job.is_none())
+        {
+            if let Err(f) = result {
+                return self.sync_end(a, Err(f));
+            }
+            self.password_proved(a);
+        }
+        let Some(r) = self.mesh.reach.get_mut(a) else { return };
+        if result.is_ok() {
             r.tries = 0;
             r.next = None;
             self.mesh.reached.insert(a.to_owned());

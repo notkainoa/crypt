@@ -144,6 +144,23 @@ pub struct Discovery {
     pub no_imap: bool,
 }
 
+/// Its password was turned down: Aplos waits to try it again, or asks for it. Nothing but the person's
+/// own press has it tried sooner: some servers lock an account that is tried over and over.
+pub fn refused(a: &inbox_api::Account) -> bool {
+    a.sync == inbox_api::SyncState::SignInNeeded || a.trouble.as_ref().and_then(|t| t.reason) == Some("signInUnsure")
+}
+
+/// Whether what is being added is this account's mailbox (the engine says so for good, by the same
+/// rule: `mailbox_here`).
+pub fn is_that(a: &inbox_api::Account, c: &ImapInput) -> bool {
+    let gmail = inbox_api::rewrites_from(&c.host);
+    let server = match a.server.as_deref() {
+        Some(s) => s.eq_ignore_ascii_case(&c.host) || gmail && inbox_api::rewrites_from(s),
+        None => gmail && a.info.kind == "google",
+    };
+    server && a.info.address.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&c.user))
+}
+
 /// The engine's Discover (round 5) as the form takes it: Google, Microsoft, or an IMAP server
 /// with its settings, the kind of password and where an app password is made; what to say when
 /// it couldn't tell (not found, out of time), with the server fields open then.
@@ -192,8 +209,10 @@ pub fn from_engine(d: inbox_api::Discovery) -> Discovery {
         }),
     };
     // Found (a known provider, its own autoconfig, MX, SRV): nothing to say. Not found or out of
-    // time: say so, and the server fields open, with a guess where there is one.
-    let unsure = matches!(d.provider, ProviderKind::Unknown) || matches!(d.source, DiscoverySource::Guess) || (!d.complete && d.imap.is_empty());
+    // time: say so, and the server fields open, with a guess where there is one. A guess that answered
+    // is shown as well: the person sees where their password goes before it does.
+    let guessed = matches!(d.source, DiscoverySource::Guess);
+    let unsure = matches!(d.provider, ProviderKind::Unknown) || guessed && d.reason.is_some() || (!d.complete && d.imap.is_empty());
     // A provider that names its server or its user name per account (in its control panel, or an
     // account ID): the fields open for the person to fill in, with the provider's note.
     let record = d.provider_id.as_deref().and_then(inbox_api::providers::by_id);
@@ -205,10 +224,11 @@ pub fn from_engine(d: inbox_api::Discovery) -> Discovery {
         Some("noImap") => Some(record.and_then(|p| p.note).map_or_else(|| crate::words::fill(crate::words::NO_IMAP, &[("name", record.map_or("This provider", |p| p.name))]), str::to_owned)),
         _ if own_server || own_username => record.and_then(|p| p.note).map(str::to_owned),
         _ if unsure => Some(crate::words::fill(crate::words::NO_SERVER_FOUND, &[("domain", &domain)])),
+        _ if guessed => Some(crate::words::fill(crate::words::SERVER_GUESSED, &[("domain", &domain)])),
         _ => None,
     };
     let bridge = d.reason == Some("bridgeRequired");
-    Discovery { provider, source, note, open_server: srv || unsure || own_server || own_username || bridge, smtp, by_password, id: d.provider_id, no_imap: d.reason == Some("noImap") }
+    Discovery { provider, source, note, open_server: srv || unsure || guessed || own_server || own_username || bridge, smtp, by_password, id: d.provider_id, no_imap: d.reason == Some("noImap") }
 }
 
 /// A test profile's Gmail servers are its stand-in's (INBOX_GMAIL_IMAP and INBOX_GMAIL_SMTP,
@@ -1322,6 +1342,28 @@ pub struct WritesAsk {
 mod catalog {
     use super::{Provider, from_engine};
     use inbox_api::providers::{Kind, PROVIDERS};
+
+    /// A domain that names no servers, and the usual names there answer. That says nothing of whose they
+    /// are: they are shown, filled in, before a password goes to them.
+    #[test]
+    fn a_server_that_was_guessed_is_shown() {
+        let server = |host: &str, port| inbox_api::ServerSetting { host: host.into(), port, security: inbox_api::Security::Implicit, username: inbox_api::UsernameForm::Address };
+        let mut form = super::Form::default();
+        form.address.replace_text("me@custom.example".to_owned());
+        let found = |reason| {
+            from_engine(inbox_api::Discovery {
+                address: "me@custom.example".into(), provider: inbox_api::ProviderKind::Imap, provider_name: None, provider_id: None,
+                sign_in: inbox_api::SignIn::Password { app_password: None }, source: inbox_api::DiscoverySource::Guess, smtp_source: None, complete: true, reason,
+                imap: vec![server("mail.custom.example", 993)], smtp: vec![server("smtp.custom.example", 465)],
+            })
+        };
+        form.discovery = Some(found(None));
+        form.use_password();
+        assert!(form.show_server);
+        assert_eq!((&*form.server.text, &*form.out_server.text), ("mail.custom.example", "smtp.custom.example"));
+        assert_eq!(found(None).note.as_deref(), Some("custom.example doesn't name its mail server. This one answered: check it before you sign in."));
+        assert_eq!(found(Some("notFound")).note.as_deref(), Some("Couldn't find the mail server for custom.example."));
+    }
 
     #[test]
     fn srv_settings_are_editable_in_the_shared_password_form() {

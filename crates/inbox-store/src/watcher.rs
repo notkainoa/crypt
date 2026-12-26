@@ -69,6 +69,21 @@ impl Store {
         Ok(())
     }
 
+    /// Why an account's last trouble was a sign-in its server said is wrong ("accountLocked"…), as
+    /// its outcome was noted (`note_sync_outcome`, "… (reason=accountLocked)"): known at a start,
+    /// where the server isn't asked again. None: another trouble, or the server didn't say.
+    pub fn sign_in_reason(&self, account: &str) -> Result<Option<&'static str>> {
+        let last: Option<String> = self.db.query_row("SELECT detail FROM watcher_event WHERE a=?1 AND kind='account.trouble' ORDER BY seq DESC LIMIT 1", [account], |r| r.get(0)).optional()?;
+        Ok(last.and_then(|d| inbox_source::SIGN_IN_REASONS.into_iter().find(|r| d.ends_with(&format!("(reason={r})")))))
+    }
+
+    /// Whether the account's last trouble was a refused password that is waited out: its count was in
+    /// memory only, and a service that starts again and again must not begin it anew each time.
+    pub fn sign_in_unsure(&self, account: &str) -> Result<bool> {
+        let last: Option<String> = self.db.query_row("SELECT detail FROM watcher_event WHERE a=?1 AND kind='account.trouble' ORDER BY seq DESC LIMIT 1", [account], |r| r.get(0)).optional()?;
+        Ok(last.is_some_and(|d| d.contains("reason=signInUnsure")))
+    }
+
     pub fn watch_events(
         &self,
         after: i64,

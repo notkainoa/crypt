@@ -224,6 +224,17 @@ impl Imap {
             (true, _) if to.all_mail => Original,
             // Out of All Mail is a copy: it's there still, and where it was to go.
             (true, [(n, _)]) if from.all_mail => Destination(format!("{dest}:{dest_gen}:{n}")),
+            // Without MOVE it is a copy, then the source taken away: cut short between the two,
+            // the message is in both places. The rest of it is done now.
+            (true, [(n, _)]) if self.writes && !self.caps.iter().any(|c| c == "MOVE") && self.caps.iter().any(|c| c == "UIDPLUS") => {
+                let r = select(&mut st.wire, from).await?;
+                if generation(&r)? != g || !writable(&r) || !permanent(&r, &Flag::Deleted) {
+                    return Ok(Ambiguous);
+                }
+                st.wire.command(CommandBody::store(uid, StoreType::Add, StoreResponse::Silent, vec![Flag::Deleted], true).map_err(|_| Error::Protocol)?).await?;
+                st.wire.command(CommandBody::ExpungeUid { sequence_set: uid.try_into().map_err(|_| Error::Protocol)? }).await?;
+                Destination(format!("{dest}:{dest_gen}:{n}"))
+            }
             _ => Ambiguous,
         })
     }

@@ -327,7 +327,7 @@ impl Worker {
                 }
                 if self.auto
                     && let Some(w) = self.accounts.get_mut(&a)
-                    && matches!(&w.state, SyncState::Retry { cause, .. } if cause.unavailable())
+                    && matches!(&w.state, SyncState::Retry { cause, .. } if cause.unavailable() && cause.code() != signin::UNSURE)
                 {
                     if back {
                         w.attempt = 0;
@@ -342,7 +342,7 @@ impl Worker {
             }
             self.warm(&a)?;
             if self.peers.is_none() || self.fetches(&a) && !self.mesh_rests() {
-                self.repair(&a)?;
+                crate::log::ok_or_note("repair failed", self.repair(&a));
             }
         }
         if unmetered(self.real_path) {
@@ -422,10 +422,14 @@ impl Worker {
             s.active = false;
             return self.warm_state(a, s);
         }
-        if matches!(
-            self.accounts.get(a).map(|w| &w.state),
-            Some(SyncState::SignInNeeded)
-        ) {
+        // (Nor while a refused password is waited out: the answer to a fetch would be that, and whoever
+        // asked for this, the network's change or an email closed, would stop at it.)
+        if self.waits_out(a)
+            || matches!(
+                self.accounts.get(a).map(|w| &w.state),
+                Some(SyncState::SignInNeeded)
+            )
+        {
             return Ok(());
         }
         if imap {
@@ -566,6 +570,7 @@ impl Worker {
         // when the rows in view or the list moved under it was read again and again.
         let (mut st, todo) = self.snippet_plan(a, path)?;
         if !self.snippets.contains_key(a)
+            && !self.waits_out(a)
             && !self.hydrating.keys().any(|(k, _)| k.account == a)
             && self.accounts.get(a).is_some_and(|w| w.request.is_none())
             && !todo.is_empty()
@@ -590,7 +595,6 @@ impl Worker {
                         let imap = connect(c, dir, fixture, vec![], true).await?;
                         let items: Vec<(String, String)> = batch.iter().map(|(_, m, part)| (m.clone(), part.clone())).collect();
                         let read = imap.snippets(&items).await;
-                        imap.logout().await;
                         pace.charge(items.len() * 4096);
                         Ok(batch.into_iter().zip(read).map(|((key, m, _), r)| (key, m, r.map_err(Fault::from))).collect::<Vec<_>>())
                     }))
@@ -689,7 +693,7 @@ impl Worker {
             return Err(Fault::Offline);
         }
         if self.peers.is_some() && !self.fetches(a) {
-            return self.follow(a, id);
+            return if self.waits_out(a) { self.start_sync(a, id, None) } else { self.follow(a, id) };
         }
         if self.accounts.get(a).is_some_and(|w| !w.cooldown.lock().unwrap_or_else(|p| p.into_inner()).remaining().is_zero()) {
             if let Some(id) = id { self.reply(id, Ok(Answer::Synced(Delta::default()))); }
@@ -863,7 +867,8 @@ impl Worker {
         let waiting_send = self.store.next_hold(a).ok().flatten().is_some();
         if let Some(w) = self.accounts.get_mut(a)
             && w.job.is_none()
-            && matches!(&w.state, SyncState::Retry { cause, .. } if waiting_send || cause.unavailable())
+            // (A refused password is waited out all the same: what succeeded was signed in before.)
+            && matches!(&w.state, SyncState::Retry { cause, .. } if (waiting_send || cause.unavailable()) && cause.code() != signin::UNSURE)
         {
             w.due = Instant::now();
         }

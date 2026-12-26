@@ -1452,6 +1452,8 @@ pub const NOT_AN_ADDRESS: &str = "That isn't a complete address.";
 pub const TWO_ADDRESSES: &str = "That's more than one address. Enter one.";
 pub const YOURE_OFFLINE: &str = "You're offline. Connect to the internet, then try again.";
 pub const NO_SERVER_FOUND: &str = "Couldn't find the mail server for {domain}.";
+/// The usual names at the domain were tried, and one answered.
+pub const SERVER_GUESSED: &str = "{domain} doesn't name its mail server. This one answered: check it before you sign in.";
 /// The address step's line when a typed domain is one letter from a provider's own: almost always a typo.
 pub fn did_you_mean(domain: &str) -> String {
     fill("Did you mean {domain}?", &[("domain", domain)])

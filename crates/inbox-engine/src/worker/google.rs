@@ -327,6 +327,10 @@ impl Worker {
         }
     }
     pub(super) fn remote(&mut self, a: &str) -> Result<Remote> {
+        self.reach(a, false)
+    }
+    /// remote; `round`: a refused password is tried once more all the same (signin.rs).
+    pub(super) fn reach(&mut self, a: &str, round: bool) -> Result<Remote> {
         if self.path == NetworkPath::Offline {
             return Err(Fault::Offline);
         }
@@ -378,8 +382,11 @@ impl Worker {
             };
             Ok(Remote::Google(c, api))
         } else {
-            if self.store.imap_signin_needed(a)? {
+            if !round && self.store.imap_signin_needed(a)? {
                 return Err(Fault::AuthRequired);
+            }
+            if !round && self.waits_out(a) {
+                return Err(signin::unsure());
             }
             Ok(Remote::Imap(self.config(a)?, self.fixture))
         }
@@ -649,8 +656,12 @@ impl Worker {
             return Err(Fault::AuthRequired);
         }
         if self.store.google_accounts()?.iter().any(|c| {
-            c.id != d.account && c.email.eq_ignore_ascii_case(&email) && c.base == i.api_base
+            c.id != d.account && same_google_address(&c.email, &email) && c.base == i.api_base
         }) {
+            return Err(Fault::Invalid);
+        }
+        // The same mailbox by an app password.
+        if old.is_none() && self.store.imap_accounts()?.iter().any(|c| inbox_api::rewrites_from(&c.host) && same_google_address(&c.user, &email)) {
             return Err(Fault::Invalid);
         }
         let a = d.account.clone();

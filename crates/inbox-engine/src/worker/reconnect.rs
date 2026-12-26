@@ -232,7 +232,7 @@ pub(super) fn plainly(f: Fault) -> Fault {
 impl Worker {
     /// The account whose round starts next by itself, and when.
     pub(super) fn next_round(&self) -> Option<(String, Instant)> {
-        next(self.accounts.iter().filter(|(_, w)| w.job.is_some() || w.state != SyncState::SignInNeeded).map(|(a, w)| Round { account: a, due: w.due, busy: w.job.is_some(), silent: w.tries.silent_since(self.google_clients.get(a).and_then(|c| c.api.answered())) })).map(|(a, due)| (a.to_owned(), due))
+        next(self.accounts.iter().filter(|(_, w)| w.job.is_some() || w.tried()).map(|(a, w)| Round { account: a, due: w.due, busy: w.job.is_some(), silent: w.tries.silent_since(self.google_clients.get(a).and_then(|c| c.api.answered())) })).map(|(a, due)| (a.to_owned(), due))
     }
     /// Something came from the account's server in the round under way.
     pub(super) fn heard(&mut self, a: &str) {

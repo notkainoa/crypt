@@ -300,6 +300,27 @@ mod tests {
         st.add_imap(&server, &found).expect("account");
         (dir, st)
     }
+    /// The copy of a mailbox that a linked computer sends is found by the mailbox, not by its name,
+    /// until it has a sign-in here.
+    #[test]
+    fn a_copied_mailbox_is_known_by_the_mailbox() {
+        let (_dir, st) = setup("copied");
+        assert_eq!(st.copied_mailbox("imap.icloud.example", 993, ME).expect("asked"), None);
+        st.init_mesh_store().expect("mesh");
+        st.db.execute_batch(crate::repl::IMPORT_SCHEMA).expect("imports");
+        // As it comes from the computer that fetches it: the account without its sign-in.
+        let crate::repl::Item::Catalog(sent) = crate::repl::catalog(&st.db, "a").expect("catalog") else { panic!("a catalog") };
+        st.db.execute("INSERT INTO peer_catalog VALUES('a',?1)", [serde_json::to_string(&sent).expect("json")]).expect("kept");
+        assert_eq!(st.copied_mailbox("imap.icloud.example", 993, ME).expect("asked"), None, "it's signed in to here");
+        st.db.execute("DELETE FROM imap_accounts", []).expect("signed out");
+        let found = Some(("a".to_owned(), "iCloud".to_owned(), ME.to_owned()));
+        assert_eq!(st.copied_mailbox("IMAP.icloud.example.", 993, ME).expect("asked"), found);
+        assert_eq!(st.copied_mailbox("imap.icloud.example", 993, "Jordan@iCloud.example").expect("asked"), found);
+        assert_eq!(st.copied_mailbox("imap.icloud.example", 993, "someone@icloud.example").expect("asked"), None);
+        assert_eq!(st.copied_mailbox("imap.other.example", 993, ME).expect("asked"), None);
+        // By another way in, or in capitals: its address is known all the same.
+        assert!(st.copied_address("Jordan@iCloud.example").expect("asked") && !st.copied_address("someone@icloud.example").expect("asked"));
+    }
     fn mail(st: &mut Store, id: &str, folder: &str, from: (&str, &str), to: &[&str], list: bool) {
         let who = |v: &str| s::Actor { name: v.into(), endpoint: Some(v.into()) };
         let changes = vec![

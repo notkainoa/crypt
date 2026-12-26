@@ -36,6 +36,7 @@ mod microsoft;
 mod invites;
 pub(crate) mod opencode;
 mod sending;
+mod signin;
 mod sure;
 mod followup;
 mod quiet;
@@ -181,8 +182,16 @@ struct Watch {
     tries: reconnect::Tries,
     /// When the current run of failures began (UTC ms).
     fail_since: Option<i64>,
-    /// Sign-in needed because the person's own Google client refused ("clientInvalid"…).
+    /// Sign-in needed because the person's own Google client refused ("clientInvalid"…), or what
+    /// an IMAP server said is wrong ("appPasswordRequired"…).
     sign_in_reason: Option<&'static str>,
+    /// The kept password's refusals in a row (signin.rs).
+    refusals: u8,
+    refused_at: Option<Instant>,
+    /// The person has just asked for a refused password to be tried (signin.rs).
+    asked: bool,
+    /// What waits was left out of a round that only found out whether the password is taken.
+    held_back: bool,
     /// The folders its server won't open, as last told.
     refused: BTreeSet<String>,
     /// A send that failed, and changes that did: each goes again in its own time, and mail comes
@@ -702,6 +711,8 @@ struct Worker {
     check_steps: std::sync::Mutex<BTreeMap<u64, oneshot::Sender<Result<Answer>>>>,
     step_id: u64,
     prepared: BTreeMap<TestedImap, Prepared>,
+    /// The accounts being signed in to for the first time, by request: name, server, user name.
+    adding: BTreeMap<u64, (String, String, String)>,
     diagnostics: bool,
     /// Seed the demo into a profile with no accounts (Options::demo).
     demo: bool,
@@ -906,7 +917,7 @@ attach::clean_partial(&o.profile);
     if o.automatic_sync&&!fixture&&let Ok((named,_))=inbox_store::plan::credential_handles(&o.profile){for h in named{secrets::tag(&h,true);}}
     }
     store.init_local_journal()?;
-    let(push,incoming)=mpsc::channel(32);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),clean_held:Default::default(),snooze_held:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
+    let(push,incoming)=mpsc::channel(32);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),clean_held:Default::default(),snooze_held:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),adding:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
       auto:o.automatic_sync,prefetch:o.prefetch,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),rereading:Default::default(),reread_waiting:vec![],reread_fixed:0,
       jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),sure:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).map_or(true,|v|v.trim()!="0"),next_signin_cache:std::cell::Cell::new(None),pending_change:None,coalescing:false,heads_read:Default::default(),resorts:Default::default(),triage:Default::default(),chat_runs:Default::default()};
     w.meta.told_path.store(read::path_code(o.network_path),std::sync::atomic::Ordering::Relaxed);
@@ -915,8 +926,12 @@ attach::clean_partial(&o.profile);
     // A full disk is known from the start (DirectoryPage.disk_full), not only after a write fails.
     crate::log::ok_or_note("space_ok failed", w.space_ok());
     for c in w.store.imap_accounts()?{w.track(c.name.clone());if w.store.imap_signin_needed(&c.name)?{
-        w.accounts.get_mut(&c.name).ok_or(Fault::Invalid)?.state=SyncState::SignInNeeded;
-        w.publish_account(&c.name);
+        // Not tried at the start either (signin.rs): what the server said is wrong is kept.
+        let why=w.store.sign_in_reason(&c.name)?;let s=w.accounts.get_mut(&c.name).ok_or(Fault::Invalid)?;s.state=SyncState::SignInNeeded;s.sign_in_reason=why;
+        w.gate(&c.name);w.publish_account(&c.name);
+    }else if w.store.sign_in_unsure(&c.name)?&&let Some(s)=w.accounts.get_mut(&c.name){
+        // Stopped while a refusal was waited out: once more, and then the person is asked.
+        s.refusals=signin::WAITED_OUT;w.gate(&c.name);
     }}
     // Accounts on a configuration file get a named client made from it (round 9), by the app
     // only (round 10: inboxctl runs it with `account adopt`).
@@ -1211,6 +1226,7 @@ impl Worker {
             self.note_mailbox(&a);
         }
         self.epoch += 1;
+        signin::open(&self.dir, &a);
         self.accounts.insert(
             a,
             Watch {
@@ -1231,9 +1247,13 @@ impl Worker {
                 request: None,
                 delta: Delta::default(),
                 sign_in_reason: None,
+                refusals: 0,
                 sends: outgoing::Held::default(),
                 changes: outgoing::Held::default(),
                 batch_max: batch::MOST,
+                refused_at: None,
+                asked: false,
+                held_back: false,
                 refused: BTreeSet::new(),
                 front_due: true,
                 head_ms: 0,
@@ -1511,7 +1531,7 @@ impl Worker {
             }
             if again > 0 {
                 crate::log::note("step check", format!("{a}: the marks of {again} folder(s) are read again"));
-                if let Some(w) = self.accounts.get_mut(a).filter(|w| w.job.is_none() && w.state != SyncState::SignInNeeded) {
+                if let Some(w) = self.accounts.get_mut(a).filter(|w| w.job.is_none() && w.tried()) {
                     w.due = Instant::now();
                 }
             }
@@ -1558,7 +1578,7 @@ impl Worker {
                     Some(Trouble {
                         // A refusal by permission says which ("apiNotEnabled": the Gmail API is off in
                         // the person's own client's project; "adminPolicy"…).
-                        reason: if offline { Some("networkGone") } else if unreachable { Some("serverUnreachable") } else if full { Some("diskFull") } else if let Fault::Provider(p) = cause && p.kind == s::FailureKind::Permission { Some(p.reason) } else if let Fault::Provider(p) = cause && p.at().is_some() { Some(p.reason_at()) } else { None },
+                        reason: if offline { Some("networkGone") } else if unreachable { Some("serverUnreachable") } else if full { Some("diskFull") } else if cause.code() == signin::UNSURE { Some(signin::UNSURE) } else if let Fault::Provider(p) = cause && p.kind == s::FailureKind::Permission { Some(p.reason) } else if let Fault::Provider(p) = cause && p.at().is_some() { Some(p.reason_at()) } else { None },
                         kind: if offline { TroubleKind::Offline } else if unreachable { TroubleKind::Unavailable } else { cause.trouble_kind() },
                         since_ms: s.fail_since.unwrap_or(now),
                         attempts: u32::from(s.attempt),
@@ -3538,6 +3558,42 @@ impl Worker {
             Ok(format!("{kind}:{}", uuid::Uuid::new_v4()))
         }
     }
+    /// Whether this very mailbox is here already, under whatever name. By its server and user name,
+    /// not by its address: an account's other addresses can be mailboxes of their own.
+    fn mailbox_here(&self, i: &ImapInput) -> Result<bool> {
+        Ok(self.store.imap_accounts()?.iter().any(|c| same_mailbox((&c.host, &c.user), (&i.host, &i.user)))
+            || inbox_api::rewrites_from(&i.host) && self.store.google_accounts()?.iter().any(|c| inbox_store::same_google_address(&c.email, &i.user)))
+    }
+    fn already_here() -> Fault {
+        Fault::Provider(s::ProviderFailure::local(s::FailureKind::InvalidRequest, "accountAlreadyHere"))
+    }
+    /// Whether an account goes by this name that is here only as a copy from another of the person's
+    /// computers, and isn't this mailbox. (Of this one, it is the sign-in it lacks: `account_key`.)
+    fn others_copy(&self, name: &str, address: &str) -> Result<bool> {
+        let Some(a) = self.store.peer_account_id(name)?.filter(|a| !self.has_sign_in(a)) else { return Ok(false) };
+        Ok(self.store.identity(&a).is_ok_and(|(_, mine)| !inbox_store::same_google_address(&mine, address)))
+    }
+    /// The name a new account goes by: the one asked for, or, where another account has it (the
+    /// same person at two providers) or is about to, its whole address.
+    fn free_name(&self, input: &ImapInput, identity: Option<&MailIdentity>) -> Result<String> {
+        let here = self.store.imap_accounts()?;
+        let address = identity.map(|i| i.address.as_str()).unwrap_or(&input.user);
+        let numbered = (2..100).map(|n| format!("{} {n}", input.name));
+        // (The same mailbox tried again, its first try still open, keeps its name.)
+        let other = |host: &str, user: &str| !same_mailbox((host, user), (&input.host, &input.user));
+        for name in [input.name.clone(), address.to_owned()].into_iter().chain(numbered) {
+            let taken = here.iter().any(|c| c.display.eq_ignore_ascii_case(&name) || c.name.eq_ignore_ascii_case(&name))
+                || self.google_config(&name)?.is_some()
+                || self.others_copy(&name, address)?
+                || self.flows.values().any(|g| g.name == name)
+                || self.prepared.values().any(|p| p.expires > Instant::now() && p.input.name.eq_ignore_ascii_case(&name) && other(&p.input.host, &p.input.user))
+                || self.adding.values().any(|(of, host, user)| of.eq_ignore_ascii_case(&name) && other(host, user));
+            if !taken {
+                return Ok(name);
+            }
+        }
+        Err(Fault::Invalid)
+    }
     fn identity(i: &MailIdentity) -> Result<()> {
         if i.name.is_empty()
             || i.name.len() > 4096
@@ -3593,28 +3649,41 @@ impl Worker {
         if self.fixture && !public && input.test_ca.is_none() {
             input.test_ca = inbox_source::lab_var_os!("INBOX_FIXTURE_CA").map(PathBuf::from);
         }
-        if add
-            && (self.google_config(&input.name)?.is_some()
-                || self.flows.values().any(|g| g.name == input.name))
-        {
-            return Err(Fault::Invalid);
+        if add {
+            if self.mailbox_here(&input)? {
+                return Err(Self::already_here());
+            }
         }
-        if add
-            && self
-                .store
-                .imap_accounts()?
-                .iter()
-                .any(|c| c.display == input.name || c.name == input.name)
-        {
-            return Err(Fault::Invalid);
+        // Here as a copy from another of the person's computers: this is the sign-in it lacks, under
+        // whatever name it was typed (the iPhone gives the whole address), not a second account.
+        let mut copy = None;
+        if add && self.peers.is_some() {
+            copy = self.store.copied_mailbox(&input.host, input.port, &input.user)?;
+            // The same address by another way in (another port, through Google there): said, before the
+            // password goes anywhere, not made a second account.
+            if copy.is_none() && self.store.copied_address(identity.as_ref().map_or(&input.user, |i| &i.address))? {
+                return Err(Self::already_here());
+            }
         }
-        let key = self.account_key("imap", &input.name)?;
+        let key = if let Some((a, name, user)) = copy {
+            input.name = name;
+            input.user = user;
+            a
+        } else {
+            if add {
+                input.name = self.free_name(&input, identity.as_ref())?;
+            }
+            self.account_key("imap", &input.name)?
+        };
         let fixture = self.fixture;
         // Its outgoing server: the person's own choice, or the one its discovery named on the
         // account's own server. Tested with the same sign-in as the account is added, so that it
         // can send once it is here. Remote adds resolve and pin both endpoints before dialing.
         if input.smtp.as_ref().is_some_and(|h| h.chosen && !Self::outgoing_host(&h.host, h.port, fixture)) {
             return Err(Fault::Invalid);
+        }
+        if add {
+            self.adding.insert(id, (input.name.clone(), input.host.clone(), input.user.clone()));
         }
         let smtp = input.smtp.clone().filter(|h| add && (h.chosen || submission::same_server(&h.host, &input.host) && (!fixture || source_imap::loopback(&h.host))));
         self.jobs.spawn(async move {
@@ -3748,13 +3817,16 @@ impl Worker {
             h.chosen &= !public;
             self.send_setup.hint(d.account.clone(), h);
         }
-        if self
-            .store
-            .imap_accounts()?
-            .iter()
-            .any(|c| c.display == i.name || c.name == i.name)
-            || self.google_config(&i.name)?.is_some()
-            || self.flows.values().any(|g| g.name == i.name)
+        // (Asked for twice at once, or under two names.)
+        if self.mailbox_here(&i)? {
+            return Err(Self::already_here());
+        }
+        // (A copy that gets its sign-in keeps its name, also beside another account's.)
+        let joins = self.peers.is_some() && self.store.copied_mailbox(&i.host, i.port, &i.user)?.is_some_and(|(a, ..)| a == d.account);
+        if !joins
+            && (self.store.imap_accounts()?.iter().any(|c| c.display == i.name || c.name == i.name)
+                || self.google_config(&i.name)?.is_some()
+                || self.flows.values().any(|g| g.name == i.name))
         {
             return Err(Fault::Invalid);
         }
@@ -3816,32 +3888,44 @@ impl Worker {
         if self.accounts.values().filter(|w| w.job.is_some()).count() >= reconnect::PLACES {
             return Err(Fault::Full);
         }
+        // A refused password is tried by a look at the mail alone, which hears what the server says is
+        // wrong; what waits goes once it is taken. And only as the person asks, or at its time while a
+        // refusal is waited out: a change made meanwhile, theirs or the app's own (an old sign-in code
+        // put away), waits here and asks the server nothing.
+        let proving = self.proving(a);
+        let asked = self.accounts.get_mut(a).is_some_and(|w| std::mem::take(&mut w.asked));
+        let unsure = self.accounts.get(a).is_some_and(|w| w.refusals > 0);
+        if id.is_none() && !asked && (proving || unsure && self.accounts.get(a).is_some_and(|w| w.due > Instant::now())) {
+            return Ok(());
+        }
+        let look_only = proving || unsure;
         if let Some(w) = self.accounts.get_mut(a) {
+            w.held_back |= look_only;
             w.tries.begins(Instant::now());
         }
         let (sends, changes) = self.accounts.get(a).map_or((true, true), |w| (w.sends.ready(), w.changes.ready()));
-        if sends && let Some(op) = self.store.next_submission(a, submission::now())? {
+        if !look_only && sends && let Some(op) = self.store.next_submission(a, submission::now())? {
             return self.start_delivery(op, id, page_limit, false, false);
         }
         // What was frozen here is sent from here; the rest is the lead's.
         if self.peers.is_some() && !self.fetches(a) {
-            return self.follow(a, id);
+            return if look_only { self.look_itself(a, id) } else { self.follow(a, id) };
         }
         if self.peers.is_some() {
             self.return_stale_now();
         }
-        if changes && id.is_none() && page_limit.is_none() && self.look_between(a)? {
+        if !look_only && changes && id.is_none() && page_limit.is_none() && self.look_between(a)? {
             return Ok(());
         }
-        if changes && self.start_batch(a, id, page_limit)? {
+        if !look_only && changes && self.start_batch(a, id, page_limit)? {
             return Ok(());
         }
-        if changes && let Some(j) = self.store.next_write(a, 0)? {
+        if !look_only && changes && let Some(j) = self.store.next_write(a, 0)? {
             return self.start_write(j, id, page_limit);
         }
         self.store
             .mark_check(a, jiff::Timestamp::now().as_millisecond())?;
-        let remote = self.remote(a)?;
+        let remote = self.reach(a, look_only)?;
         if id.is_some() {
             self.cancel_snippet(a);
         }
@@ -4256,7 +4340,10 @@ impl Worker {
         w.next_head = Instant::now() + Duration::from_secs(if fronting { 8 } else { 2 });
         w.request = id;
         w.delta = Delta::default();
-        w.state = SyncState::Syncing { pages: 0 };
+        // "Needs to be signed in again" stands until the server takes the password.
+        if !proving {
+            w.state = SyncState::Syncing { pages: 0 };
+        }
         self.notify_account(a);
         Ok(())
     }
@@ -4350,6 +4437,7 @@ impl Worker {
                     if d.source_kind == "imap" {
                         self.store.forget_folders(&a, &keep)?;
                     }
+                    self.password_taken(&a)?;
                     let caps_changed = self.store.update_caps(&a, &caps)?;
                     let after = self
                         .store
@@ -4604,7 +4692,7 @@ impl Worker {
             self.aplos_auto_catchup();
         }
         if r.as_ref()
-            .is_err_and(|f| f.unavailable() || *f == Fault::AuthRequired)
+            .is_err_and(|f| f.unavailable() || *f == Fault::AuthRequired || matches!(f, Fault::Provider(p) if p.needs_person()))
         {
             self.pause_warm(a);
         }
@@ -4619,12 +4707,20 @@ impl Worker {
         } else {
             r
         };
+        let (r, named) = self.weigh_refusal(a, r);
+        let proving = self.proving(a);
+        let doubt = self.doubt(a);
         let r = r.and_then(|complete| {
             self.store
                 .record_sync_time(a, jiff::Timestamp::now().as_millisecond())?;
             Ok(complete)
         });
-        crate::log::ok_or_note("record sync outcome", self.store.note_sync_outcome(a, r.as_ref().err().map(ToString::to_string).as_deref()));
+        // (Pressed without a network: why the password was refused stays known.)
+        let still_refused = proving && matches!(&r, Err(f) if f.unavailable());
+        if !still_refused { crate::log::ok_or_note("record sync outcome", self.store.note_sync_outcome(a, r.as_ref().err().map(|f| match named {
+            Some(reason) => format!("{f} (reason={reason})"),
+            None => f.to_string(),
+        }).as_deref())); }
         let watched = self.watched(a);
         let Some(w) = self.accounts.get_mut(a) else {
             return;
@@ -4643,7 +4739,14 @@ impl Worker {
                 w.tries.heard();
                 w.fail_since = None;
                 w.sign_in_reason = None;
+                w.refusals = 0;
+                w.refused_at = None;
+                signin::open(&self.dir, a);
                 w.due = Instant::now() + live::interval(self.poll, self.foreground || watched, self.idlers.contains_key(a), self.google_clients.contains_key(a));
+                // The password was taken again: what waited for that goes now.
+                if std::mem::take(&mut w.held_back) {
+                    w.due = Instant::now();
+                }
                 w.state = SyncState::Idle;
             }
             // The person's own client refused (its secret changed, it was deleted or disabled):
@@ -4653,7 +4756,7 @@ impl Worker {
                 // Round 12: else why Google refused the refresh ("grantEnded": expired or
                 // revoked), which used to read only as "needs to be signed in again".
                 let refused = self.google_clients.get(a).and_then(|c| c.api.refusal());
-                w.sign_in_reason = google_clients::client_trouble(&f).or(refused).or_else(|| self.store.google_accounts().ok().and_then(|v| v.into_iter().find(|c| c.id == *a)).and_then(|c| c.sign_in_reason));
+                w.sign_in_reason = google_clients::client_trouble(&f).or(named).or(refused).or_else(|| self.store.google_accounts().ok().and_then(|v| v.into_iter().find(|c| c.id == *a)).and_then(|c| c.sign_in_reason));
                 w.fail_since.get_or_insert(submission::now());
                 w.state = SyncState::SignInNeeded;
                 let saved = if self.google_clients.contains_key(a) {
@@ -4696,8 +4799,10 @@ impl Worker {
                 w.fail_since.get_or_insert(submission::now());
                 // A send waiting: at most 30 s between tries for as long as it waits (a long outage
                 // too: it goes within 30 s of the server's return, not on the sync backoff).
-                let sending = self.store.next_hold(a).ok().flatten().is_some();
+                // (Not a refused password: a server may lock an account that is tried too often.)
+                let sending = self.store.next_hold(a).ok().flatten().is_some() && f.code() != signin::UNSURE;
                 let delay = if sending { delay.min(Duration::from_secs(30)) } else { delay };
+                let delay = if f.code() == signin::UNSURE { doubt } else { delay };
                 let delay = if let Some(secs) = f.retry_after() {
                     let inventory_wait = w.cooldown.lock().unwrap_or_else(|p| p.into_inner()).recovering();
                     let seconds = if inventory_wait { secs } else { secs.saturating_add(1) };
@@ -4724,7 +4829,10 @@ impl Worker {
                     delay
                 };
                 w.due = Instant::now() + delay;
-                w.state = SyncState::Retry { cause: f, delay };
+                // Offline while a refused password is tried again: it is still the password.
+                if !proving {
+                    w.state = SyncState::Retry { cause: f, delay };
+                }
             }
         }
         let req = w.request.take();
@@ -5433,6 +5541,7 @@ impl Worker {
                 input,
                 result,
             } => {
+                self.adding.remove(&id);
                 let r = result.and_then(|(d, c, smtp, heads)| match mode {
                     DialMode::Add => {
                         let a = d.account.clone();
@@ -5669,6 +5778,14 @@ async fn send_page(send: &mpsc::Sender<Push>, a: &str, epoch: u64, stream: &str,
     send.send(Push::Page { a: a.to_owned(), epoch, stream: stream.to_owned(), page, ends_page: false, ack: tx }).await.map_err(|_| Fault::Closed)?;
     rx.await.map_err(|_| Fault::Closed)?
 }
+/// Two sign-ins (server, user name) to one mailbox. Gmail has several names for its server, and takes
+/// an address in several spellings.
+fn same_mailbox(a: (&str, &str), b: (&str, &str)) -> bool {
+    if inbox_api::rewrites_from(a.0) && inbox_api::rewrites_from(b.0) {
+        return inbox_store::same_google_address(a.1, b.1);
+    }
+    a.0.trim_end_matches('.').eq_ignore_ascii_case(b.0.trim_end_matches('.')) && a.1.eq_ignore_ascii_case(b.1)
+}
 async fn connect(
     c: ImapAccount,
     dir: PathBuf,
@@ -5676,6 +5793,10 @@ async fn connect(
     known: source_imap::Known,
     preview: bool,
 ) -> Result<Imap> {
+    let round = source_imap::HISTORY.try_with(|_| ()).is_ok();
+    if !round {
+        signin::pass(&dir, &c.name)?;
+    }
     // Before any sign-in is read.
     let at = network::mail_server(&c).await?;
     // Round 12: an OAuth (Microsoft) account connects with an access token, SASL XOAUTH2.
@@ -5706,10 +5827,13 @@ async fn connect(
         .await
         .map_err(|_| Fault::Credentials)??,
     };
-    // A kept password the server turns down is asked for at once, whatever the server says of it: any
-    // other failure is tried again by itself. (One that went once the password was sent says so, for
-    // whoever decides when: reconnect.rs.)
-    let refused = |e: s::SourceError| if matches!(&e, s::SourceError::Provider(p) if p.needs_person()) { Fault::AuthRequired } else { e.into() };
+    // (One that went once the password was sent says so, for whoever decides when to try again:
+    // reconnect.rs.)
+    // A round alone takes a password the server says is wrong for what it is (signin.rs). To anything
+    // else that is a sign-in that's needed: a change or a send would take it for a refusal of its own.
+    // (As with Microsoft's own sign-in, whose refusals are final.)
+    let by_round = round && !config.xoauth2;
+    let refused = |e: s::SourceError| if !by_round && matches!(&e, s::SourceError::Provider(p) if p.needs_person()) { Fault::AuthRequired } else { e.into() };
     if preview { Imap::preview_session(&config, &pw).await } else { Imap::connect_telling(&config, &pw, known).await }.map_err(refused)
 }
 

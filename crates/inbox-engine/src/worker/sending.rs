@@ -67,13 +67,9 @@ impl Worker {
             return Ok(());
         }
         let Ok(c) = self.config(a) else { return Ok(()) };
-        // Microsoft accounts are given theirs as they sign in.
-        if c.oauth.is_some() || self.store.receive_only(a)? {
-            return Ok(());
-        }
-        // Its password was refused, and the outgoing server would be asked with the same one, over and
-        // over: once the person has signed in again.
-        if self.store.imap_signin_needed(a)? {
+        // Microsoft accounts are given theirs as they sign in. A password its server refuses isn't
+        // tried at the outgoing one either; signed in again, the account is looked at anew.
+        if c.oauth.is_some() || self.store.receive_only(a)? || self.store.imap_signin_needed(a)? || self.waits_out(a) {
             return Ok(());
         }
         let hint = self.send_setup.hints.get(a).cloned();
@@ -119,7 +115,7 @@ impl Worker {
                     let settings = SmtpSettings { host, port, starttls, user: c.user.clone(), credential: None, sent: sent.clone(), filing: inbox_store::submission::SentFiling::Observe };
                     let tried = async {
                         let client = submission::smtp(&c, &settings, &dir, fixture, None, None)?;
-                        client.test().await?;
+                        client.test_sign_in().await?;
                         let size = client.size_limit().await.ok().flatten();
                         Ok::<_, Fault>(size)
                     }
@@ -160,6 +156,12 @@ impl Worker {
             }
             Err(f) => {
                 let tries = tries.saturating_add(1);
+                // The password turned down there: once more, then not again in this run.
+                if f == Fault::AuthRequired && tries > 1 {
+                    crate::log::note("outgoing server", format!("{a}: its outgoing server refused the password"));
+                    self.send_setup.checks.remove(&a);
+                    return;
+                }
                 let wait = (FIRST_RETRY * 2u32.saturating_pow(tries - 1)).min(LAST_RETRY);
                 crate::log::note("outgoing server", format!("{a}: no outgoing server set up ({f:?}); again in {} s", wait.as_secs()));
                 self.send_setup.checks.insert(a.clone(), Check::Failed { retry: Instant::now() + wait, tries });

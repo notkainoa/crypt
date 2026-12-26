@@ -450,7 +450,7 @@ pub struct Applied {
 }
 // Created on the first import. SQLite's schema metadata lookup adds no statement to
 // single-server reads and also works on reader connections opened before the first copy.
-const IMPORT_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS repl_import(a TEXT PRIMARY KEY,seed TEXT) WITHOUT ROWID;
+pub(crate) const IMPORT_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS repl_import(a TEXT PRIMARY KEY,seed TEXT) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS copy_ordinal ON peer_entry_order(a,ordinal);
     CREATE TRIGGER IF NOT EXISTS copy_next_ordinal AFTER INSERT ON entries
     WHEN EXISTS(SELECT 1 FROM peer_entry_order WHERE a=new.a)
@@ -479,6 +479,44 @@ impl Store {
             )
             .optional()?;
         data.as_deref().map(parse).transpose()
+    }
+    /// This very mailbox, here only as a copy from another of the person's computers: its account, its
+    /// name, and its user name as it is there. A copy says of its mailbox only the mark of server, port
+    /// and user name as typed there; what was typed here in other capitals, or in another of Gmail's
+    /// spellings, is tried as the copy's address has it.
+    pub fn copied_mailbox(&self, host: &str, port: u16, user: &str) -> Result<Option<(String, String, String)>> {
+        if !self.has_imports()? {
+            return Ok(None);
+        }
+        let copies: Vec<(String, String)> = self
+            .db
+            .prepare("SELECT c.a,ac.name FROM peer_catalog c JOIN accounts ac ON ac.id=c.a ORDER BY c.a")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (a, name) in copies {
+            let Some(c) = Self::unsigned_catalog(&self.db, &a)?.filter(|c| c.kind == "imap") else { continue };
+            let there = c.endpoint.filter(|mine| crate::same_google_address(mine, user));
+            for user in [Some(user.to_owned()), Some(user.to_lowercase()), there].into_iter().flatten() {
+                if c.imap_mailbox == Some(crate::imap::mailbox_digest(host, port, &user)) {
+                    return Ok(Some((a, name, user)));
+                }
+            }
+        }
+        Ok(None)
+    }
+    /// Whether an account with this address is here only as a copy from another of the person's
+    /// computers, whatever it signs in with there.
+    pub fn copied_address(&self, address: &str) -> Result<bool> {
+        if !self.has_imports()? {
+            return Ok(false);
+        }
+        let copies: Vec<String> = self.db.prepare("SELECT a FROM peer_catalog")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for a in copies {
+            if Self::unsigned_catalog(&self.db, &a)?.and_then(|c| c.endpoint).is_some_and(|mine| crate::same_google_address(&mine, address)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub fn peer_account_id(&self, name: &str) -> Result<Option<String>> {
         if !self.has_imports()? {
@@ -803,7 +841,7 @@ fn conversation(stmt: &mut rusqlite::Statement, a: &str, id: &str) -> Result<Ite
         state: data.as_deref().map(parse).transpose()?,
     })
 }
-fn catalog(db: &Connection, a: &str) -> Result<Item> {
+pub(crate) fn catalog(db: &Connection, a: &str) -> Result<Item> {
     let data: String = db.prepare(CATALOG)?.query_row([a], |r| r.get(0))?;
     let mut c: Catalog = parse(&data)?;
     if c.kind == "imap" {

@@ -223,14 +223,16 @@ impl Worker {
         let mut mids: Vec<String> = self.store.continued_mid(id)?.into_iter().collect();
         mids.extend(Some(prev_mid.clone()).filter(|m| !m.is_empty()));
         let sent_box = self.store.sent_box(&a).unwrap_or_default();
-        self.store.draft_save_begin(id, &a, &f.mid, Some(&marker))?;
-        self.draft_notify(id, &a, DraftServer::Saving);
-        self.drafts.running.insert(id.to_owned());
-        let remote = self.remote(&a)?;
-        let dir = self.dir.clone();
         // Round 11: a draft begun elsewhere as a new message names no thread (its own draft's
         // thread is refused by Google once that draft is replaced: the 400 invalidArgument).
         let thread = self.store.usable_thread(&a, d.thread.as_deref())?;
+        // (Before it counts as running: only the save's own end takes it from there, and one that can't
+        // begin, its account waiting out a refused password, was never saved again.)
+        let remote = self.remote(&a)?;
+        let dir = self.dir.clone();
+        self.store.draft_save_begin(id, &a, &f.mid, Some(&marker))?;
+        self.draft_notify(id, &a, DraftServer::Saving);
+        self.drafts.running.insert(id.to_owned());
         let (rev, raw, id1, a1, tries) = (d.revision, f.raw, id.to_owned(), a.clone(), row.attempt);
         self.jobs.spawn(async move {
             let result = caught("draft", async {
