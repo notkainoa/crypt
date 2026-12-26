@@ -47,14 +47,14 @@ impl Worker {
         let test = self.fixture;
         crate::log::note("unsubscribe: handed to OpenCode's agent", &host);
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("unsubscribe", async {
                 // One-click's own rule for where a message may send anyone (nothing is sent here).
                 source_gmail::one_click_gate(&url, test).await.map_err(Fault::from)?;
                 if !client.answers().await {
                     return Ok(Outcome::Away);
                 }
                 Ok(session::unsubscribe(&client.base, &client.password, &url, &address, &title).await)
-            }
+            })
             .await;
             Done::UnsubscribedAgent { id, a, message, run: Run(place), result }
         });

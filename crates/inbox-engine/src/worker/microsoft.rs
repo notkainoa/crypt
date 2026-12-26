@@ -81,7 +81,7 @@ impl Worker {
         let fixture = self.fixture;
         let (key1, name, input1) = (key.clone(), input.name.clone(), input.clone());
         let job = self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("signIn", async {
                 let flow = ms::Flow::begin(&client, input1.paste, hint.as_deref()).await?;
                 push.send(Push::Authorization(Authorization {
                     request: id,
@@ -117,7 +117,7 @@ impl Worker {
                 d.identity.endpoint = Some(address.clone());
                 let refresh = grant.refresh.ok_or(Fault::AuthRequired)?;
                 Ok::<MsSignedIn, Fault>((refresh, address, d, source.capabilities().join(" ")))
-            }
+            })
             .await;
             Done::Microsoft { id, input: input1, key: key1, result }
         });

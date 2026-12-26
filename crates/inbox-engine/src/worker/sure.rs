@@ -181,7 +181,7 @@ impl Worker {
         // Behind the person's own reading and new mail, unless they wait for it.
         let lane = Lane::new(if matches!(after, After::Nothing) { Priority::Prefetch } else { Priority::Interactive });
         self.jobs.spawn(async move {
-            let result = lane.run(async {
+            let result = caught("sent", lane.run(async {
                 let (src, _, _) = remote.open_source(&dir, false).await?;
                 let mut seen = vec![];
                 for (op, p, alike) in asked {
@@ -195,7 +195,7 @@ impl Worker {
                     }
                 }
                 Ok(seen)
-            })
+            }))
             .await;
             Done::Sure { a, after, result }
         });

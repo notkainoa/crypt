@@ -233,7 +233,7 @@ impl Worker {
         let thread = self.store.usable_thread(&a, d.thread.as_deref())?;
         let (rev, raw, id1, a1, tries) = (d.revision, f.raw, id.to_owned(), a.clone(), row.attempt);
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("draft", async {
                 let (src, _, _) = remote.open_source(&dir, false).await?;
                 // Not a draft there any more: sent from another device, or deleted there (round 11:
                 // was made anew without a word, so a send here then went a second time). Round 12:
@@ -304,7 +304,7 @@ impl Worker {
                     (saved, _) => saved?,
                 };
                 Ok::<_, Fault>(Saved::Copy(saved))
-            }
+            })
             .await;
             Done::DraftSaved { id: id1, a: a1, rev, result }
         });

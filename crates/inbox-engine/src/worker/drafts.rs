@@ -65,7 +65,7 @@ impl Worker {
         let account = a.to_owned();
         self.cleaning.insert(account.clone());
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("draft", async {
                 let (src, _, _) = remote.open_source(&dir, false).await?;
                 let mut done = vec![];
                 for e in due {
@@ -77,7 +77,7 @@ impl Worker {
                     }
                 }
                 Ok(done)
-            }
+            })
             .await;
             Done::DraftCleanup { a: account, id, result }
         });

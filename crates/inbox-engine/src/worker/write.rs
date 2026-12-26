@@ -104,7 +104,7 @@ impl Worker {
         let mine = self.open.generation.load(Ordering::SeqCst);
         let generation = self.open.generation.clone();
         self.jobs.spawn(async move {
-            let written = generate(&client, &text, &signature, &model).await;
+            let written = caught_or("written draft", generate(&client, &text, &signature, &model), || no_words(WriteProblem::Empty)).await;
             // Connected or disconnected since it was asked: its answer is dropped.
             let written = if generation.load(Ordering::SeqCst) == mine {
                 written
@@ -217,7 +217,7 @@ pub(super) async fn generate(c: &opencode::Client, prompt: &str, signature: &str
 }
 
 /// An answer with no words, and why.
-fn no_words(problem: WriteProblem) -> Written {
+pub(super) fn no_words(problem: WriteProblem) -> Written {
     Written {
         text: String::new(),
         problem: Some(problem),

@@ -771,9 +771,11 @@ impl Line {
 }
 /// Read these messages, four at a time at most, into `results` as each is answered: whoever stops
 /// waiting has those that came. Each is sent only if it may still go when its turn comes, and
-/// OpenCode is still what answers.
+/// OpenCode is still what answers. A break ends only what it happened in: when it was looked for, it counts
+/// as away (asked again later, each time after a longer wait); in one message, that one has no answer (it
+/// isn't asked about again).
 async fn read_all(client: &Client, model: &OpenCodeModel, letters: Vec<Letter>, line: Line, results: &mut Vec<Read>) {
-    if !client.answers().await {
+    if !caught_or("OpenCode", client.answers(), || false).await {
         results.extend(letters.into_iter().map(|l| (l.account, l.entry, Err(Refused::Away))));
         return;
     }
@@ -783,12 +785,15 @@ async fn read_all(client: &Client, model: &OpenCodeModel, letters: Vec<Letter>, 
         let (client, model, gate, line) = (client.clone(), model.clone(), gate.clone(), line.clone());
         set.spawn(async move {
             let _slot = gate.acquire().await;
-            let there = client.answers().await;
-            // (Looked at last: nothing is waited for between this and the sending.)
-            if !line.holds() {
-                return None;
-            }
-            let outcome = if there { read(&client, &model, &letter).await } else { Err(Refused::Away) };
+            let one = async {
+                let there = client.answers().await;
+                // (Looked at last: nothing is waited for between this and the sending.)
+                if !line.holds() {
+                    return None;
+                }
+                Some(if there { read(&client, &model, &letter).await } else { Err(Refused::Away) })
+            };
+            let outcome = caught_or("read by OpenCode", one, || Some(Err(Refused::NoAnswer))).await?;
             Some((letter.account, letter.entry, outcome))
         });
     }
@@ -954,7 +959,7 @@ impl Worker {
             self.reply(id, Ok(Answer::OpenCode(status)));
             return;
         }
-        self.jobs.spawn(async move { Done::OpenCodeLooked { id, here: look().await } });
+        self.jobs.spawn(async move { Done::OpenCodeLooked { id, here: caught_or("OpenCode", look(), || OpenCodeHere::Stopped).await } });
     }
     pub(super) fn open_looked(&mut self, id: u64, here: OpenCodeHere) {
         if here == OpenCodeHere::Running && matches!(self.open.problem, Some(OpenCodeProblem::Start | OpenCodeProblem::Old)) {
@@ -993,7 +998,7 @@ impl Worker {
         let optional = password.filter(|p| !p.is_empty());
         let typed = address.is_some();
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught_or("OpenCode", async {
                 if start {
                     tokio::task::spawn_blocking(start_program).await.map_err(|_| Failed::Start)??;
                 }
@@ -1010,15 +1015,18 @@ impl Worker {
                 };
                 let models = models_once_ready(&client).await?;
                 Ok((client, models))
-            }
+            }, || Err(Failed::Absent))
             .await;
-            let here = match &result {
-                _ if typed => None,
-                Ok(_) => Some(OpenCodeHere::Running),
-                // (Not `look`: something may be there that isn't it.)
-                Err(Failed::Absent | Failed::Start | Failed::Old) => Some(not_running()),
-                Err(_) => Some(look().await),
-            };
+            let here = caught_or("OpenCode", async {
+                match &result {
+                    _ if typed => None,
+                    Ok(_) => Some(OpenCodeHere::Running),
+                    // (Not `look`: something may be there that isn't it.)
+                    Err(Failed::Absent | Failed::Start | Failed::Old) => Some(not_running()),
+                    Err(_) => Some(look().await),
+                }
+            }, || None)
+            .await;
             Done::OpenCodeConnected {
                 id,
                 generation,

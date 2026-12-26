@@ -526,9 +526,7 @@ impl Worker {
             let ask = rule_request(sentence, &model, std::iter::empty());
             let generation = self.open.generation.load(std::sync::atomic::Ordering::SeqCst);
             self.jobs.spawn(async move {
-                let merged = opencode::decision_rows(&client, &ask)
-                    .await
-                    .and_then(|rows| merge_rule(&local, &ask, &rows));
+                let merged = caught_or("rule", async { opencode::decision_rows(&client, &ask).await.and_then(|rows| merge_rule(&local, &ask, &rows)) }, || None).await;
                 Done::RuleRead {
                     id,
                     generation,

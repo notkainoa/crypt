@@ -175,7 +175,7 @@ impl Worker {
         }
         let (a, file) = (acc.id.clone(), acc.config.clone());
         self.jobs.spawn(async move {
-            let result = api.refresh_now().await.map_err(Fault::from);
+            let result = caught("signIn", async { api.refresh_now().await.map_err(Fault::from) }).await;
             Done::AdoptionProved { a, file, client, result }
         });
     }
@@ -274,7 +274,7 @@ impl Worker {
         let token = secrets::open(&self.dir, &o.credential, &o.host, self.fixture, self.fixture).and_then(|v| v.get()).map_err(|_| Fault::Credentials)?;
         let (base, a) = (c.base, a.to_owned());
         self.jobs.spawn(async move {
-            let result = oauth::revoke(base.as_deref(), &token).await.map_err(Fault::from);
+            let result = caught("signIn", async { oauth::revoke(base.as_deref(), &token).await.map_err(Fault::from) }).await;
             Done::OldGrantRevoked { id, a, result }
         });
         Ok(())
@@ -360,12 +360,15 @@ impl Worker {
         };
         let base = api_base.clone();
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("signIn", async {
+                async {
                 let cfg = oauth::Config::parse(&c.text)?;
                 oauth::check_client(base.as_deref(), &cfg).await
             }
             .await
-            .map_err(Fault::from);
+            .map_err(Fault::from)
+            })
+            .await;
             Done::ClientChecked { id, add, candidate: c, host, result }
         });
         Ok(None)

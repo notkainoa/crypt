@@ -1585,7 +1585,7 @@ impl Worker {
                     // Past every feed's end: a lead answers nothing new, another says who leads.
                     let said = tokio::time::timeout(
                         Duration::from_secs(10),
-                        peers.changes(&peer, &a, i64::MAX as u64, None, Duration::ZERO),
+                        caught_or("server", peers.changes(&peer, &a, i64::MAX as u64, None, Duration::ZERO), || Err(crate::mesh::PeerError::Invalid)),
                     )
                     .await;
                     let (lead, term) = match said {
@@ -1993,7 +1993,7 @@ impl Worker {
                         }
                     }
                 };
-                let ok = tokio::time::timeout(Duration::from_secs(30), asked)
+                let ok = tokio::time::timeout(Duration::from_secs(30), caught_or("reach", asked, || false))
                     .await
                     .unwrap_or(false);
                 Done::Mesh(Came::Reached { a, serial, ok })

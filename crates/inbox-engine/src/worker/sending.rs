@@ -100,7 +100,7 @@ impl Worker {
         let (dir, fixture, epoch, account) = (self.dir.clone(), self.fixture, self.accounts.get(a).map_or(0, |w| w.epoch), a.to_owned());
         crate::log::note("outgoing server", format!("{a}: setting up its outgoing server"));
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("signIn", async {
                 let found: Vec<(String, u16, bool)> = match hint {
                     Some(h) => vec![(h.host, h.port, matches!(h.tls, Tls::Starttls))],
                     None if fixture => vec![],
@@ -130,7 +130,7 @@ impl Worker {
                     }
                 }
                 Err(last)
-            }
+            })
             .await;
             Done::SmtpSetUp { a: account, epoch, result }
         });

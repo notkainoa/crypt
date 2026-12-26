@@ -1,3 +1,4 @@
+mod broke;
 mod carry;
 mod check;
 mod damage;
@@ -47,6 +48,7 @@ mod screener;
 mod ai_triage;
 mod addresses;
 mod ai_chat;
+use broke::{broke, caught, caught_or};
 use super::*;
 use inbox_source::{self as s, Source};
 use inbox_store::{ImapAccount, Store};
@@ -1072,7 +1074,8 @@ attach::clean_partial(&o.profile);
           let id=w.step_id;w.step_id+=1;w.check_steps.lock().unwrap_or_else(|p|p.into_inner()).insert(id,reply);
           if let Err(f)=w.command(id,command,Asker::ThisComputer).await{w.reply(id,Err(f))}
         },other=>w.push_page(other).await}},
-        done=w.jobs.join_next(), if !w.jobs.is_empty()=>match done{Some(Ok(d))=>w.finish(d).await,Some(Err(e)) if e.is_cancelled()=>(),_=>break},
+        // (A job that a fault ended after its work, in what it says: nothing waits for it any more.)
+        done=w.jobs.join_next(), if !w.jobs.is_empty()=>match done{Some(Ok(d))=>w.finish(d).await,Some(Err(e)) if !e.is_cancelled()=>crate::log::note("a job broke as it ended",""),_=>()},
         _=tokio::time::sleep_until(due.unwrap_or_else(Instant::now).into()), if due.is_some()=>{
           // Each at most once here: one that can't start is due again later.
           for _ in 0..w.accounts.len(){
@@ -1463,12 +1466,12 @@ impl Worker {
         let epoch = self.accounts.get(a).ok_or(Fault::Invalid)?.epoch;
         let a1 = a.to_owned();
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("counts", async {
                 let (src, _, _) = remote.open_source(&dir, false).await?;
                 let counts = src.place_counts(&places).await?;
                 let _closed = src.close().await;
                 Ok::<_, Fault>(counts)
-            }
+            })
             .await;
             Done::StepCounts { request, a: a1, epoch, result }
         });
@@ -1653,7 +1656,7 @@ impl Worker {
                 self.jobs.spawn(async move {
                     Done::FinishedCheck {
                         request: id,
-                        result: check::run(id, from, to, reply, push, progress, wake).await,
+                        result: caught("check", check::run(id, from, to, reply, push, progress, wake)).await,
                     }
                 });
                 return Ok(());
@@ -1686,10 +1689,10 @@ impl Worker {
                         let remote = self.remote(&account)?;
                         let dir = self.dir.clone();
                         self.jobs.spawn(async move {
-                            let result = async {
+                            let result = caught("check", async {
                                 let (src, _, _) = remote.open_source(&dir, false).await?;
                                 Ok(src.send_as().await?)
-                            }
+                            })
                             .await;
                             Done::CheckIdentities {
                                 id,
@@ -1773,10 +1776,10 @@ impl Worker {
                     let entry = m.clone();
                     let epoch = self.accounts[&a].epoch;
                     self.jobs.spawn(async move {
-                        let result = async {
+                        let result = caught("draft", async {
                             let (src, _, _) = remote.open_source(&dir, false).await?;
                             Ok(src.compose_headers(&entry).await?)
-                        }
+                        })
                         .await;
                         Done::Origin {
                             from,
@@ -1963,7 +1966,7 @@ impl Worker {
                     Answer::DiscoveredAccount { discovery: d, google_clients: if google { fits } else { vec![] } }
                 } else {
                     self.jobs.spawn(async move {
-                        let d = source_gmail::discover::discover(&address, public).await;
+                        let Ok(d) = caught("discover", async { Ok(source_gmail::discover::discover(&address, public).await) }).await else { return Done::FinishedCheck { request: id, result: Err(broke()) } };
                         let google = d.provider == source_gmail::discover::ProviderKind::Google;
                         if google {
                             *google::GOOGLE_HINT.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), d.address.clone()));
@@ -1982,7 +1985,7 @@ impl Worker {
                     Answer::Discovered(d)
                 } else {
                     self.jobs.spawn(async move {
-                        let d = source_gmail::discover::discover(&address, public).await;
+                        let Ok(d) = caught("discover", async { Ok(source_gmail::discover::discover(&address, public).await) }).await else { return Done::FinishedCheck { request: id, result: Err(broke()) } };
                         if d.provider == source_gmail::discover::ProviderKind::Google {
                             *google::GOOGLE_HINT.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), d.address.clone()));
                         }
@@ -2006,7 +2009,7 @@ impl Worker {
                     .map(|(r, s)| (r, Duration::from_secs(s)))
                     .collect();
                 self.jobs.spawn(async move {
-                    let result = api.probe_newest(&steps).await.map_err(Fault::from);
+                    let result = caught("check", async { api.probe_newest(&steps).await.map_err(Fault::from) }).await;
                     Done::FinishedCheck { request: id, result: result.map(Answer::QuotaProbed) }
                 });
                 return Ok(());
@@ -2121,13 +2124,13 @@ impl Worker {
                         let (ua, um) = (a.clone(), message.clone());
                         let test = self.fixture;
                         self.jobs.spawn(async move {
-                            let result = async {
+                            let result = caught("unsubscribe", async {
                                 let (src, _, _) = remote.open_source(&dir, false).await?;
                                 if src.one_click_check(&um).await.map_err(Fault::from)?.is_none() {
                                     return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "oneClickUnsigned")));
                                 }
                                 source_gmail::one_click_post(&url, test).await.map_err(Fault::from)
-                            }
+                            })
                             .await;
                             Done::Unsubscribed { id, result, a: ua, message: um }
                         });
@@ -2622,10 +2625,10 @@ impl Worker {
                     let remote = self.remote(&a)?;
                     let dir = self.dir.clone();
                     self.jobs.spawn(async move {
-                        let result = async {
+                        let result = caught("identities", async {
                             let (src, _, _) = remote.open_source(&dir, false).await?;
                             Ok(src.send_as().await?)
-                        }
+                        })
                         .await;
                         Done::IdentitiesRead { id, a, epoch, result }
                     });
@@ -2639,7 +2642,7 @@ impl Worker {
                 };
                 self.jobs.spawn(async move {
                     let g = source_gmail::Gmail::new(api, c.id.clone(), Some(c.email.clone()), vec![]);
-                    let result = Lane::new(Priority::Interactive).run(g.look_up(mid.as_deref(), &entries)).await.map_err(Fault::from);
+                    let result = caught("look", async { Lane::new(Priority::Interactive).run(g.look_up(mid.as_deref(), &entries)).await.map_err(Fault::from) }).await;
                     Done::LookedUp { id, a, result }
                 });
                 return Ok(());
@@ -2952,12 +2955,12 @@ impl Worker {
                 let dir = self.dir.clone();
                 let fixture = self.fixture;
                 self.jobs.spawn(async move {
-                    let result = async {
+                    let result = caught("folders", async {
                         Ok(connect(c, dir, fixture, vec![], false)
                             .await?
                             .writable_folders()
                             .await?)
-                    }
+                    })
                     .await;
                     Done::Policy {
                         id,
@@ -3609,7 +3612,7 @@ impl Worker {
                 writes: false,
                 at: vec![],
             };
-            let result = async {
+            let result = caught("signIn", async {
                 if public {
                     config.at = network::public_addresses(&config.host, config.port).await?;
                 }
@@ -3652,7 +3655,7 @@ impl Worker {
                     None => None,
                 };
                 Ok((d, source.capabilities().join(" "), tested))
-            }
+            })
             .await;
             Done::Dial {
                 id,
@@ -3681,7 +3684,7 @@ impl Worker {
         let epoch = self.accounts.get(&a).ok_or(Fault::Invalid)?.epoch;
         let fixture = self.fixture;
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("signIn", async {
                 let cfg = Config {
                     at: network::mail_server(&c).await?,
                     name: c.name,
@@ -3703,7 +3706,7 @@ impl Worker {
                     Err(e) if !cfg.at.is_empty() => Err(e.into()),
                     Err(e) => Err(diagnose::explained(e.into(), &cfg.host, cfg.port).await),
                 }
-            }
+            })
             .await;
             Done::Password {
                 id,
@@ -3857,7 +3860,8 @@ impl Worker {
         self.meta.history.write().unwrap_or_else(|p| p.into_inner()).insert(a.to_owned(), Arc::downgrade(&progress));
         let handle = self.jobs.spawn(async move {
             let mut pages = 0;
-            let result = loop {
+            let result = caught("round", async {
+                loop {
               use s::download::Download;
               let (wait, recovering) = {
                   let c = cooldown.lock().unwrap_or_else(|p| p.into_inner());
@@ -4196,7 +4200,9 @@ impl Worker {
               cooldown.lock().unwrap_or_else(|p| p.into_inner()).slow(f.retry_after());
               // Reopen from the last committed page (also required after BYE). The old session
               // has gone out of scope, so a retry never keeps two inventory connections open.
-            };
+            }
+            })
+            .await;
             Done::Sync {
                 a: a1,
                 epoch,
@@ -4538,7 +4544,7 @@ impl Worker {
         let Ok(google::Remote::Google(c, api)) = self.remote(a) else { return };
         let account = a.to_owned();
         let job = self.jobs.spawn(async move {
-            let result = Lane::new(Priority::Backfill)
+            let result = caught("files", Lane::new(Priority::Backfill)
                 .run(async {
                     let g = source_gmail::Gmail::new(api, c.id, Some(c.email), vec![]);
                     let (mut keys, mut page) = (vec![], None);
@@ -4551,8 +4557,8 @@ impl Worker {
                         }
                     }
                     Ok(keys)
-                })
-                .await;
+                }))
+            .await;
             Done::AttachScan { a: account, result }
         });
         self.scanning.insert(a.to_owned(), job);
@@ -4827,7 +4833,7 @@ impl Worker {
             false,
         )?;
         let handle = self.jobs.spawn(async move {
-            let result = lane
+            let result = caught("mail", lane
                 .run(async {
                     let mut candidates = candidates;
                     let mut metadata = None;
@@ -4938,8 +4944,8 @@ impl Worker {
                         let _ = cid;
                     }
                     Ok(Bodies::Parts(metadata, out, cut))
-                })
-                .await;
+                }))
+            .await;
             Done::Body {
                 id: serial,
                 key,
@@ -4984,10 +4990,13 @@ impl Worker {
         let epoch = self.accounts.get(&key.account).map_or(0, |w| w.epoch);
         let k2 = key.clone();
         self.jobs.spawn(async move {
-            let result = Lane::new(Priority::Interactive)
+            let result = caught("mail", async {
+                Lane::new(Priority::Interactive)
                 .run(source_gmail::Gmail::new(api, c.id, Some(c.email), vec![]).materialize_thread(&k2.id, 16 * 1024 * 1024))
                 .await
-                .map_err(Fault::from);
+                .map_err(Fault::from)
+            })
+            .await;
             Done::ThreadBodies { key: k2, epoch, result }
         });
         self.thread_bodies.insert(key.clone(), if id == 0 { vec![] } else { vec![(id, msg.to_owned())] });

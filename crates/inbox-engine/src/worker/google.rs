@@ -529,7 +529,7 @@ impl Worker {
         let mut generation = self.google_generation.subscribe();
         let port = self.google_port.clone();
         let job = self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("signIn", async {
                 let _port = tokio::time::timeout(Duration::from_secs(2), port.lock_owned()).await.ok();
                 let flow = Flow::begin_scope(
                     &client,
@@ -597,7 +597,7 @@ impl Worker {
                     r = rest => r,
                     _ = &mut cancel => Err(Fault::Stale),
                 }
-            }
+            })
             .await;
             Done::Google {
                 id,
@@ -741,7 +741,7 @@ impl Worker {
             return Err(Fault::Invalid);
         }
         self.jobs.spawn(async move {
-            let result = async {
+            let result = caught("look", async {
                 let (src, _, _) = remote.open_source(&dir, false).await?;
                 let mut boxes = BTreeMap::new();
                 let mut unread = 0;
@@ -793,7 +793,7 @@ impl Worker {
                     unread,
                     starred,
                 })
-            }
+            })
             .await;
             Done::Probe {
                 id,

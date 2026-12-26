@@ -63,7 +63,7 @@ impl Worker {
         }
         let a = a.to_owned();
         self.jobs.spawn(async move {
-            let result = tokio::time::timeout(PATIENCE, peers.hand(&lead, &a, jobs.clone()))
+            let result = tokio::time::timeout(PATIENCE, caught_or("server", peers.hand(&lead, &a, jobs.clone()), || Err(PeerError::Unreachable)))
                 .await
                 .unwrap_or(Err(PeerError::Unreachable));
             Done::Mesh(roles::Came::Hand(Came {
@@ -125,7 +125,7 @@ impl Worker {
         self.jobs.spawn(async move {
             for j in jobs {
                 let one = vec![j];
-                let result = tokio::time::timeout(PATIENCE, peers.hand(&lead, &a, one.clone()))
+                let result = tokio::time::timeout(PATIENCE, caught_or("server", peers.hand(&lead, &a, one.clone()), || Err(PeerError::Unreachable)))
                     .await
                     .unwrap_or(Err(PeerError::Unreachable));
                 if result.is_err() {
