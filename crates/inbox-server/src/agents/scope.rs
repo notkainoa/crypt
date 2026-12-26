@@ -84,15 +84,20 @@ fn policy(name: &str) -> Policy {
         "account_state" | "list_identities" | "sync_account" => Policy::Account,
         "update_conversations" => Policy::Update,
         "write_draft" | "send_email" => Policy::Write,
-        "send_draft" | "send_later" | "attach_bytes" | "attach_file" | "discard_draft" | "read_draft" | "remove_attachment" => Policy::OwnDraft,
+        "send_draft" | "send_later" | "attach_bytes" | "discard_draft" | "read_draft" | "remove_attachment" => Policy::OwnDraft,
         "undo" | "undo_send" | "reschedule_send" | "cancel_scheduled_send" | "send_status" => Policy::OwnOperation,
-        // Nothing of the mail: the agents and their hooks, how the app looks, this Mac's setup read.
-        "get_agent_scope" | "set_agent_scope" | "list_agents" | "list_hooks" | "hook_runs" | "upsert_hook" | "remove_hook" | "test_hook" | "set_hooks" | "list_actions" | "set_actions" | "list_views"
-        | "list_themes" | "install_theme" | "opencode_status" | "get_system_settings" | "current_mailbox" | "open_mailbox" | "open_split" | "sign_in_status" | "set_open_at_login" | "request_default_mail_app"
-        | "reset_appearance" | "get_keybindings" | "set_keybindings" | "list_macs" | "get_mac_reach" | "get_remote_access" | "list_devices" | "list_nearby_servers" => Policy::Open,
-        // A choice in Settings (get_*/set_*): no mail in any of them.
+        // Nothing of the mail: read-only status/setup views, removing own older hooks, and narrowing own scope.
+        "get_agent_scope" | "set_agent_scope" | "list_agents" | "list_hooks" | "hook_runs" | "remove_hook" | "list_actions"
+        | "list_themes" | "opencode_status" | "get_system_settings" | "current_mailbox" | "sign_in_status"
+        | "get_keybindings" | "list_macs" | "get_mac_reach" | "get_remote_access" | "list_devices" | "list_nearby_servers" => Policy::Open,
+        // Read-only Settings choices without mail-specific data stay open; writes and mail-scoped
+        // preferences (splits, signatures, snippets, pinned labels) are denied for limited clients.
         _ => match catalog::commands().iter().find(|spec| spec.name == name).map(|spec| &spec.action) {
-            Some(Action::Preference { .. }) => Policy::Open,
+            Some(Action::Preference { write: false, key, .. })
+                if !matches!(*key, "splits" | "signatures" | "snippets" | "pinned_labels") =>
+            {
+                Policy::Open
+            }
             _ => Policy::Denied,
         },
     }
@@ -635,6 +640,9 @@ async fn set(served: &Served, agents: &Agents, caller: &Caller, arguments: &Valu
     let Some(id) = arguments.get("client").and_then(Value::as_str) else {
         return Err(CallError::Invalid("client is required.".into()));
     };
+    if !caller.scope.is_open() && id != caller.row {
+        return Ok(refusal("A limited agent can only narrow its own access, not another agent's. Nothing was changed."));
+    }
     let Some(client) = agents.clients.list().into_iter().find(|client| client.id == id) else {
         return Ok(refusal("No agent with that id has connected to this Mac. list_agents names the ones that have."));
     };
@@ -712,6 +720,17 @@ mod tests {
         assert_eq!(policy("list_accounts"), Policy::Denied);
         assert_eq!(policy("dry_run_rule"), Policy::Denied);
         assert_eq!(policy("browse_files"), Policy::Denied);
+        for name in [
+            "attach_file", "upsert_hook", "test_hook", "set_hooks", "set_actions", "list_views",
+            "set_keybindings", "install_theme", "reset_appearance", "set_open_at_login",
+            "request_default_mail_app", "open_mailbox", "open_split",
+            "set_splits", "get_splits", "set_signatures", "get_signatures", "set_snippets", "get_snippets",
+            "set_pinned_labels", "get_pinned_labels",
+        ] {
+            assert_eq!(policy(name), Policy::Denied, "{name}");
+        }
+        assert_eq!(policy("remove_hook"), Policy::Open);
+        assert_eq!(policy("set_agent_scope"), Policy::Open);
     }
 
     #[test]
@@ -731,7 +750,19 @@ mod tests {
         assert!(names.len() > 100);
         for name in &names {
             let held = policy(name);
-            if name.starts_with("get_") && name != "get_agent_scope" && !matches!(name.as_str(), "get_system_settings" | "get_mac_reach" | "get_remote_access") {
+            if name.starts_with("get_")
+                && name != "get_agent_scope"
+                && !matches!(
+                    name.as_str(),
+                    "get_system_settings"
+                        | "get_mac_reach"
+                        | "get_remote_access"
+                        | "get_splits"
+                        | "get_signatures"
+                        | "get_snippets"
+                        | "get_pinned_labels"
+                )
+            {
                 assert_eq!(held, Policy::Open, "{name}");
             }
         }
@@ -739,10 +770,10 @@ mod tests {
         for name in [
             "status", "list_mailboxes", "split_counts", "list_conversations", "search_mail", "search_messages", "new_mail", "events_list", "read_conversation", "reply", "forward", "read_message", "list_message_links",
             "list_attachments", "read_attachment", "save_attachments", "save_message_eml", "snooze_conversation", "unsnooze_conversation", "mute_conversation", "set_follow_up", "cancel_follow_up", "unsubscribe",
-            "account_state", "list_identities", "sync_account", "update_conversations", "write_draft", "send_email", "send_draft", "send_later", "attach_bytes", "attach_file", "discard_draft", "read_draft",
-            "remove_attachment", "undo", "undo_send", "reschedule_send", "cancel_scheduled_send", "send_status", "get_agent_scope", "set_agent_scope", "list_agents", "list_hooks", "hook_runs", "upsert_hook",
-            "remove_hook", "test_hook", "set_hooks", "list_actions", "set_actions", "list_views", "list_themes", "install_theme", "opencode_status", "get_system_settings", "current_mailbox", "open_mailbox",
-            "open_split", "sign_in_status", "set_open_at_login", "request_default_mail_app", "reset_appearance", "get_keybindings", "set_keybindings", "list_macs", "get_mac_reach", "get_remote_access", "list_devices", "list_nearby_servers",
+            "account_state", "list_identities", "sync_account", "update_conversations", "write_draft", "send_email", "send_draft", "send_later", "attach_bytes", "discard_draft", "read_draft",
+            "remove_attachment", "undo", "undo_send", "reschedule_send", "cancel_scheduled_send", "send_status", "get_agent_scope", "set_agent_scope", "list_agents", "list_hooks", "hook_runs", "remove_hook",
+            "list_actions", "list_themes", "opencode_status", "get_system_settings", "current_mailbox",
+            "sign_in_status", "get_keybindings", "list_macs", "get_mac_reach", "get_remote_access", "list_devices", "list_nearby_servers",
         ] {
             assert!(names.iter().any(|known| known == name), "{name} is placed but isn't a tool");
             assert_ne!(policy(name), Policy::Denied, "{name}");
