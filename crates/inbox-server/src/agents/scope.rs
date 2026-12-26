@@ -340,6 +340,15 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
                 Ok(false) => return Ok(none(caller)),
                 Err(refused) => return Ok(refused),
             }
+            if policy(name) == Policy::Keyed
+                && let Some(msg) = text(&arguments, "message")
+            {
+                match message_allowed(served, scope, &key, &msg).await {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(none(caller)),
+                    Err(refused) => return Ok(refused),
+                }
+            }
             let mut result = tools::dispatch(served, agents, caller, name, arguments).await?;
             // A blocked sender past the row's own names is still never read out.
             let content = &result["structuredContent"];
@@ -705,6 +714,28 @@ pub(crate) async fn known(served: &Served, agents: &Agents, scope: &Scope) -> Re
     Ok(())
 }
 
+/// Whether a named message both belongs to `key` and is not from a blocked sender. Checked before
+/// dispatching any keyed message tool (including `unsubscribe`, `save_message_eml`,
+/// `save_attachments`, and `read_attachment`), so a blocked sender or a message from another
+/// conversation can never be acted on or exported.
+async fn message_allowed(served: &Served, scope: &Scope, key: &Key, id: &str) -> Result<bool, Value> {
+    let mut cursor = None;
+    loop {
+        let page = tools::read_page(served, key, cursor.as_deref()).await?;
+        if let Some(item) = page.messages.into_iter().find(|m| m.header.id == id) {
+            return Ok(!sender_blocked(scope, item.header.from.address.as_deref()));
+        }
+        if page.earlier.is_none() || page.earlier == cursor {
+            return Ok(false);
+        }
+        cursor = page.earlier;
+    }
+}
+
+fn sender_blocked(scope: &Scope, address: Option<&str>) -> bool {
+    address.is_some_and(|a| scope.blocks_sender(a))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,5 +846,17 @@ mod tests {
         rebuild(&mut refused, |content| content["x"] = json!(1));
         assert_eq!(refused["isError"], json!(true));
         assert!(refused.get("structuredContent").is_none());
+    }
+
+    #[test]
+    fn sender_blocked_matches_exact_and_domain_rules() {
+        let scope = Scope {
+            blocked_senders: vec!["secret@blocked.example".into(), "@private.test".into()],
+            ..Scope::default()
+        };
+        assert!(sender_blocked(&scope, Some("secret@blocked.example")));
+        assert!(sender_blocked(&scope, Some("alice@private.test")));
+        assert!(!sender_blocked(&scope, Some("visible@allowed.example")));
+        assert!(!sender_blocked(&scope, None));
     }
 }

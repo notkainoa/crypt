@@ -2681,4 +2681,61 @@ mod wishlist_tests {
         assert!(lost_codes.is_empty(), "no email may lose a code: {lost_codes:?}");
         eprintln!("corpus candidates checked: {}, links held back ({}): {held_links:?}", corpus_items.len(), held_links.len());
     }
+
+    #[test]
+    fn unsubscribe_refuses_message_from_another_conversation() {
+        let tmp = TempProfile::new("unsub-conv-match");
+        let now = LocalClock::now().now_ms;
+        {
+            let mut store = seed_demo(&tmp.0);
+            register_demo(&mut store);
+            let mut changes = vec![
+                inbox_source::Change::Collection(inbox_source::Collection {
+                    key: "demo:INBOX".into(),
+                    name: "Inbox".into(),
+                    role: inbox_source::Role::Inbox,
+                }),
+            ];
+            changes.extend(make_entry(
+                "demo", "c_vis", "e_vis",
+                "Visible", "vis@allowed.example", "me@demo.test",
+                "Allowed", "Hello", now - 60_000, "People",
+            ));
+            changes.extend(make_entry(
+                "demo", "c_hid", "e_hid",
+                "Hidden", "secret@blocked.example", "me@demo.test",
+                "Confidential", "Secret", now - 60_000, "People",
+            ));
+            changes.push(inbox_source::Change::MailHeaders {
+                entry: "e_hid".into(),
+                headers: inbox_source::MailHeaders {
+                    unsubscribe: Some("<https://blocked.example/unsub>, <mailto:unsub@blocked.example>".into()),
+                    unsubscribe_post: true,
+                    bcc: vec![],
+                    delivery_addresses: Default::default(),
+                    mid: "hid@blocked.example".into(),
+                    refs: vec![],
+                    reply_to: vec![],
+                    subject: "Confidential".into(),
+                    signals: Default::default(),
+                    authenticated: None,
+                },
+            });
+            arrive(&mut store, changes);
+        }
+        let mut engine = start_engine(&tmp.0);
+        let wrong_conv = ask(&mut engine, Command::Unsubscribe {
+            key: Key::new("demo", "c_vis"),
+            message: "e_hid".into(),
+            how: inbox_api::UnsubscribeHow::Mail,
+        });
+        let right_conv = ask(&mut engine, Command::Unsubscribe {
+            key: Key::new("demo", "c_hid"),
+            message: "e_hid".into(),
+            how: inbox_api::UnsubscribeHow::Mail,
+        });
+        engine.stop_within(std::time::Duration::from_secs(2));
+        assert!(matches!(wrong_conv, Err(inbox_api::Fault::Invalid)), "must refuse message belonging to a different conversation: {wrong_conv:?}");
+        assert!(matches!(right_conv, Err(inbox_api::Fault::Provider(_))), "matching conversation reaches transport check instead of Fault::Invalid: {right_conv:?}");
+    }
 }

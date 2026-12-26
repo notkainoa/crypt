@@ -2210,6 +2210,9 @@ impl Worker {
             ),
             Command::Unsubscribe { key, message, how } => {
                 let a = key.account.clone();
+                if self.store.conversation_for(&a, &message)?.as_deref() != Some(key.id.as_str()) {
+                    return Err(Fault::Invalid);
+                }
                 if how == UnsubscribeHow::Mail && !self.store.transport_ready(&a)? {
                     return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "smtpTestRequired")));
                 }
