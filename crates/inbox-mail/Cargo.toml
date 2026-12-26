@@ -10,7 +10,7 @@ encoding_rs = "=0.8.44"
 html5ever = "=0.40.1"
 percent-encoding = "=2.3.2"
 html-escape = "=0.2.15"
-lettre = { version = "=0.11.24", default-features = false, features = ["builder"] }
+lettre = { version = "=0.11.26", default-features = false, features = ["builder"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 uuid = { version = "=1.29.3", features = ["v4"] }
 base64 = "=0.22.1"
