@@ -488,6 +488,9 @@ impl Worker {
                     self.aplos_answered(a, &thread);
                 }
                 Delivery::Rejected(reason) => {
+                    if matches!(reason, s::SendFailure::SenderNotAllowed) {
+                        self.store.note_refused_from(op)?;
+                    }
                     self.refuse_submission(op, &reason)?;
                 }
                 Delivery::SentElsewhere(entry, whole) => {

@@ -520,7 +520,7 @@ fn credential_policy(c: &[&str]) -> inbox_engine::CredentialPolicy {
         ["mcp", "--client", _] => None,
         c if agents::handles(c) => None,
         // Round 12: reading Gmail's send-as list now needs the account's sign-in.
-        ["mail", "identities", _, "--refresh"] => Read,
+        ["mail", "identities", _, "--refresh"] | ["mail", "addresses", _, "--ask-server"] => Read,
         ["directory"]
         | ["schema", ..]
         | ["first-launch-plan"]

@@ -338,8 +338,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if !alone {
         crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_top(chrome), update, &mut layer);
     }
-    // With no account the add steps are the first run's page itself (onboard/), not a sheet over it.
-    if !(matches!(mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && mail.directory().none()) {
+    // With no account the add steps are the first run's page itself (onboard/), not a sheet over it;
+    // so is the last of them, once the account is here.
+    if !(matches!(mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && (mail.directory().none() || s.onboard.on_its_pages())) {
         settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, s.settings_section, &s.settings_search, chrome.width, chrome.height, &mut layer, &s.agents);
     }
     settings::delete_dialog::<App>(&k, mail, chrome.height, &mut layer);
@@ -364,6 +365,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     layer.extend(crate::parts::signin::toast(s, &k, region, lift).filter(|_| !alone));
     let coach = s.coach.as_ref().filter(|c| *mail.overlay() == crate::mail::Overlay::None && c.shows_at(s.coach_place()));
     layer.extend(crate::parts::coach::bar(&k, coach, region, lift + signin_room));
+    // The standing note about an account's other addresses: over the list alone (Split view's list
+    // keeps its place beside a mail), and over a notice, which comes and goes under it.
+    let over_list = if split::active(s) && reader_drawn(s) { (region.0, split::list_width(s, chrome.width)) } else { region };
+    let fits = !covered && !blocking_screen && s.addresses_note_fits();
+    layer.push(crate::parts::own_addresses::note::<App>(&k, &s.accounts, mail.directory(), fits, over_list, lift));
     // The command menu over the notice: one up as it opens goes under it, not across its rows.
     commands::command_menu::<App>(&k, mail, &s.query, &mut layer);
     // The mail couldn't be opened at all: say why where the list would be.

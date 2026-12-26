@@ -2343,12 +2343,19 @@ fn mail_to_another_address_of_theirs_is_answered_from_it() {
     assert_eq!(suggested(&mut app), [(mine.to_owned(), "Bea Moss".to_owned())]);
 
     let entry = app.store().find_by_subject(&account, "About ask").expect("read").first().expect("the mail").0.clone();
+    // A reply quotes its text, which may still be on its way ("hydrateOriginal"): read first, as the
+    // app has it open.
+    let key = Key::new(&account, &app.store().conversation_for(&account, &entry).expect("read").expect("conversation"));
+    app.ask(Command::Hydrate { key, message: entry.clone() }).expect("read whole");
     let mut reply = |app: &mut App, from: Option<&str>| {
         app.ask(Command::BeginDraft { from: from.map(str::to_owned), account: account.clone(), mode: ComposeMode::ReplyAll, parent: Some(entry.clone()), id: None, went: false })
     };
     // Before: from the first address alone, and never from one only suggested.
     assert!(reply(&mut app, Some(mine)).is_err(), "sent from an address nobody confirmed");
-    let Ok(Answer::Draft(d)) = reply(&mut app, None) else { panic!("no reply") };
+    let d = match reply(&mut app, None) {
+        Ok(Answer::Draft(d)) => d,
+        other => panic!("no reply: {other:?}"),
+    };
     assert_eq!(d.from.as_deref(), Some(USER));
     assert!(d.fields.to.iter().any(|t| t.contains(mine)), "the fault this is for: they'd write to themselves");
 
@@ -2389,6 +2396,10 @@ fn mail_to_another_address_of_theirs_is_answered_from_it() {
     assert!(matches!(o.failure, Some(inbox_source::SendFailure::SenderNotAllowed)), "{:?}", o.failure);
     let Ok(Answer::Draft(kept)) = app.ask(Command::GetDraft(refused.id)) else { panic!("the draft is gone") };
     assert_eq!(kept.from.as_deref(), Some(not_set_up), "kept as it was written");
+    // Said beside the address from now on, not beside the one that went.
+    let Ok(Answer::Directory(dir)) = app.ask(Command::Directory) else { panic!("no directory") };
+    let bad: Vec<_> = dir.accounts[0].identity_facts.iter().filter(|f| f.passed == Some(false)).map(|f| (f.address.as_str(), f.why.as_deref())).collect();
+    assert_eq!(bad, [(not_set_up, Some("refused"))]);
 
     // It lasts, and one taken off again is neither in From nor suggested.
     app.restart();
@@ -2480,6 +2491,18 @@ fn a_from_the_server_puts_another_in_place_of_is_said() {
     server.ask(json!({"do": "smtp"}));
     send(&mut app, ALIAS, "As itself");
     app.until("taken back", |app| fact(app) == [(ALIAS.to_owned(), Some(true), None)]);
+    // Turned down for its From: said of it, until one goes again. (Taken off meanwhile, nothing was
+    // asked of the server, and nothing is said of the address.)
+    server.ask(json!({"do": "smtp", "own": [USER]}));
+    let d = app.written(ALIAS, "Turned down");
+    let Ok(Answer::Submission(o)) = app.ask(Command::SendDraft { id: d.id, revision: d.revision }) else { panic!("not sent") };
+    app.until("turned down", |app| app.sending(o.id).0 == "rejected");
+    assert_eq!(fact(&mut app), [(ALIAS.to_owned(), Some(false), Some("refused".to_owned()))]);
+    // (No copy in Sent says so: its folder isn't to be had.)
+    server.ask(json!({"do": "quirk", "refuse": ["Sent"]}));
+    server.ask(json!({"do": "smtp"}));
+    send(&mut app, ALIAS, "Allowed now");
+    app.until("taken back again", |app| fact(app) == [(ALIAS.to_owned(), Some(true), None)]);
 }
 
 /// What they sent from another address is answered from it, and a draft another program wrote from an
@@ -2523,4 +2546,102 @@ fn a_draft_and_an_own_mail_keep_the_address_they_are_from() {
     let refused = app.ask(Command::SendDraft { id: d.id, revision: d.revision });
     assert!(matches!(refused, Err(Fault::Provider(p)) if p.reason == "fromNotConfirmed"), "{refused:?}");
     assert_eq!(server.ask(json!({"do": "sent"}))["sent"], json!([]));
+}
+
+/// An account just added has none of its mail here, and may have a great deal of it: which addresses
+/// are the person's is known in a moment all the same, from the address lines of its newest mail.
+#[test]
+fn a_large_new_mailbox_says_its_addresses_before_its_mail_is_here() {
+    let folder = Folder::new("askedearly");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    for n in 0..3 {
+        put(&mut server, "Sent", &format!("from-alias-{n}"), &format!("Bea Moss <{ALIAS}>"), "ana@work.example");
+    }
+    server.ask(json!({"do": "deliver", "user": USER, "n": 6000}));
+    // A distant server, so that each question counts.
+    server.ask(json!({"do": "chaos", "slow_ms": 60}));
+    let mut app = App::add(&folder, &server, Duration::from_secs(60), true);
+    let added = Instant::now();
+    let look = |app: &mut App, within_ms| match app.ask(Command::LookForAddresses { account: app.account.clone(), within_ms }) {
+        Ok(Answer::SuggestedAddresses(v)) => v.into_iter().map(|s| (s.address, s.name, s.sent)).collect::<Vec<_>>(),
+        other => panic!("the look: {other:?}"),
+    };
+    let found = look(&mut app, 2_500);
+    let (took, here) = (added.elapsed(), app.rows().len());
+    eprintln!("known {} ms after it was added, with {here} of 6,003 messages here", took.as_millis());
+    assert_eq!(found, [(ALIAS.to_owned(), "Bea Moss".to_owned(), 3)]);
+    assert!(took < Duration::from_millis(2_500), "{took:?}");
+    assert!(here < 6_000, "the whole mailbox was read first");
+    // Confirmed at once, with hardly any mail here; asked again, it isn't suggested any more.
+    app.addresses(&[ALIAS], &[]);
+    assert_eq!(look(&mut app, 2_500), []);
+}
+
+/// A server that takes its time holds nobody up: the answer is what there is by then, and the lines
+/// still coming are there when it is asked again. The account isn't asked for them twice.
+#[test]
+fn a_slow_server_is_not_waited_for() {
+    let folder = Folder::new("slowlines");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    put(&mut server, "Sent", "from-alias", &format!("Bea <{ALIAS}>"), "ana@work.example");
+    let mut app = App::add(&folder, &server, Duration::from_secs(60), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    // As at the next start: nothing read ahead is left. The lines are held back until they're let go.
+    app.restart();
+    server.ask(json!({"do": "hold", "asked": "LIST-ID", "in": "Sent"}));
+    server.ask(json!({"do": "order"}));
+    let look = |app: &mut App, within_ms| match app.ask(Command::LookForAddresses { account: app.account.clone(), within_ms }) {
+        Ok(Answer::SuggestedAddresses(v)) => v.len(),
+        other => panic!("the look: {other:?}"),
+    };
+    assert_eq!(look(&mut app, 300), 0, "answered while they are held back");
+    // The mail comes meanwhile, as ever.
+    let before = app.rows().len();
+    server.ask(json!({"do": "deliver", "user": USER, "n": 1}));
+    app.ask(Command::CheckNow(None)).expect("looked");
+    app.until("new mail", |app| app.rows().len() > before);
+    server.ask(json!({"do": "let_go"}));
+    assert_eq!(look(&mut app, 15_000), 1);
+    let order = server.ask(json!({"do": "order"}))["order"].clone();
+    let asked: Vec<&str> = order.as_array().expect("order").iter().filter_map(Value::as_str).filter(|c| c.starts_with("Sent") && c.contains("DELIVERED-TO")).collect();
+    assert_eq!(asked.len(), 1, "asked for them twice: {asked:?}");
+}
+
+/// Someone who archives everything: what came to their other addresses is in the archive, beside
+/// their own answers, whose readers aren't them.
+#[test]
+fn a_new_accounts_archive_is_looked_in_too() {
+    let folder = Folder::new("askedarchive");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    for (n, from) in ["ana@work.example", "dov@bakery.example", "eli@school.example"].iter().enumerate() {
+        put(&mut server, "Archive", &format!("kept-{n}"), from, ALIAS);
+        put(&mut server, "Archive", &format!("answer-{n}"), &format!("Bea <{USER}>"), "cid@mail.test");
+    }
+    let mut app = App::add(&folder, &server, Duration::from_secs(60), true);
+    match app.ask(Command::LookForAddresses { account: app.account.clone(), within_ms: 15_000 }) {
+        Ok(Answer::SuggestedAddresses(v)) => assert_eq!(v.iter().map(|s| (s.address.as_str(), s.sent, s.received)).collect::<Vec<_>>(), [(ALIAS, 0, 3)]),
+        other => panic!("the look: {other:?}"),
+    }
+}
+
+/// The connection goes while the lines are being read: what had come is the answer, and no fault.
+#[test]
+fn a_look_cut_off_says_what_had_come() {
+    let folder = Folder::new("cutlines");
+    let Some(mut server) = Server::start(&folder, 1, None) else { return };
+    put(&mut server, "Sent", "from-alias", &format!("Bea <{ALIAS}>"), "ana@work.example");
+    put(&mut server, "INBOX", "mail", "Cid <cid@mail.test>", USER);
+    let mut app = App::add(&folder, &server, Duration::from_secs(60), true);
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.restart();
+    server.ask(json!({"do": "hold", "asked": "LIST-ID", "in": "INBOX"}));
+    let look = |app: &mut App, within_ms| match app.ask(Command::LookForAddresses { account: app.account.clone(), within_ms }) {
+        Ok(Answer::SuggestedAddresses(v)) => v.len(),
+        other => panic!("the look: {other:?}"),
+    };
+    app.until("Sent's lines", |app| look(app, 300) == 1);
+    // Every answer from here on ends its connection.
+    server.ask(json!({"do": "chaos", "drop_before": 1.0}));
+    server.ask(json!({"do": "let_go"}));
+    assert_eq!(look(&mut app, 15_000), 1);
 }

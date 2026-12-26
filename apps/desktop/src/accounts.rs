@@ -943,6 +943,11 @@ pub enum Action {
     /// An IMAP account's page: which addresses are the person's (with the name each writes under),
     /// and which aren't, or no longer. One answer for all of them.
     AnswerAddresses { account: String, yes: Vec<inbox_api::mail::OwnAddress>, no: Vec<String> },
+    /// The step after adding an account: over, and not asked again. They stay on the account's page.
+    SkipAddresses,
+    /// The note about them: the account's page, or not asked again.
+    ShowAddresses(String),
+    PutOffAddresses(String),
     /// A suggestion picked, or let go, before they're added together.
     PickAddress(String),
     /// The field for one that isn't suggested: shown, kept (Enter), left (Escape).
@@ -1188,8 +1193,20 @@ pub struct Accounts {
     pub client_more: Option<String>,
     /// The last sign-in's failure (the engine's) has been looked at, once a run.
     pub failed_seen: bool,
-    /// The other addresses of the IMAP account whose page is open.
+    /// The other addresses of the IMAP account whose page is open, or that was just added.
     pub own: OwnAddresses,
+    /// An account just added is looked at for them: its sheet (or the first run's page) stays until
+    /// they're answered, or don't come in time.
+    pub asking: Option<Asking>,
+    /// Accounts whose other addresses were asked about and answered (shown, added, skipped, put off),
+    /// or whose mail, all of it here, names none: not asked about again by itself.
+    pub asked: Vec<String>,
+    /// How many addresses the mail of each of the others names.
+    pub found: std::collections::BTreeMap<String, usize>,
+    /// The account the standing note asks about, until it's answered (`parts::own_addresses::note`),
+    /// and whether the note is on screen: nothing is over the list, and no mail is open in its place.
+    pub note: Option<String>,
+    pub note_up: std::cell::Cell<bool>,
     /// Bumped when any of this changes, for the views that draw it.
     pub revision: u64,
 }
@@ -1198,18 +1215,86 @@ pub struct Accounts {
 #[derive(Clone, Debug, Default)]
 pub struct OwnAddresses {
     pub account: String,
-    pub suggested: Vec<inbox_api::mail::SuggestedAddress>,
-    /// What the person ticked or unticked themselves. One they haven't touched is ticked when they
-    /// have sent from it: mail that only came to an address may be a list's or somebody else's.
+    pub suggested: Vec<Offered>,
+    /// What the person ticked or unticked themselves. The others are as `Source::theirs` says.
     pub picked: std::collections::HashMap<String, bool>,
     /// The field to type one shows, and why what was typed wasn't taken.
     pub typing: bool,
     pub problem: Option<&'static str>,
+    /// The step after adding an account: its answer is on its way to be kept (the addresses it
+    /// settles, and whether the step is over with it), or wasn't, and why.
+    pub saving: Option<(Vec<String>, bool)>,
+    pub failed: Option<String>,
 }
 
+/// An address asked about, and how it is known: whoever finds one says so here, and the list, its
+/// ticks and its words follow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offered {
+    pub address: String,
+    /// The name their mail from it carries, where there is any.
+    pub name: String,
+    pub source: Source,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The account's mail, all of it that is here: how many they sent from it, and how many came.
+    Mail { sent: usize, received: usize },
+    /// Its newest mail on the server alone, so how much there is isn't known.
+    Newest { sent: bool },
+    /// The person, in the step after adding the account.
+    Typed,
+}
+impl Source {
+    /// Likely enough to be ticked for them: mail that only came to an address may be a list's or
+    /// somebody else's.
+    pub fn theirs(self) -> bool {
+        match self {
+            Source::Mail { sent, .. } => sent > 0,
+            Source::Newest { sent } => sent,
+            Source::Typed => true,
+        }
+    }
+    /// Why it is asked about.
+    pub fn words(self) -> String {
+        match self {
+            Source::Mail { sent, received } => crate::words::own_address_seen(sent, received),
+            Source::Newest { sent } => crate::words::own_address_seen_lately(sent).to_owned(),
+            Source::Typed => crate::words::OWN_ADDRESS_TYPED.to_owned(),
+        }
+    }
+}
+impl Offered {
+    /// Found in the account's mail; `newest`: only the newest of it was looked at.
+    pub fn found(s: inbox_api::mail::SuggestedAddress, newest: bool) -> Self {
+        let source = if newest { Source::Newest { sent: s.sent > 0 } } else { Source::Mail { sent: s.sent, received: s.received } };
+        Self { address: s.address, name: s.name, source }
+    }
+}
+
+/// "Are these yours too?" as the last step of adding an account.
+#[derive(Clone, Debug)]
+pub struct Asking {
+    pub account: String,
+    pub since: rune::time::Instant,
+    /// They have come, and are asked about.
+    pub shown: bool,
+    /// An iCloud account: Apple shows its aliases on a page of its own.
+    pub icloud: bool,
+}
+
+/// How long an account just added waits for its addresses before it goes on without them, and what the
+/// engine gets of it (its answer has to come back too).
+pub const ASK_WITHIN: std::time::Duration = std::time::Duration::from_millis(2_500);
+/// How long an account just added may take to be listed.
+pub const LISTED_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long one listed without its outgoing server waits for the list that has it.
+pub const SENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+pub const ASK_GIVEN_UP: std::time::Duration = std::time::Duration::from_millis(3_500);
+
 impl OwnAddresses {
-    pub fn ticked(&self, s: &inbox_api::mail::SuggestedAddress) -> bool {
-        self.picked.get(&s.address).copied().unwrap_or(s.sent > 0)
+    pub fn ticked(&self, s: &Offered) -> bool {
+        self.picked.get(&s.address).copied().unwrap_or(s.source.theirs())
     }
 }
 

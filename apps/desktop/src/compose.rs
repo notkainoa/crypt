@@ -792,6 +792,11 @@ pub fn takes_addresses(a: &inbox_api::Account) -> bool {
     a.info.kind == "imap" && a.rights.can_send && a.server.as_deref().is_some_and(|host| !inbox_api::rewrites_from(host))
 }
 
+/// iCloud's: Apple shows the aliases on a page of its own.
+pub fn is_icloud(a: &inbox_api::Account) -> bool {
+    a.info.kind == "imap" && a.server.as_deref().is_some_and(|host| host.trim_end_matches('.').eq_ignore_ascii_case("imap.mail.me.com"))
+}
+
 /// Why a typed address can't be kept as one more of the account's.
 pub fn own_address_problem(dir: &crate::mail::dir::Dir, account: &str, typed: &str) -> Option<&'static str> {
     if !inbox_mail::plain_address(typed) {
@@ -816,6 +821,12 @@ pub fn rewritten(dir: &crate::mail::dir::Dir) -> Vec<(String, String, i64)> {
         }
     }
     out
+}
+
+/// Whether the server turned down the last message from this address of an IMAP account. It can still
+/// be chosen: once the provider allows it, the next message goes, and this with it.
+pub fn refused_before(dir: &crate::mail::dir::Dir, account: &str, address: &str) -> bool {
+    dir.account(account).is_some_and(|a| a.info.kind == "imap" && a.identity_facts.iter().any(|f| f.passed == Some(false) && f.why.as_deref() == Some("refused") && f.address.eq_ignore_ascii_case(address)))
 }
 
 /// Why an address of the person's can't be used in From (round 16): the engine's fact

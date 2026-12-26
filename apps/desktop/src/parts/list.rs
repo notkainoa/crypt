@@ -948,7 +948,7 @@ fn wheel_list<S: Host>(look: RowLook, _s: &mut S, ev: rune::WheelEvent, tx: &mut
 }
 
 fn step_tabs<S: Host>(s: &mut S, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
-    if crate::parts::notice::reach(s.mail(), ev, tx) {
+    if crate::parts::notice::reach(s.mail(), ev, tx) || crate::parts::own_addresses::reach(s.accounts(), ev, tx) {
         return true;
     }
     let m = ev.mods;

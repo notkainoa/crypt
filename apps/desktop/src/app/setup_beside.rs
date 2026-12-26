@@ -113,6 +113,27 @@ fn settings_still_opens_over_it() {
     assert_eq!((act(&ran), ran.rt.state.mail.open_key()), (Some(Act::Sort), None));
 }
 
+/// Add account in Settings over it: the form is there to be typed in, and closed again the keys are the
+/// setup's.
+#[test]
+fn an_account_can_be_added_from_settings_over_it() {
+    let mut ran = window("setup-add-account");
+    key(&mut ran, rune::Key::Command(','), true);
+    ran.send(Event::AddAccount);
+    ran.wait(0.4);
+    assert_eq!(*ran.rt.state.mail.overlay(), Overlay::AddAccount { from_settings: true });
+    assert!(ran.rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("account-field-address")), "no form to be seen");
+    key(&mut ran, rune::Key::Text("r".into()), false);
+    assert_eq!(ran.rt.state.accounts.form.address.text, "r");
+    key(&mut ran, rune::Key::Escape, false);
+    assert_eq!(*ran.rt.state.mail.overlay(), Overlay::Settings);
+    key(&mut ran, rune::Key::Escape, false);
+    assert_eq!(*ran.rt.state.mail.overlay(), Overlay::None);
+    ran.wait(1.0);
+    key(&mut ran, rune::Key::Enter, false);
+    assert_eq!((act(&ran), ran.rt.state.mail.open_key()), (Some(Act::Sort), None));
+}
+
 #[test]
 fn an_ai_turned_on_in_settings_over_the_page_is_what_it_shows() {
     let mut ran = window("setup-beside-on");

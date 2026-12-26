@@ -235,6 +235,8 @@ pub struct Onboard {
     /// That setup was begun and not finished: kept with the frame, so closing the app halfway
     /// brings it back (`resume_setup`).
     pub unfinished: bool,
+    /// An account was added on these pages, and Connected hasn't shown yet.
+    pub added_here: bool,
     /// A try-out (`app/trying.rs`): the pages stand over the demo's mail, until the inbox is opened.
     pub trying: bool,
     pub stage: Stage,
@@ -304,6 +306,7 @@ impl Default for Onboard {
             scene: false,
             setup: None,
             unfinished: false,
+            added_here: false,
             trying: false,
             stage: Stage::Welcome,
             address: String::new(),
@@ -331,6 +334,12 @@ impl Default for Onboard {
 }
 
 impl Onboard {
+    /// The first run's own pages are up, to the question about an account's addresses: the add account
+    /// form is one of them. Over the setup that follows, Settings and the sheets open as over the app.
+    pub fn on_its_pages(&self) -> bool {
+        self.shown && self.setup.is_none()
+    }
+
     /// The app was closed before its setup was finished: it's up again, before any mail shows.
     pub fn resume_setup(&mut self) {
         let mut x = setup::Setup::new(0.0);
@@ -636,13 +645,14 @@ impl App {
     ///    called off from elsewhere): back the same way; MicrosoftWhy, OutlookImapOff or OwnClient
     ///    and the form signing in (Opening, Browser, Paste) or Finishing: Browser (OwnBrowser
     ///    from OwnClient); Other and the form back on its address step: Welcome.
-    /// 9. The account added (`self.accounts.added.is_some() || self.mail.directory().own()`) and
-    ///    not connected yet: `connected_at` now.
+    /// 9. The account added (`self.accounts.added.is_some() || self.onboard.added_here`) and
+    ///    not connected yet: `connected_at` now, and its setup is unfinished from here.
     /// 10. The Connect button's fill while the form is Testing or Adding: each phase eases
     ///     (1 - (1 - t)^3) its share (FILL_TESTING, FILL_ADDING) on from where the last left off,
     ///     never back; connected: 1.0; neither: 0 (and `phase` None). Animating: wake every frame
     ///     (1/120 s) and bump the revision.
-    /// 11. Connected: after CONNECTED_SECS on the make step (at once on any other), the setup
+    /// 11. Connected: after CONNECTED_SECS on the make step (at once on any other), and once its
+    ///     other addresses were asked about where there are any (`accounts.asking`), the setup
     ///     takes the page (`setup/`); "Open inbox" there brings the inbox (`onboard_arrive`).
     ///
     /// Every change the frame must draw bumps `self.accounts.revision` and calls `tx.animated()`.
@@ -696,10 +706,12 @@ impl App {
         // 3. The pages stand in for the app while no account of the person's own is here, and on
         // the last step's Connected until the inbox arrives. An add answer and Connected keep
         // only pages already showing: a second account added from Settings later never brings
-        // the first run back.
+        // the first run back. (Added, listed and set up can come in one frame, `accounts.added` gone
+        // before this has seen it: `added_here` says so. An account that is only listed was here before,
+        // another Mac's perhaps: the launch's guess was wrong then, and the page goes.)
         let ready = self.mail.directory().ready || self.fault.is_some();
         let settled = ready && std::mem::take(&mut self.onboard.expected);
-        let shown = self.onboard.arrived_at.is_none() && (self.onboard.expected || self.onboard.trying || self.mail.directory().none() || (self.onboard.shown && (self.accounts.added.is_some() || self.onboard.connected_at.is_some())));
+        let shown = self.onboard.arrived_at.is_none() && (self.onboard.expected || self.onboard.trying || self.mail.directory().none() || (self.onboard.shown && (self.accounts.added.is_some() || self.onboard.added_here || self.onboard.connected_at.is_some())));
         // `settled`: the page a launch expected is confirmed; the keys go to its field now.
         if shown != self.onboard.shown || settled {
             self.onboard.shown = shown;
@@ -764,8 +776,14 @@ impl App {
         }
         // 9. The account is in: Connected shows from now. Before 8, so a successful sign-in's
         // status can't send the page back a step in the frame it arrives.
-        if self.onboard.connected_at.is_none() && (self.accounts.added.is_some() || self.mail.directory().own()) {
+        if self.onboard.connected_at.is_none() && (self.accounts.added.is_some() || self.onboard.added_here) {
             self.onboard.connected_at = Some(now);
+            self.onboard.added_here = false;
+            // Closed from here on, the next launch has the setup it leads to.
+            if !self.onboard.trying {
+                self.onboard.unfinished = true;
+                self.save_panes();
+            }
             self.accounts.revision += 1;
             tx.animated();
         }
@@ -827,8 +845,12 @@ impl App {
             self.onboard.fill = 0.0;
             self.onboard.phase = None;
         }
-        // 11. Connected: the setup takes the page, after CONNECTED_SECS on the make step.
-        if let Some(at) = self.onboard.connected_at {
+        // 11. Connected: the setup takes the page, after CONNECTED_SECS on the make step. The account's
+        // other addresses are asked about before it, on the form's own last step. (Its answer comes
+        // before the directory lists it: whether there is something to ask is known then. A try-out's
+        // is never listed.)
+        let listing = !self.onboard.trying && self.accounts.added.as_ref().is_some_and(|a| !a.shown);
+        if let Some(at) = self.onboard.connected_at.filter(|_| !listing && self.accounts.asking.is_none()) {
             if self.onboard.stage == Stage::GmailMake && now - at < CONNECTED_SECS {
                 tx.wake_after(std::time::Duration::from_secs_f64(CONNECTED_SECS - (now - at)));
             } else {
@@ -852,6 +874,33 @@ impl App {
                 tx.animated();
             }
         }
+    }
+
+    /// The first run has the window with an account's mail behind it already: Connected, the question
+    /// about its addresses, or its setup.
+    pub(crate) fn first_run_over_mail(&self) -> bool {
+        self.onboard.setup.is_some() || (self.onboard.on_its_pages() && self.onboard.connected_at.is_some())
+    }
+
+    /// A key between Connected and the setup, as the setup has it (`setup_key`): None where it's for a
+    /// sheet over the page. What has the keys was offered it before; Escape is the question's Skip, and
+    /// nothing else gets past to the mail behind.
+    pub(crate) fn connected_key(&mut self, ev: &rune::KeyEvent, tx: &mut Tx) -> Option<bool> {
+        if self.onboard.setup.is_some() || !self.first_run_over_mail() || !matches!(self.mail.overlay(), crate::mail::Overlay::None | crate::mail::Overlay::AddAccount { .. }) {
+            return None;
+        }
+        match &ev.key {
+            rune::Key::Command('q' | 'w' | 'm' | 'h') | rune::Key::Tab => return Some(false),
+            // Pressed before the first tick was there to have the keys (a key calls off waiting for it).
+            rune::Key::Enter if tx.focused().is_none() => {
+                if let Some(first) = self.first_tick() {
+                    tx.focus_when_shown(first, false);
+                }
+            }
+            rune::Key::Escape if self.accounts.asking.as_ref().is_some_and(|a| a.shown) => self.account(Action::SkipAddresses, tx),
+            _ => {}
+        }
+        Some(true)
     }
 
     /// The setup is done: the page gives way to the inbox, which arrives with the download's own line in

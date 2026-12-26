@@ -1665,6 +1665,10 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         let line = crate::words::FROM_REWRITTEN_BEFORE;
         fields = fields.child(row().key("compose-from-rewritten").role("status").label(line).w_full().pl(LABEL_W).pb(8.0).child(text(line).font(ty::UI).color(i.muted).wrap().w_full().a11y_hidden()));
     }
+    if crate::compose::refused_before(mail.directory(), &d.account, &f.from) {
+        let line = crate::words::FROM_REFUSED_BEFORE;
+        fields = fields.child(row().key("compose-from-refused").role("status").label(line).w_full().pl(LABEL_W).pb(8.0).child(text(line).font(ty::UI).color(i.muted).wrap().w_full().a11y_hidden()));
+    }
     if senders.len() > 1 {
         if c.from_open {
             // A list the arrows and type-ahead move through; Return or Space picks; Escape closes
@@ -1714,10 +1718,11 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                 last = Some(account.clone());
                 let on = account == d.account && address.eq_ignore_ascii_case(&f.from);
                 let (lead, whole) = crate::compose::list_label(mail.directory(), &account, &address, &label);
+                let refused = crate::compose::refused_before(mail.directory(), &account, &address).then_some(crate::words::FROM_REFUSED_SHORT);
                 let choice = row()
                     .key(format!("compose-from-{address}"))
                     .role("option")
-                    .label(whole.as_ref().map_or_else(|| lead.clone(), |w| format!("{lead}, {w}")))
+                    .label([Some(lead.as_str()), whole.as_deref(), refused].into_iter().flatten().collect::<Vec<_>>().join(", "))
                     .checked(on)
                     .focusable(true)
                     .focus_selected(on)
@@ -1731,6 +1736,7 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                     .gap(12.0)
                     .child(text(lead).font(ty::UI).color(if on { i.text } else { i.muted }).a11y_hidden())
                     .children(whole.map(|w| text(w).font(ty::UI).color(i.faint).truncate().shrink().a11y_hidden()))
+                    .children(refused.map(|w| text(w).font(ty::UI).color(i.faint).a11y_hidden()))
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         s.compose_from(account.clone(), address.clone());
                         // The keys go back to the From button, as on a pop-up button, even when

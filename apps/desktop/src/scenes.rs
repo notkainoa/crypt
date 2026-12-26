@@ -75,7 +75,7 @@ fn own_addresses(s: &mut App, added: bool) {
     preset(s, PresetId::Column);
     s.step(Event::OpenSettings);
     let others = [("jordan@fieldnote.example", 212, 640), ("hello@fieldnote.example", 38, 171), ("jordan@postbox.example", 9, 94), ("orders@postbox.example", 0, 57)];
-    s.mail.show_addresses(std::iter::once("jordan.reed@icloud.example").chain(others.iter().filter(|_| added).map(|o| o.0)).map(str::to_owned).collect());
+    s.mail.show_addresses(std::iter::once("jordan.reed@icloud.example").chain(others.iter().filter(|_| added).map(|o| o.0)).map(str::to_owned).collect(), added.then_some(others[2].0));
     let id = s.mail.directory().accounts.first().map(|a| a.info.id.clone()).unwrap_or_default();
     for (_, address, _) in crate::compose::identities(s.mail.directory(), None) {
         s.composer.signatures.insert(address.to_lowercase(), TextEdit::new(""));
@@ -83,7 +83,7 @@ fn own_addresses(s: &mut App, added: bool) {
     s.accounts.detail = Some(id.clone());
     s.accounts.own = crate::accounts::OwnAddresses {
         account: id,
-        suggested: others.iter().filter(|_| !added).map(|(address, sent, received)| inbox_api::mail::SuggestedAddress { address: (*address).into(), name: String::new(), sent: *sent, received: *received }).collect(),
+        suggested: others.iter().filter(|_| !added).map(|(address, sent, received)| inbox_api::mail::SuggestedAddress { address: (*address).into(), name: String::new(), sent: *sent, received: *received }).map(|s| crate::accounts::Offered::found(s, false)).collect(),
         ..Default::default()
     };
     s.settings_section = crate::parts::settings::Section::Accounts;
@@ -354,6 +354,14 @@ mod samples {
     }
 }
 
+/// The standing note about the first account's other addresses.
+fn addresses_note(s: &mut App) {
+    let id = s.mail.directory().accounts[0].info.id.clone();
+    s.accounts.found.insert(id.clone(), 3);
+    s.accounts.note = Some(id);
+    s.accounts.revision += 1;
+}
+
 /// Split view chosen, and the keys moved `rows` conversations down the list (none: nothing chosen).
 fn split_view(s: &mut App, rows: usize) {
     preset(s, PresetId::Column);
@@ -548,6 +556,31 @@ pub const SCENES: &[Scene] = &[
     }),
     // An iCloud account whose own mail names other addresses of the person's.
     ("settings-own-addresses", |s| own_addresses(s, false)),
+    // The step after adding an account, on the sheet; and later, in a notice.
+    ("add-own-addresses", |s| {
+        s.step(Event::OpenSettings);
+        s.step(Event::AddAccount);
+        crate::onboard::scenes::asking(s);
+    }),
+    ("own-addresses-later", |s| {
+        preset(s, PresetId::Column);
+        addresses_note(s);
+    }),
+    ("own-addresses-later-split", |s| {
+        split_view(s, 2);
+        addresses_note(s);
+    }),
+    // From's list, with an address the server refused the last message from.
+    ("compose-from-refused", |s| {
+        written_to(s, crate::compose::Mode::New, ONE);
+        s.mail.show_addresses(["jordan.reed@icloud.example", "jordan@fieldnote.example", "jordan@postbox.example"].map(str::to_owned).to_vec(), Some("jordan@postbox.example"));
+        let account = s.mail.directory().accounts[0].info.id.clone();
+        if let Some(d) = s.composer.draft.as_mut() {
+            d.account = account;
+            d.fields.from = "jordan@postbox.example".to_owned();
+        }
+        s.composer.from_open = true;
+    }),
     ("settings-own-addresses-typed", |s| {
         own_addresses(s, true);
         s.accounts.own.typing = true;

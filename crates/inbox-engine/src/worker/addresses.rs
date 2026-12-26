@@ -1,5 +1,6 @@
 //! An IMAP account's other addresses, as the person says them (inbox-store's addresses.rs).
 use super::*;
+use std::sync::Mutex;
 
 /// Conversations looked at in one portion, and the pause before it: whatever else is asked meanwhile
 /// (a send, a Done) is done in between. Each portion moves the list on, and a Done asked of the list
@@ -24,7 +25,74 @@ pub(super) struct Resorts {
     turn: u64,
     going: BTreeMap<String, (u64, Vec<String>)>,
 }
+/// The address lines of an account's newest mail, on their way from its server on a connection of
+/// their own: begun as the account is signed in to, so that they are here about when it is added.
+pub(super) struct Heads {
+    got: Arc<Mutex<Vec<s::AddressHead>>>,
+    done: watch::Receiver<bool>,
+    job: tokio::task::AbortHandle,
+    since: Instant,
+}
+impl Drop for Heads {
+    fn drop(&mut self) {
+        self.job.abort();
+    }
+}
+/// How long a server is given for them, and how long what it gave is kept.
+const HEADS_TIME: Duration = Duration::from_secs(30);
+const HEADS_KEPT: Duration = Duration::from_secs(180);
+impl Heads {
+    pub(super) fn begin(source: impl Future<Output = Result<Imap>> + Send + 'static) -> Self {
+        let got: Arc<Mutex<Vec<s::AddressHead>>> = Arc::default();
+        let (told, done) = watch::channel(false);
+        let into = got.clone();
+        let job = tokio::spawn(async move {
+            let read = async {
+                let source = source.await?;
+                source.address_heads(&|page| into.lock().unwrap_or_else(|p| p.into_inner()).extend(page)).await?;
+                // (The connection goes with its source.)
+                Ok::<_, Fault>(())
+            };
+            match tokio::time::timeout(HEADS_TIME, caught("addressLines", read)).await {
+                Ok(Ok(())) | Err(_) => {}
+                Ok(Err(e)) => crate::log::note("reading the address lines failed", format!("{e:?}")),
+            }
+            let _heard = told.send(true);
+        });
+        Self { got, done, job: job.abort_handle(), since: Instant::now() }
+    }
+}
 impl Worker {
+    /// An account just added: the lines read since its sign-in are its.
+    pub(super) fn keep_heads(&mut self, a: &str, heads: Option<Heads>) {
+        self.heads_read.retain(|_, h| h.since.elapsed() < HEADS_KEPT);
+        if let Some(h) = heads {
+            self.heads_read.insert(a.to_owned(), h);
+        }
+    }
+    pub(super) fn look_for_addresses(&mut self, id: u64, account: &str, within: Duration) -> Result<()> {
+        let c = self.config(account)?;
+        let a = c.name.clone();
+        self.keep_heads(&a, None);
+        if self.store.rewrites_from(&a)? {
+            self.reply(id, Ok(Answer::SuggestedAddresses(vec![])));
+            return Ok(());
+        }
+        if !self.heads_read.contains_key(&a) {
+            let google::Remote::Imap(c, fixture) = self.remote(&a)? else { return Err(Fault::Invalid) };
+            let dir = self.dir.clone();
+            self.keep_heads(&a, Some(Heads::begin(async move { connect(c, dir, fixture, vec![], false).await })));
+        }
+        let Some(h) = self.heads_read.get(&a) else { return Err(Fault::Invalid) };
+        let (got, mut done) = (h.got.clone(), h.done.clone());
+        self.jobs.spawn(async move {
+            // In time or not, what has come is the answer.
+            let _in_time = tokio::time::timeout(within.min(Duration::from_secs(15)), done.wait_for(|d| *d)).await;
+            let heads = got.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            Done::Heads { id, a, heads }
+        });
+        Ok(())
+    }
     pub(super) fn change_addresses(&mut self, a: String, confirm: Vec<inbox_api::mail::OwnAddress>, drop: Vec<String>) -> Result<()> {
         if confirm.len() + drop.len() > MOST {
             return Err(Fault::Invalid);

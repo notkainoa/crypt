@@ -66,6 +66,10 @@ pub enum Pending {
     OwnAddress(String),
     /// The addresses that may be the person's on this account (SuggestedAddresses): a local read.
     SuggestedAddresses(String),
+    /// The same of an account just added, asked of its server (LookForAddresses).
+    LookedForAddresses(String),
+    /// The same later, for one whose server didn't say in time: a local read.
+    LateAddresses(String),
     /// Settings › OpenCode: how it stands, or how a connect or a model change went.
     OpenCode,
     /// Settings › OpenCode's status: a local read, so a headless run waits for it.
@@ -104,7 +108,7 @@ impl Pending {
             Pending::FollowUps => true,
             Pending::QuietList => true,
             Pending::Snoozes => true,
-            Pending::SuggestedAddresses(_) => true,
+            Pending::SuggestedAddresses(_) | Pending::LateAddresses(_) => true,
             Pending::Rule(a) => a.local(),
             _ => false,
         }
@@ -261,6 +265,11 @@ pub fn options(profile: &Profile, headless: bool) -> inbox_engine::Options {
     // No one else's mail for a new person: the demo is for tests and captures, by
     // INBOX_DEMO=1 or a headless script on the default profile (no INBOX_PROFILE).
     options.demo = inbox_api::lab_var_os!("INBOX_DEMO").is_some_and(|v| v != "0") || (headless && std::env::var_os("INBOX_PROFILE").is_none());
+    // A test of the first run: nobody's mail.
+    #[cfg(test)]
+    if profile.path.ends_with("first-run") {
+        options.demo = false;
+    }
     // Measuring on a copy of a real profile (INBOX_PROFILE given): INBOX_TEST_OFFLINE=1 opens it
     // with no syncing, an offline path and file credentials, so nothing reaches the network or
     // the keychain (as the HTML batch reads real mail).

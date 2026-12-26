@@ -675,6 +675,12 @@ impl Store {
         if let Some(e) = existing {
             reconcile_copy(&tx, a, &e, &p.status.mid)?
         }
+        // Its server takes the address now. (At the send's own time: what its copy in Sent says of it
+        // still counts after that.)
+        tx.execute(
+            "UPDATE identity_check SET at_ms=s.due,passed=1,why=NULL FROM submission s WHERE s.id=?1 AND identity_check.a=s.a AND identity_check.address=s.sender AND identity_check.why='refused' AND s.due>=identity_check.at_ms",
+            [id],
+        )?;
         Self::publish(&tx, true)?;
         tx.commit()?;
         Ok(())
@@ -742,6 +748,17 @@ fn note_from(tx: &rusqlite::Transaction<'_>, a: &str, entry: &str, mid: &str) ->
 }
 
 impl Store {
+    /// The server turned a message down for the address it is from (one the person confirmed): kept
+    /// with the address, as `note_from` keeps what it did to others, until a later one goes.
+    pub fn note_refused_from(&mut self, id: i64) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO identity_check SELECT s.a,d.address,s.due,0,'refused' FROM submission s
+               JOIN account_address d ON d.a=s.a AND d.address=s.sender AND d.confirmed WHERE s.id=?1 AND s.check_to IS NULL
+             ON CONFLICT(a,address) DO UPDATE SET at_ms=excluded.at_ms,passed=0,why=excluded.why WHERE excluded.at_ms>=at_ms",
+            [id],
+        )?;
+        Ok(())
+    }
     pub fn set_smtp(
         &mut self,
         a: &str,

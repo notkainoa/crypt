@@ -235,6 +235,7 @@ struct Prepared {
     caps: String,
     /// Its outgoing server, tested with it (sending.rs: kept as the account is).
     smtp: Option<Tested>,
+    heads: Option<addresses::Heads>,
     expires: Instant,
 }
 /// An outgoing server tested as an account is added: its settings and its SIZE.
@@ -347,6 +348,12 @@ enum Done {
     },
     /// The next portion of an account's conversations to sort again, its addresses changed.
     Resort(addresses::Resort),
+    /// The address lines LookForAddresses waited for.
+    Heads {
+        id: u64,
+        a: String,
+        heads: Vec<s::AddressHead>,
+    },
     /// Sent copies looked for once more.
     Sure {
         a: String,
@@ -549,7 +556,7 @@ enum Done {
         mode: DialMode,
         public: bool,
         input: ImapInput,
-        result: Result<(s::Discovery, String, Option<Tested>)>,
+        result: Result<(s::Discovery, String, Option<Tested>, Option<addresses::Heads>)>,
     },
     Password {
         id: u64,
@@ -790,6 +797,8 @@ struct Worker {
     /// Pending coalesced Notice::Changed merged across back-to-back queued commands.
     pending_change: Option<PendingChange>,
     coalescing: bool,
+    /// Address lines read from a server for an account just added (worker/addresses.rs).
+    heads_read: BTreeMap<String, addresses::Heads>,
     /// Accounts whose mail is sorted again, their addresses changed (worker/addresses.rs).
     resorts: addresses::Resorts,
     /// Aplos off-actor async triage state (worker/ai_triage.rs).
@@ -899,7 +908,7 @@ attach::clean_partial(&o.profile);
     store.init_local_journal()?;
     let(push,incoming)=mpsc::channel(32);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),clean_held:Default::default(),snooze_held:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
       auto:o.automatic_sync,prefetch:o.prefetch,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),rereading:Default::default(),reread_waiting:vec![],reread_fixed:0,
-      jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),sure:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).map_or(true,|v|v.trim()!="0"),next_signin_cache:std::cell::Cell::new(None),pending_change:None,coalescing:false,resorts:Default::default(),triage:Default::default(),chat_runs:Default::default()};
+      jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),sure:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).map_or(true,|v|v.trim()!="0"),next_signin_cache:std::cell::Cell::new(None),pending_change:None,coalescing:false,heads_read:Default::default(),resorts:Default::default(),triage:Default::default(),chat_runs:Default::default()};
     w.meta.told_path.store(read::path_code(o.network_path),std::sync::atomic::Ordering::Relaxed);
     // Copies of attached files nothing names any more (sent, discarded, removed).
     crate::log::ok_or_note("store: collect_blobs failed", w.store.collect_blobs(&w.dir));
@@ -2681,6 +2690,10 @@ impl Worker {
                 self.search_server(id, &text, &scope, limit)?;
                 return Ok(());
             }
+            Command::LookForAddresses { account, within_ms } => {
+                self.look_for_addresses(id, &account, Duration::from_millis(within_ms.into()))?;
+                return Ok(());
+            }
             Command::CheckStep { account } => {
                 let a = self.account_id(&account)?;
                 self.check_step(&a, Some(id))?;
@@ -2821,6 +2834,7 @@ impl Worker {
                 let a = p.discovery.account.clone();
                 self.save(p.input, p.discovery, p.caps, p.public)?;
                 self.smtp_with_add(&a, p.public, p.smtp)?;
+                self.keep_heads(&a, p.heads);
                 self.note_sign_in("imap", &Ok(Answer::Connected));
                 Answer::Connected
             }
@@ -2894,6 +2908,7 @@ impl Worker {
                     self.store.remove_imap(&a)?;
                     a
                 };
+                self.heads_read.remove(&a);
                 if let Some(w) = self.accounts.remove(&a) {
                     if let Some(h) = w.job {
                         h.abort();
@@ -3635,6 +3650,11 @@ impl Worker {
                     d.identity.endpoint = Some(input.user.clone());
                 }
                 let sent = d.collections.iter().find(|c| c.role == s::Role::Sent).map(|c| c.key.clone());
+                let caps = source.capabilities().join(" ");
+                // This connection has done its part: while the sending server is tried, it reads which
+                // addresses the mailbox is written from and to.
+                let gmail = inbox_api::rewrites_from(&config.host) || caps.split_whitespace().any(|c| c.eq_ignore_ascii_case("X-GM-EXT-1"));
+                let heads = (add && !gmail).then(|| addresses::Heads::begin(async move { Ok(source) }));
                 let tested = match smtp {
                     Some(h) => {
                         let starttls = matches!(h.tls, Tls::Starttls);
@@ -3657,7 +3677,7 @@ impl Worker {
                     }
                     None => None,
                 };
-                Ok((d, source.capabilities().join(" "), tested))
+                Ok((d, caps, tested, heads))
             })
             .await;
             Done::Dial {
@@ -5133,6 +5153,10 @@ impl Worker {
             Done::LaunchChecked => {}
             Done::Scrubbed { ok } => self.finish_scrub(ok),
             Done::Resort(r) => self.resort_addresses(r),
+            Done::Heads { id, a, heads } => {
+                let found = self.store.suggested_from(&a, &heads).map(Answer::SuggestedAddresses).map_err(Into::into);
+                self.reply(id, found);
+            }
             Done::ImapBatch { a, epoch, result } => self.finish_imap_batch(a, epoch, result),
             Done::AuthFill { a, result } => {
                 let result = if self.fetches(&a) { result } else { Err(Fault::Stale) };
@@ -5409,11 +5433,12 @@ impl Worker {
                 input,
                 result,
             } => {
-                let r = result.and_then(|(d, c, smtp)| match mode {
+                let r = result.and_then(|(d, c, smtp, heads)| match mode {
                     DialMode::Add => {
                         let a = d.account.clone();
                         self.save(input, d, c, public)?;
                         self.smtp_with_add(&a, public, smtp)?;
+                        self.keep_heads(&a, heads);
                         Ok(Answer::Connected)
                     }
                     DialMode::Test => Ok(Answer::Connected),
@@ -5431,6 +5456,7 @@ impl Worker {
                                 discovery: d,
                                 caps: c,
                                 smtp,
+                                heads,
                                 expires: Instant::now() + Duration::from_secs(120),
                             },
                         );

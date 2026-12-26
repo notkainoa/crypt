@@ -320,6 +320,11 @@ pub enum Command {
     /// Addresses that look like the person's on this IMAP account, by its own mail, the likeliest
     /// first: they decide (ChangeAddresses). Answers SuggestedAddresses.
     SuggestedAddresses { account: String },
+    /// The same, asked of the account's server: the address lines of its newest mail in Sent and the
+    /// inbox, for an account just added, whose mail isn't here yet. Answers SuggestedAddresses with
+    /// what has come within `within_ms` (at most 15 s), nothing included; a server that is asked
+    /// already isn't asked twice.
+    LookForAddresses { account: String, within_ms: u32 },
     /// Round 12: send a message refused as MaybeSentElsewhere anyway (the person chose to):
     /// held again, its resemblance check off. Answers Submission.
     SendAnyway(i64),
@@ -1138,6 +1143,7 @@ impl Command {
             | Self::WatchEvents { .. }
             | Self::SearchMessages { .. }
             | Self::SearchServer { .. }
+            | Self::LookForAddresses { .. }
             | Self::Locate(_)
             | Self::Reader { .. }
             | Self::ListChanges { .. }
@@ -1252,6 +1258,7 @@ impl Command {
             | Self::Search(_)
             | Self::SearchMessages { .. }
             | Self::SearchServer { .. }
+            | Self::LookForAddresses { .. }
             | Self::Locate(_)
             | Self::FindInConversation { .. }
             | Self::ReaderTail { .. }
@@ -1570,6 +1577,7 @@ impl Command {
             | Self::Search(_)
             | Self::SearchMessages { .. }
             | Self::SearchServer { .. }
+            | Self::LookForAddresses { .. }
             | Self::Locate(_)
             | Self::FindInConversation { .. }
             | Self::Summaries { .. }
