@@ -849,29 +849,71 @@ impl Html {
     /// addresses) and a policy that loads pictures from nowhere else, so any that didn't
     /// download (refused, failed, never asked) stay out instead of loading in the browser.
     fn downloaded_only(&self, id: &str, mut doc: String) -> String {
+        const MAX_PRINT_DATA_URI_BYTES: usize = 48 * 1024 * 1024;
+        let mut added_bytes = 0usize;
+        let mut omitted = false;
         let mut inline_url = |url: &str, bytes: &[u8]| {
             if bytes.is_empty() {
                 return;
             }
+            let est = bytes.len().div_ceil(3).saturating_mul(4).saturating_add(32);
+            let forms = [url.to_owned(), url.replace('&', "&amp;")];
+            let has_match = forms.iter().any(|form| {
+                doc.contains(&format!("\"{form}\"")) || doc.contains(&format!("'{form}'"))
+            });
+            if !has_match {
+                return;
+            }
+            if added_bytes.saturating_add(est) > MAX_PRINT_DATA_URI_BYTES {
+                omitted = true;
+                return;
+            }
             let data = format!("data:{};base64,{}", crate::print::picture_type(bytes), crate::print::base64(bytes));
-            for form in [url.to_owned(), url.replace('&', "&amp;")] {
-                doc = doc.replace(&format!("\"{form}\""), &format!("\"{data}\"")).replace(&format!("'{form}'"), &format!("'{data}'"));
+            for form in forms {
+                for quote in ['"', '\''] {
+                    let needle = format!("{quote}{form}{quote}");
+                    let count = doc.matches(&needle).count();
+                    if count == 0 {
+                        continue;
+                    }
+                    let repl = format!("{quote}{data}{quote}");
+                    let per = repl.len().max(1);
+                    let room = MAX_PRINT_DATA_URI_BYTES.saturating_sub(added_bytes) / per;
+                    if room == 0 {
+                        omitted = true;
+                        continue;
+                    }
+                    let take = count.min(room);
+                    if take < count {
+                        omitted = true;
+                    }
+                    doc = doc.replacen(&needle, &repl, take);
+                    added_bytes = added_bytes.saturating_add(take.saturating_mul(per));
+                }
             }
         };
         let mut embedded: HashSet<String> = HashSet::new();
         if let Some(p) = self.pictures.get(id) {
-            for (url, bytes) in p.got.iter() {
-                inline_url(url, bytes);
-                embedded.insert(url.clone());
+            let mut got_urls: Vec<&String> = p.got.keys().collect();
+            got_urls.sort();
+            for url in got_urls {
+                if let Some(bytes) = p.got.get(url) {
+                    inline_url(url, bytes);
+                    embedded.insert(url.clone());
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            for url in &p.cached {
-                if !embedded.contains(url)
-                    && !refused(url, &p.refused)
-                    && let Some(bytes) = self.disk_cache.get(url)
-                {
-                    inline_url(url, &bytes);
-                    embedded.insert(url.clone());
+            {
+                let mut cached_urls: Vec<&String> = p.cached.iter().collect();
+                cached_urls.sort();
+                for url in cached_urls {
+                    if !embedded.contains(url)
+                        && !refused(url, &p.refused)
+                        && let Some(bytes) = self.disk_cache.get(url)
+                    {
+                        inline_url(url, &bytes);
+                        embedded.insert(url.clone());
+                    }
                 }
             }
         }
@@ -886,6 +928,14 @@ impl Html {
                 {
                     inline_url(url, &bytes);
                 }
+            }
+        }
+        if omitted {
+            let note = "<p class=\"note\">Some pictures were left out because this email is too large to print whole.</p>";
+            if let Some(pos) = doc.to_ascii_lowercase().rfind("</body>") {
+                doc.insert_str(pos, note);
+            } else {
+                doc.push_str(note);
             }
         }
         doc.replacen("img-src data: https:;", "img-src data:;", 1)

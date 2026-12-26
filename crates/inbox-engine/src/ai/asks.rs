@@ -445,6 +445,7 @@ const KEPT: &[&str] = &["token", "domain", "certificate", "policy", "insurance",
 /// wrong porch, so could you reply by Monday?" from "so could you". A list cuts a long line at its end.
 fn asking_part(raw: &str) -> &str {
     const ROOM: usize = 90;
+    const MAX_CHECKS: usize = 64;
     if raw.chars().count() <= ROOM {
         return raw;
     }
@@ -452,16 +453,29 @@ fn asking_part(raw: &str) -> &str {
         let low = s.to_lowercase().replace('\u{2019}', "'");
         any(&low, REQUEST) || asks_review(&low) || any(&low, WAITING) || asks_by_shape(&low) || (is_question(s, &low) && puts_it_to_you(&low))
     };
-    let mut best = raw;
-    for (i, c) in raw.char_indices() {
+    let mut checked = 0;
+    let mut words = 0usize;
+    let mut prev_ws = true;
+    for (i, c) in raw.char_indices().rev() {
         let after = &raw[i + c.len_utf8()..];
         let edge = matches!(c, ',' | ';' | ':' | '(') && after.starts_with(' ') || matches!(c, '\u{2014}' | '\u{2013}');
         // The latest part that still asks, and isn't only "please".
-        if edge && after.split_whitespace().count() >= 4 && asks(after) {
-            best = after.trim_start();
+        if edge && words >= 4 {
+            checked += 1;
+            if asks(after) {
+                return after.trim_start();
+            }
+            if checked >= MAX_CHECKS {
+                break;
+            }
         }
+        let ws = c.is_whitespace();
+        if !ws && prev_ws {
+            words += 1;
+        }
+        prev_ws = ws;
     }
-    best
+    raw
 }
 
 /// Silence will be taken for an answer.
@@ -1195,6 +1209,8 @@ mod tests {
     fn a_long_sentence_is_quoted_from_where_it_asks() {
         let r = read(&Message { known: true, ..person("Your flowers", "We don't want to leave fresh arrangements on the wrong porch in freezing weather, so could you reply by Monday with the exact house number?") });
         assert_eq!(r.quote.as_deref(), Some("so could you reply by Monday with the exact house number?"));
+        let r = read(&Message { known: true, ..person("Delivery window", "We tried calling twice about the courier drop-off window \u{2014} could you reply by Tuesday with the best time?") });
+        assert_eq!(r.quote.as_deref(), Some("could you reply by Tuesday with the best time?"));
         let r = read(&Message { known: true, ..person("Goals", "Could you fill in the goals and rough sizing by Thursday?") });
         assert_eq!((r.why(), r.quote.as_deref()), (Some("Asks you to send something in"), Some("Could you fill in the goals and rough sizing by Thursday?")));
         // A friend asks, a company says.

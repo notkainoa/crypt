@@ -95,13 +95,26 @@ fn places(low: &str, words: &[&str]) -> Vec<(usize, usize)> {
     out
 }
 
-/// Whether the words between here and there are of another amount.
-fn other(low: &str) -> bool {
-    let mut rest = low.to_owned();
+/// Precomputed `OTHER` phrase spans for a sentence, with `STILL` phrases masked in place so byte
+/// offsets match `low`.
+fn other_spans(low: &str) -> Vec<(usize, usize)> {
+    let mut clean = low.to_owned();
     for s in STILL {
-        rest = rest.replace(s, " ");
+        if clean.contains(s) {
+            let pad = " ".repeat(s.len());
+            clean = clean.replace(s, &pad);
+        }
     }
-    !places(&rest, OTHER).is_empty()
+    places(&clean, OTHER)
+}
+
+fn other(low: &str) -> bool {
+    !other_spans(low).is_empty()
+}
+
+fn has_other(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
+    let k = spans.partition_point(|&(s, _)| s < start);
+    spans[k..].iter().take_while(|&&(s, _)| s < end).any(|&(_, e)| e <= end)
 }
 
 /// The amounts named by these words: after the word on its line, on the next line where that's an
@@ -112,19 +125,27 @@ fn named(lines: &[&str], words: &[&str], before: bool) -> Vec<Money> {
         for said in sentences(line) {
             let low = said.to_ascii_lowercase();
             let there = money(said, &low);
-            for (from, to) in places(&low, words) {
+            let hits = places(&low, words);
+            if hits.is_empty() {
+                continue;
+            }
+            let others = other_spans(&low);
+            for (from, to) in hits {
                 // Another money's words up to the name, and from it to the amount, aren't its own.
-                let start = there.iter().rev().find(|m| m.end <= from).map_or(0, |m| m.end);
-                if other(&low[start..to]) {
+                let prev_idx = there.partition_point(|m| m.end <= from);
+                let prev = prev_idx.checked_sub(1).map(|k| &there[k]);
+                let start = prev.map_or(0, |m| m.end);
+                if has_other(&others, start, to) {
                     continue;
                 }
-                if let Some(m) = there.iter().find(|m| m.at >= to) {
-                    if !m.minus && !other(&low[to..m.at]) {
+                let next_idx = there.partition_point(|m| m.at < to);
+                if let Some(m) = there.get(next_idx) {
+                    if !m.minus && !has_other(&others, to, m.at) {
                         out.push(m.clone());
                     }
-                } else if before && let Some(m) = there.iter().rev().find(|m| m.end <= from) {
-                    let own = there.iter().rev().find(|x| x.end <= m.at).map_or(0, |x| x.end);
-                    if !m.minus && !other(&low[own..from]) {
+                } else if before && let Some(m) = prev {
+                    let own = prev_idx.checked_sub(2).map_or(0, |k| there[k].end);
+                    if !m.minus && !has_other(&others, own, from) {
                         out.push(m.clone());
                     }
                 } else if there.is_empty()
@@ -289,13 +310,20 @@ fn asked_in(subject: &str, text: &str) -> Option<String> {
         // (Same length: only the letters A to Z and this quote change.)
         let low = said.to_ascii_lowercase();
         let there = money(said, &low);
+        if there.is_empty() {
+            continue;
+        }
+        let may_be_end = places(&low, &["if", "unless", "can pay", "could pay", "may pay", "or pay", "either", "instead of", "not", "falls", "wenn", "si"])
+            .into_iter()
+            .map(|(_, end)| end)
+            .min();
         for (n, m) in there.iter().enumerate() {
             let from = there[..n].last().map_or(0, |x| x.end);
             // Its own part of the sentence: "(last year $195)", "or $80 for juniors" are others.
             let own = low[from..m.at].rfind(['(', ',', ';', '\u{2013}', '\u{2014}']).map_or(from, |i| from + i);
             let own = own + low[own..].chars().next().filter(|c| !c.is_alphanumeric()).map_or(0, char::len_utf8);
             let part = low[own.min(m.at)..m.at].replace('\u{2019}', "'");
-            let may_be = !places(&low[..m.at], &["if", "unless", "can pay", "could pay", "may pay", "or pay", "either", "instead of", "not", "falls", "wenn", "si"]).is_empty();
+            let may_be = may_be_end.is_some_and(|end| end <= m.at);
             let after: String = low[m.end..].chars().take(24).collect();
             let another = !places(&after, &["late", "off", "deposit", "discount", "credit", "a month", "per month", "a week", "fee applies", "minimum", "or"]).first().is_none_or(|(at, _)| *at > 2);
             if m.minus || m.cents <= 0 || may_be || another || other(&part) && !part.contains("past due amount") {

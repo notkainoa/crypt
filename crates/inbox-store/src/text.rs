@@ -167,10 +167,25 @@ fn word_start(s: &str, at: usize) -> bool {
 /// punctuation after it.
 fn url_end(s: &str) -> usize {
     let mut end = s.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'')).unwrap_or(s.len());
+    let (mut open_p, mut close_p, mut open_b, mut close_b) = (0usize, 0usize, 0usize, 0usize);
+    for b in s[..end].bytes() {
+        match b {
+            b'(' => open_p += 1,
+            b')' => close_p += 1,
+            b'[' => open_b += 1,
+            b']' => close_b += 1,
+            _ => {}
+        }
+    }
     while let Some(c) = s[..end].chars().next_back() {
-        let unopened = |o: char, cl: char| s[..end].matches(o).count() < s[..end].matches(cl).count();
-        if ".,;:!?".contains(c) || (c == ')' && unopened('(', ')')) || (c == ']' && unopened('[', ']')) {
+        if ".,;:!?".contains(c) {
             end -= c.len_utf8();
+        } else if c == ')' && open_p < close_p {
+            close_p -= 1;
+            end -= 1;
+        } else if c == ']' && open_b < close_b {
+            close_b -= 1;
+            end -= 1;
         } else {
             break;
         }
@@ -302,4 +317,15 @@ pub fn best_name(name: &str, address: Option<&str>) -> String {
             (!v.is_empty()).then_some(v)
         })
         .unwrap_or_else(|| "Unknown sender".into())
+}
+
+#[cfg(test)]
+mod url_end_tests {
+    use super::*;
+
+    #[test]
+    fn preview_keeps_balanced_brackets_and_trims_outer_punctuation() {
+        assert_eq!(preview("See (https://en.wikipedia.org/wiki/Rust_(lang)) done", 512), "See () done");
+        assert_eq!(preview("Read [https://example.test/a[1]]. Next.", 512), "Read []. Next.");
+    }
 }

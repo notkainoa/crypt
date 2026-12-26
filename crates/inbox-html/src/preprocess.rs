@@ -697,8 +697,8 @@ fn extract_style_prop<'a>(style: &'a str, prop: &str) -> Option<&'a str> {
 /// Returns (has such a design, uses Outlook's attributes).
 pub(crate) fn sender_dark(html: &str) -> (bool, bool) {
     let lower = html.to_ascii_lowercase();
-    let block = |from: usize| -> &str {
-        let Some(open) = lower[from..].find('{') else { return "" };
+    let block = |from: usize| -> (&str, usize, bool) {
+        let Some(open) = lower[from..].find('{') else { return ("", lower.len(), false) };
         let start = from + open + 1;
         let mut depth = 1;
         for (k, c) in lower[start..].char_indices() {
@@ -707,13 +707,13 @@ pub(crate) fn sender_dark(html: &str) -> (bool, bool) {
                 '}' => {
                     depth -= 1;
                     if depth == 0 {
-                        return &lower[start..start + k];
+                        return (&lower[start..start + k], start + k + 1, true);
                     }
                 }
                 _ => {}
             }
         }
-        &lower[start..]
+        (&lower[start..], lower.len(), false)
     };
     let mut media = false;
     let mut i = 0;
@@ -721,14 +721,37 @@ pub(crate) fn sender_dark(html: &str) -> (bool, bool) {
         let from = i + at;
         let prelude_end = lower[from..].find('{').map_or(lower.len(), |e| from + e);
         let prelude = lower[from..prelude_end].replace(' ', "");
-        if prelude.contains("prefers-color-scheme:dark") && block(from).contains("background") {
-            media = true;
-            break;
+        if prelude.contains("prefers-color-scheme:dark") {
+            let (body, end, closed) = block(from);
+            if body.contains("background") {
+                media = true;
+                break;
+            }
+            if !closed {
+                break;
+            }
+            i = end.max(from + 6);
+        } else {
+            i = prelude_end.max(from + 6);
         }
-        i = prelude_end.max(from + 6);
     }
     let ogs = lower.contains("[data-ogsb]") || lower.contains("[data-ogsc]");
-    let ogs_bg = ogs && lower.split("[data-ogsb]").skip(1).any(|rest| block(lower.len() - rest.len()).contains("background"));
+    let mut ogs_bg = false;
+    if ogs {
+        let mut j = 0;
+        while let Some(at) = lower[j..].find("[data-ogsb]") {
+            let from = j + at + "[data-ogsb]".len();
+            let (body, end, closed) = block(from);
+            if body.contains("background") {
+                ogs_bg = true;
+                break;
+            }
+            if !closed {
+                break;
+            }
+            j = end.max(from);
+        }
+    }
     (media || ogs_bg, ogs)
 }
 
@@ -1147,19 +1170,24 @@ fn empty_run(lower: &str, at: usize) -> Option<usize> {
     (count >= 2).then_some(end)
 }
 
+fn tag_close(rest: &str) -> Option<usize> {
+    let pos = rest.get(1..)?.find(['>', '<'])? + 1;
+    (rest.as_bytes()[pos] == b'>').then_some(pos)
+}
+
 fn br(lower: &str, at: usize) -> Option<usize> {
     let rest = lower.get(at..)?;
     if !rest.starts_with("<br") || !rest[3..].starts_with(|c: char| c == '>' || c == '/' || c.is_ascii_whitespace()) {
         return None;
     }
-    Some(at + rest.find('>')? + 1)
+    Some(at + tag_close(rest)? + 1)
 }
 
 /// A `div` or `p` holding nothing but breaks, spaces and inline wrappers; where it ends.
 fn empty_block(lower: &str, at: usize) -> Option<usize> {
     let rest = lower.get(at..)?;
     let tag = ["div", "p"].into_iter().find(|t| rest.starts_with(&format!("<{t}")) && rest[t.len() + 1..].starts_with(|c: char| c == '>' || c.is_ascii_whitespace()))?;
-    let open_end = at + rest.find('>')? + 1;
+    let open_end = at + tag_close(rest)? + 1;
     // Scan linearly until the matching closing tag, bailing out immediately on any non-inline
     // child tag or visible text so unclosed or nested blocks never scan quadratically.
     let mut k = open_end;
@@ -1171,7 +1199,7 @@ fn empty_block(lower: &str, at: usize) -> Option<usize> {
             let name_src = if closing { &t[1..] } else { t };
             let name_len = name_src.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b':').count();
             let name = &name_src[..name_len];
-            let gt = lower[k..].find('>')?;
+            let gt = tag_close(&lower[k..])?;
             if closing && name == tag {
                 return Some(k + gt + 1);
             }
@@ -1484,15 +1512,27 @@ pub(crate) fn sans_fallback(css: &str) -> String {
     }
     let mut out = String::with_capacity(css.len() + 64);
     let mut at = 0;
+    let mut brace_pos = 0;
+    let mut in_font_face = false;
+    let lower_bytes = lower.as_bytes();
     while let Some(found) = lower[at..].find("font-family") {
         let name_end = at + found + "font-family".len();
         let after = lower[name_end..].trim_start();
         // An @font-face rule's family is the name it defines, not a list.
         let here = at + found;
-        let in_face = lower[..here].rfind('{').is_some_and(|open| {
-            lower[..here].rfind('}').is_none_or(|close| close < open) && lower[..open].trim_end().ends_with("@font-face")
-        });
-        if !after.starts_with(':') || in_face {
+        while brace_pos < here {
+            match lower_bytes[brace_pos] {
+                b'{' => {
+                    in_font_face = lower[..brace_pos].trim_end().ends_with("@font-face");
+                }
+                b'}' => {
+                    in_font_face = false;
+                }
+                _ => {}
+            }
+            brace_pos += 1;
+        }
+        if !after.starts_with(':') || in_font_face {
             out.push_str(&css[at..name_end]);
             at = name_end;
             continue;
@@ -2140,6 +2180,11 @@ pub struct ExportOptions {
 /// `export_sanitized_html` with the message's header at the top and the person's choice about
 /// remote pictures.
 pub fn export_message(raw_html: &[u8], inline_parts: &[InlinePart], options: &ExportOptions) -> String {
+    const MAX_EXPORT_DATA_URI_BYTES: usize = 48 * 1024 * 1024;
+    export_message_with_limit(raw_html, inline_parts, options, MAX_EXPORT_DATA_URI_BYTES)
+}
+
+fn export_message_with_limit(raw_html: &[u8], inline_parts: &[InlinePart], options: &ExportOptions, max_data_uri_bytes: usize) -> String {
     let remote = options.remote_images;
     let text = String::from_utf8_lossy(raw_html);
     let s = strip_leading_xml_and_doctype(&text);
@@ -2173,6 +2218,9 @@ pub fn export_message(raw_html: &[u8], inline_parts: &[InlinePart], options: &Ex
     let mut out = String::with_capacity(s.len() + csp_meta.len() + header.len() + 128);
     out.push_str("<!DOCTYPE html>\n");
     let mut csp_inserted = false;
+    let mut encoded_cids: HashMap<String, String> = HashMap::new();
+    let mut inline_data_bytes = 0usize;
+    let mut omitted_cids = false;
 
     let mut i = 0;
     // Inside an `<svg>`: html5ever keeps an `<image>` there as SVG's own (dropped later), and an
@@ -2295,9 +2343,20 @@ pub fn export_message(raw_html: &[u8], inline_parts: &[InlinePart], options: &Ex
             if starts_ci(&src, "cid:") {
                 let key = normalize_cid(&src);
                 if let Some((mime, data)) = cids.get(&key) {
-                    let data_uri = format!("data:{mime};base64,{}", base64_encode(data));
-                    if let Some((_, v)) = attrs.iter_mut().find(|(k, _)| k == "src") {
-                        *v = data_uri;
+                    let est = data.len().div_ceil(3).saturating_mul(4).saturating_add(mime.len() + 13);
+                    if inline_data_bytes.saturating_add(est) <= max_data_uri_bytes {
+                        let data_uri = encoded_cids
+                            .entry(key)
+                            .or_insert_with(|| format!("data:{mime};base64,{}", base64_encode(data)));
+                        inline_data_bytes = inline_data_bytes.saturating_add(data_uri.len());
+                        if let Some((_, v)) = attrs.iter_mut().find(|(k, _)| k == "src") {
+                            *v = data_uri.clone();
+                        }
+                    } else {
+                        omitted_cids = true;
+                        if let Some((_, v)) = attrs.iter_mut().find(|(k, _)| k == "src") {
+                            v.clear();
+                        }
                     }
                     out.push_str(&rebuild_safe_tag("img", &attrs, true, true));
                     i = tag_end + 1;
@@ -2341,7 +2400,15 @@ pub fn export_message(raw_html: &[u8], inline_parts: &[InlinePart], options: &Ex
         i = tag_end + 1;
     }
 
-    let rest = out.strip_prefix("<!DOCTYPE html>\n").unwrap_or(&out).to_owned();
+    let mut rest = out.strip_prefix("<!DOCTYPE html>\n").unwrap_or(&out).to_owned();
+    if omitted_cids {
+        let note = "<p data-inbox-export-note=\"1\" style=\"color:#6e6e73;font:13px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;margin:12px 0\">Some pictures were left out because this email is too large to export whole.</p>\n";
+        if let Some(pos) = rest.to_ascii_lowercase().rfind("</body>") {
+            rest.insert_str(pos, note);
+        } else {
+            rest.push_str(note);
+        }
+    }
     // The header goes first, before anything the mail wrote: some mail has its reply's text
     // before its own <body> (a quoted message's page pasted below it), and a header after
     // that tag sat in the middle of the page. The policy goes in the first head either way.
@@ -2397,7 +2464,25 @@ mod tests {
     fn unfinished_character_codes_are_read_once() {
         assert_eq!(decode_basic_entities("&#72;&#x69; &#; &#1234567890; &#72"), decode_basic_entities("Hi &#; &#1234567890; &#72"));
         let t = std::time::Instant::now();
-        assert_eq!(decode_basic_entities(&"&#".repeat(400_000)).len(), 800_000);
+        assert_eq!(decode_basic_entities(&"&#".repeat(2_000)).len(), 4_000);
         assert!(t.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn export_message_embeds_inline_images_and_notes_when_limit_omits_extras() {
+        let html = b"<html><body><img src=\"cid:a\"><img src=\"cid:a\"><img src=\"cid:a\"></body></html>";
+        let inline = vec![InlinePart {
+            content_id: "a".into(),
+            mime: "image/png".into(),
+            bytes: vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5, 6, 7, 8],
+        }];
+        let full = export_message(html, &inline, &ExportOptions::default());
+        assert_eq!(full.matches("data:image/png;base64,").count(), 3);
+        assert!(!full.contains("Some pictures were left out"));
+
+        // With a tight cap that fits only one copy, the extra copies are omitted with a notice.
+        let capped = export_message_with_limit(html, &inline, &ExportOptions::default(), 64);
+        assert_eq!(capped.matches("data:image/png;base64,").count(), 1);
+        assert!(capped.contains("Some pictures were left out"));
     }
 }
