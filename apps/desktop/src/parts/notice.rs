@@ -272,7 +272,18 @@ fn keys<S: Host>(s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     let Some(on) = tx.focused().filter(|f| holds(f)).map(str::to_owned) else { return false };
     match ev.key {
         rune::Key::Function(6) if !m.shift => {
-            tx.focus(crate::parts::list::KEY, false);
+            let target = if s.mail().open_key().is_some()
+                && (!theme::frame::split()
+                    || matches!(
+                        s.mail().selection(),
+                        crate::mail::Selection::Reading { focus: crate::mail::Focus::Reader, .. }
+                    ))
+            {
+                crate::parts::thread::KEY
+            } else {
+                crate::parts::list::KEY
+            };
+            tx.focus(target, false);
             true
         }
         rune::Key::Tab if matches!(s.mail().notice(), Notice::Shown { undo: UndoRef::AlwaysFile { .. }, .. }) => {

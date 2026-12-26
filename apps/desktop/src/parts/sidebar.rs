@@ -1489,7 +1489,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
             };
             let short = if needs {
                 let certificate = matches!(a.sync, inbox_api::SyncState::Retry { cause: inbox_api::Fault::Certificate, .. });
-                fit(&[state.clone(), if certificate { "Server not trusted" } else { "Sign-in needed" }.to_owned()])
+                fit(&[state.clone(), if certificate { "Server not trusted" } else { "Needs sign-in" }.to_owned()])
             } else if repairing {
                 fit(&["Updating older mail".to_owned(), "Updating…".to_owned()])
             } else if trying && (state.starts_with("Couldn't sync") || state.starts_with("Offline") || matches!(a.sync, inbox_api::SyncState::Retry { .. })) {
@@ -1853,15 +1853,15 @@ pub fn toggle<S: Host>(k: &Kit, mail: &Mail) -> El {
     // A problem that lasts, while the sidebar that says it is hidden (docs/style.md, Notices).
     let trouble = if on { None } else { crate::shell::places::lasting(mail) };
     let words = match &trouble {
-        _ if on => "Hide Sidebar".to_owned(),
-        Some((why, _)) => format!("Show Sidebar · {why}"),
-        None => "Show Sidebar".to_owned(),
+        _ if on => "Hide sidebar".to_owned(),
+        Some((why, _)) => format!("Show sidebar · {why}"),
+        None => "Show sidebar".to_owned(),
     };
     let b = row()
         .key(crate::shell::zen::FOLDERS_KEY)
         .role("button")
         .label(words.clone())
-        .help(if theme::frame::touch() { String::new() } else { words })
+        .help(crate::parts::tooltip::unless_touch(crate::parts::tooltip::with_hotkey(&words, &crate::mail::commands::SIDEBAR[0])))
         .shortcut_hint(crate::keys::label(&crate::mail::commands::SIDEBAR[0]))
         .size(theme::frame::target(), theme::frame::target())
         .center()

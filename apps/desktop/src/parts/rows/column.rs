@@ -19,7 +19,7 @@ use crate::theme::{self, frame as f, ty, weight};
 
 /// The time's column on every row, so nothing before it moves with the time's width ("9:48 AM"
 /// against "10:06 PM").
-pub(super) const TIME: f32 = 68.0;
+pub(super) const TIME: f32 = 82.0;
 /// A row's words (sender, subject, the message's start): Superhuman's proportions in Crypt's
 /// type, 13.5 on 18 in a 36 point row (its 12 or 13 on 16 in 36 px).
 pub const ROW_TEXT: rune::TextStyle = rune::TextStyle::new(13.5, 400.0).lh(18.0);
@@ -348,7 +348,7 @@ fn sender(k: &Kit, t: &Summary, marks: Marks, sent: bool, account: Option<&str>,
         Some(m) if words == t.participants => ranged(k, &words, &m.participants, 0),
         _ => Vec::new(),
     };
-    let mut name = text(words).spans(spans).font(weight(ROW_TEXT, tone.sender_weight)).color(tone.sender_color).truncate().shrink();
+    let mut name = text(words).spans(spans).font(weight(ROW_TEXT, tone.sender_weight)).color(tone.sender_color).truncate().shrink().min_w(0.0);
     let tip = match (address, account) {
         (Some(a), Some(acct)) => Some(crate::parts::tooltip::rows([a, crate::words::in_account(acct)])),
         (a, None) => a,
@@ -799,7 +799,7 @@ pub fn stack_row(k: &Kit, s: &inbox_api::Stack, density: Density, state: RowStat
     let i = theme::ink(k.dark);
     let (name, unread, total) = (s.name, s.count.unread, s.count.total);
     let tone = super::row_tone(k, unread > 0);
-    let label = format!("{name}, {total} conversations, {unread} unread");
+    let label = format!("{name}, {}, {unread} unread", crate::words::plural(total, "{n} conversation", "{n} conversations"));
     let content = row()
         .key("body")
         .w_full()

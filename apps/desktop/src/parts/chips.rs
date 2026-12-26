@@ -288,10 +288,11 @@ pub fn collect_rail_items(mail: &Mail, key: &Key, in_summary: bool, can_reply: b
     });
     let unsub_suppressed = page.is_some_and(|p| {
         p.messages.iter().any(|m| {
-            matches!(
-                mail.unsub_state(&m.header.id),
-                Some(UnsubState::Sending | UnsubState::Mailing(_) | UnsubState::Done)
-            )
+            crate::parts::reading::foot_owns_unsubscribe(mail, key, &m.header.id)
+                || matches!(
+                    mail.unsub_state(&m.header.id),
+                    Some(UnsubState::Sending | UnsubState::Mailing(_) | UnsubState::Done)
+                )
         })
     });
 

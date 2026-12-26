@@ -897,74 +897,51 @@ pub(crate) fn name_and_version() -> String {
     format!("Aplos Mail {short}")
 }
 
-/// Help › Send Feedback… and ⌘K's: a new message to the team (inbox_api::feedback::TO), its
-/// subject the version and build, its body the build, system, chip, theme, accounts by kind and
-/// their sync, and the log's recent warnings and errors redacted; then a blank line, where the
-/// caret waits. The person reads all of it in the composer and sends it themselves. With no
-/// account here that can send, the system's mail app writes it (unless that's this app); else the
-/// address goes on the clipboard and the notice says so.
+/// Help › Send Feedback on Public GitHub… and ⌘K's: opens a prefilled public GitHub issue on
+/// `notkainoa/crypt` in the browser (never composes an email and never contacts Crypt's team).
+/// Only the version, system, and sanitized crash places are prefilled for the person to review
+/// or delete before submitting; nothing is sent on its own.
 pub(crate) fn feedback(s: &mut App, tx: &mut Tx) {
-    s.native.show();
-    let message = feedback_message(s);
-    if s.mail.ready() && crate::parts::sidebar::can_compose(&s.mail) {
-        // Over Settings or the shortcuts sheet: the message comes up in the window, not behind it.
-        if matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::Shortcuts | crate::mail::Overlay::ReceiptsExport) {
-            crate::host::Host::send(s, crate::mail::Event::CloseOverlay, tx);
-        }
-        let end = message.body.len();
-        write_to(s, mailto::Mailto { to: vec![message.to.clone()], subject: message.subject, body: message.body, ..mailto::Mailto::default() }, tx);
-        if s.composer.draft.is_some() {
-            // At the blank line after the facts, above any signature.
-            crate::host::Host::compose_edit(s, crate::compose::Field::Body).set_selection(end, end);
-        }
-        return;
-    }
-    let ours = matches!(s.native.mail_links, Some(inbox_mac::MailLinks::Inbox));
-    if !ours && !s.native.headless {
-        let enc = |t: &str| t.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
-        let link = format!("mailto:{}?subject={}&body={}", message.to, enc(&message.subject), enc(&message.body));
-        if tx.open_url(&link).is_ok() {
-            return;
-        }
-    }
-    // The address on the clipboard and the notice saying so, as an action's answer does.
-    let words = format!("{} is copied. Add an account to write from Aplos Mail, or paste it into any mail app.", message.to);
-    s.agents_ran(crate::agents::Ran { ok: true, result: words, copy: Some(message.to) }, Some(tx));
+    let url = feedback_issue_url(s);
+    open_github_issue(s, tx, url);
 }
 
-/// What feedback and the issue say of the app and this computer now: the same facts the agents'
-/// feedback_draft and issue_url give, but for the theme, which here is what the window shows.
+/// Public-safe facts for GitHub Issues: version, OS/chip, and sanitized crash places only.
 fn feedback_facts(s: &App) -> inbox_api::feedback::Facts {
-    let settings = s.mail.settings();
-    let name = settings.theme.built_in().map_or("Own theme", inbox_core::settings::Theme::name);
-    let mode = if crate::theme::look().dark { "dark" } else { "light" };
-    let follows = if settings.appearance == inbox_core::Appearance::System { " (follows the system)" } else { "" };
-    let theme = format!("{name}, {mode}{follows}");
-    let accounts = inbox_api::feedback::accounts(&s.mail.directory().accounts);
     #[cfg(not(target_arch = "wasm32"))]
-    return inbox_server::feedback::facts(s.profile_path(), version(), theme, accounts, crash::folder());
+    return inbox_server::feedback::facts(s.profile_path(), version(), String::new(), Vec::new(), crash::folder());
     #[cfg(target_arch = "wasm32")]
-    inbox_api::feedback::Facts { version: version(), system: "Web".to_owned(), theme, accounts: Some(accounts), ..Default::default() }
+    {
+        let _ = s;
+        inbox_api::feedback::Facts { version: version(), system: "Web".to_owned(), ..Default::default() }
+    }
 }
 
-/// The feedback message as it stands now (`feedback_facts`).
-fn feedback_message(s: &App) -> inbox_api::feedback::Prefill {
-    inbox_api::feedback::prefill(&feedback_facts(s))
+/// Prefilled public GitHub URL for Help › Send Feedback on Public GitHub….
+pub(crate) fn feedback_issue_url(s: &App) -> String {
+    inbox_api::feedback::feedback_url(&feedback_facts(s))
 }
 
-/// Help › Report an Issue on GitHub…, ⌘K's Report an issue…, Settings' and a message that couldn't
-/// be shown: a new issue on anomalyco/crypt in the browser, by the link every other link takes
-/// (Rune's open: the system's default browser on each platform), its title "[beta] " and its body
-/// the three questions and the facts folded in <details>, which the person checks and submits
-/// there. Where no browser takes it, the link is copied and the notice says so.
+/// Prefilled public GitHub URL for Help › Report an Issue on Public GitHub….
+pub(crate) fn report_issue_url(s: &App) -> String {
+    inbox_api::feedback::issue_url(&feedback_facts(s))
+}
+
+/// Help › Report an Issue on Public GitHub…, ⌘K, Settings, and a message that couldn't be shown:
+/// opens a prefilled public GitHub issue on `notkainoa/crypt` in the browser for the person to
+/// check and submit. Nothing is sent on its own. Where no browser takes it, the link is copied.
 pub(crate) fn report_issue(s: &mut App, tx: &mut Tx) {
-    let url = inbox_api::feedback::issue_url(&feedback_facts(s));
+    let url = report_issue_url(s);
+    open_github_issue(s, tx, url);
+}
+
+fn open_github_issue(s: &mut App, tx: &mut Tx, url: String) {
     if s.native.headless {
         eprintln!("inbox: open link {url}");
         return;
     }
     if tx.open_url(&url).is_err() {
-        let words = "The link to a new issue is copied. Paste it into your browser.".to_owned();
+        let words = "The link to a public GitHub issue is copied. Paste it into your browser to review before submitting.".to_owned();
         s.agents_ran(crate::agents::Ran { ok: true, result: words, copy: Some(url) }, Some(tx));
     }
 }
@@ -1349,5 +1326,38 @@ mod grow_tests {
         assert_eq!(within((1391.0, 875.0), Some((1280.0, 775.0))), (1280.0, 775.0));
         assert_eq!(within((1000.0, 700.0), Some((1512.0, 949.0))), (1000.0, 700.0));
         assert_eq!(within((1000.0, 700.0), None), (1000.0, 700.0));
+    }
+
+    #[test]
+    fn help_and_command_entries_open_notkainoa_crypt_public_issues_without_drafting_mail() {
+        // Help menu titles explicitly say Public GitHub and never lead to Crypt's team.
+        let send_title = crate::words::title(crate::words::SEND_FEEDBACK, true);
+        let report_title = crate::words::title(crate::words::REPORT_ISSUE_ON_GITHUB, true);
+        assert!(send_title.contains("Public GitHub"), "Help Send Feedback title: {send_title}");
+        assert!(report_title.contains("Public GitHub"), "Help Report Issue title: {report_title}");
+
+        // ⌘K commands both clearly mention public GitHub.
+        let clock = inbox_core::LocalClock::new(1_700_000_000_000, 0);
+        let mail = crate::mail::Mail::new(inbox_core::Settings::default(), clock, &std::collections::HashMap::new());
+        let cmds = crate::mail::commands::build_for(&mail, crate::mail::commands::Typed::InMenu);
+        let fb = cmds.iter().find(|c| c.event == crate::mail::Event::SendFeedback).expect("SendFeedback command");
+        let rep = cmds.iter().find(|c| c.event == crate::mail::Event::ReportIssue).expect("ReportIssue command");
+        assert!(fb.label.to_ascii_lowercase().contains("public github"), "⌘K SendFeedback: {}", fb.label);
+        assert!(rep.label.to_ascii_lowercase().contains("public github"), "⌘K ReportIssue: {}", rep.label);
+
+        // Both generated URLs target notkainoa/crypt and never reference Crypt's team.
+        let dir = std::env::temp_dir().join(format!("aplos-native-fb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let facts = inbox_server::feedback::facts(&dir, version(), String::new(), Vec::new(), Some(dir.clone()));
+        let fb_url = inbox_api::feedback::feedback_url(&facts);
+        let rep_url = inbox_api::feedback::issue_url(&facts);
+        for url in [&fb_url, &rep_url] {
+            assert!(url.starts_with("https://github.com/notkainoa/crypt/issues/new?"), "{url}");
+            assert!(!url.contains("anomalyco"), "{url}");
+            assert!(!url.contains("nightmail"), "{url}");
+        }
+        assert!(inbox_api::feedback::TO.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -43,8 +43,8 @@ pub(super) enum Action {
     },
     /// A fixed native UI action on the open desktop (OS dialogs keep their own consent).
     Desktop,
-    /// The feedback message Help › Send Feedback… opens, as text, or (issue) the GitHub link Report
-    /// an Issue on GitHub… opens (`crate::feedback`); sends and opens nothing.
+    /// The public GitHub issue link Help › Send Feedback on Public GitHub… or Report an Issue on
+    /// Public GitHub… opens (`crate::feedback`); sends and opens nothing.
     Feedback {
         issue: bool,
     },
@@ -88,7 +88,7 @@ fn additional() -> Vec<Spec> {
         spec(
             "General",
             "feedback_draft",
-            "The feedback message for the Aplos Mail team that Help › Send Feedback… opens, as text: to, subject and body with the version and build, the system, chip, theme, accounts by kind and their sync, and the newest warnings and errors from Aplos Mail's log with addresses, names, subjects and tokens hidden. It sends nothing: show it to the person, who adds their words and sends it.",
+            "The public GitHub link and prefilled text Help › Send Feedback on Public GitHub… opens on notkainoa/crypt: version, system, and recent crash places only (no addresses, names, subjects, folders, server names, or mail logs). Sends and opens nothing: tell the person the page is public before they open or submit it.",
             Tier::Read,
             false,
             empty(),
@@ -97,7 +97,7 @@ fn additional() -> Vec<Spec> {
         spec(
             "General",
             "issue_url",
-            "The link Help › Report an Issue on GitHub… opens: a new issue on anomalyco/crypt with the title \"[beta] \" and the label beta, its body three questions (what happened, what was expected, the steps) and, folded in <details>, the same facts as feedback_draft with addresses, names, subjects and tokens hidden. At most 7,500 characters (the oldest log lines are left out first). It opens and submits nothing: give the link to the person, who checks it and submits it.",
+            "The public GitHub link Help › Report an Issue on Public GitHub… opens on notkainoa/crypt: version, system, and recent crash places only (no addresses, names, subjects, folders, server names, or mail logs). At most 7,500 characters (older crash lines or details are left out with a note if too long). Sends and opens nothing: tell the person the page is public before they open or submit it.",
             Tier::Read,
             false,
             empty(),
@@ -491,22 +491,14 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
             Ok(answer.unwrap_or_else(|_| refusal("Aplos Mail couldn't read its themes folder.")))
         }
         Action::Feedback { issue } => {
-            let accounts = match ask(served, Command::Directory).await {
-                Ok(Answer::Directory(page)) => inbox_api::feedback::accounts(&page.accounts),
-                Err(e) => return Ok(refusal(fault_words(&e))),
-                _ => return Ok(refusal("Aplos Mail couldn't read the accounts.")),
-            };
-            // The theme as the person chose it; the defaults when the desktop hasn't saved one.
-            let values = agents.preferences.snapshot().await.map(|s| s["values"].clone()).unwrap_or(Value::Null);
-            let theme = crate::feedback::theme_words(values["theme"].as_str().unwrap_or("opencode"), values["appearance"].as_str().unwrap_or("system"));
             let (profile, version, issue) = (agents.profile.clone(), served.version.clone(), *issue);
-            Ok(match tokio::task::spawn_blocking(move || crate::feedback::facts(&profile, version, theme, accounts, None)).await {
-                Ok(facts) if issue => ok(json!({"url": inbox_api::feedback::issue_url(&facts)})),
+            Ok(match tokio::task::spawn_blocking(move || crate::feedback::facts(&profile, version, String::new(), Vec::new(), None)).await {
+                Ok(facts) if issue => ok(json!({"url": inbox_api::feedback::issue_url(&facts), "public": true})),
                 Ok(facts) => {
                     let p = inbox_api::feedback::prefill(&facts);
-                    ok(json!({"to": p.to, "subject": p.subject, "body": p.body}))
+                    ok(json!({"url": inbox_api::feedback::feedback_url(&facts), "public": true, "body": p.body}))
                 }
-                Err(_) => refusal("Aplos Mail couldn't read its log."),
+                Err(_) => refusal("Aplos Mail couldn't read its crash reports."),
             })
         }
         Action::Engine(build) => {
@@ -604,5 +596,18 @@ mod keybindings_persistence_tests {
         assert_eq!(loaded.keys_for("watch"), vec![Hotkey::primary(Key::Char('w'))]);
         assert_eq!(loaded.keys_for("remind"), vec![Hotkey::plain(Key::Char('h'))]);
         let _cleaned = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feedback_and_issue_tools_point_to_notkainoa_crypt_and_warn_public() {
+        let cmds = super::commands();
+        let fb = cmds.iter().find(|c| c.name == "feedback_draft").expect("feedback_draft spec");
+        let issue = cmds.iter().find(|c| c.name == "issue_url").expect("issue_url spec");
+        for spec in [fb, issue] {
+            assert!(spec.description.contains("notkainoa/crypt"), "{} missing repo: {}", spec.name, spec.description);
+            assert!(spec.description.to_ascii_lowercase().contains("public"), "{} missing public notice: {}", spec.name, spec.description);
+            assert!(!spec.description.contains("anomalyco"), "{} still mentions anomalyco", spec.name);
+            assert!(!spec.description.contains("nightmail"), "{} still mentions nightmail", spec.name);
+        }
     }
 }

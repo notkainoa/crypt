@@ -114,6 +114,17 @@ fn list_top(s: &App, k: &Kit) -> Option<El> {
         return None;
     }
     let sidebar_out = crate::parts::sidebar::shown_width(mail) > 0.0;
+    let (h, reach) = TOP_ROW.get();
+    // Past the sidebar's button where it stands over the list; else the first tab's words on the
+    // rows' text.
+    let start = if reach > 0.0 { reach + 10.0 } else { (f::text_x() - f::inset() - 12.0).max(8.0) };
+    let compact = super::split::active(s);
+    let search = (!sidebar_out && !mail.unified_chat.open).then(|| if compact { search_glyph(k) } else { super::dock::search_bar(k, false) });
+    let search_w = if search.is_some() { if compact { f::target() + 8.0 } else { 220.0 } } else { 0.0 };
+    let avail = (f::width() - start - 12.0 - sorting_wide(mail) - search_w).max(0.0);
+    let tabs_n = mail.tabs().len();
+    TIGHT.set(tight_for(avail - tabs_wide_scaled(mail), tabs_n));
+    TAB_AVAIL.set(avail);
     let lead = if TABS_IN_LIST {
         Some(
             list_tabs(k, mail)
@@ -127,12 +138,6 @@ fn list_top(s: &App, k: &Kit) -> Option<El> {
     if sidebar_out && lead.is_none() && status.is_none() {
         return None;
     }
-    let (h, reach) = TOP_ROW.get();
-    // Past the sidebar's button where it stands over the list; else the first tab's words on the
-    // rows' text.
-    let start = if reach > 0.0 { reach + 10.0 } else { (f::text_x() - f::inset() - 12.0).max(8.0) };
-    let compact = super::split::active(s);
-    let search = (!sidebar_out && !mail.unified_chat.open).then(|| if compact { search_glyph(k) } else { super::dock::search_bar(k, false) });
     Some(
         row()
             .key("list-top")
@@ -144,7 +149,14 @@ fn list_top(s: &App, k: &Kit) -> Option<El> {
             .center_y()
             .fill(theme::ink(k.dark).page)
             .transition(rune::Transition::none())
-            .children(lead.map(|l| row().key("list-top-lead").grow(1.0).min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).child(l)))
+            .children(lead.map(|l| {
+                let wrap = row().key("list-top-lead").grow(1.0).min_w(0.0).shrink();
+                if WAS_OVERFLOW.get() {
+                    wrap.child(l)
+                } else {
+                    wrap.scroll_x().scroll_edge_fade(16.0).child(l)
+                }
+            }))
             .children(status)
             .children(search),
     )
@@ -156,7 +168,7 @@ fn home_tab_help(key: &str) -> Option<&'static str> {
         "split-needs_you" => Some("Direct replies, questions, or decisions waiting on you"),
         "split-updates" => Some("Status updates, deliveries, and notifications"),
         "split-new_people" => Some("First-time senders and introductions"),
-        "split-waiting_on" => Some("Threads waiting on a reply from someone else"),
+        "split-waiting_on" => Some("Conversations waiting on a reply from someone else"),
         "split-signins" => Some("Active verification codes and magic sign-in links"),
         _ => None,
     }
@@ -174,10 +186,383 @@ pub fn tab_key(tab: &str) -> String {
     format!("list-{tab}")
 }
 
-/// The inbox's tabs at the list's top (or in the band): all 4 Home sections always visible even
-/// at 0 count, single-weight `TAB_FONT`, active `i.selected` pill with `k.interactive_with` so
-/// hover never overwrites the active fill, tabular `ty::META` count badges, and a quiet hairline
-/// divider before custom splits / pinned labels.
+/// Element key for the `More ▾` overflow trigger when some Home tabs fit and the rest overflow.
+pub const TABS_MORE_KEY: &str = "tabs-more-trigger";
+/// Element key for the single dropdown pill when fewer than two Home tabs fit beside `More ▾`.
+pub const TABS_MENU_KEY: &str = "tabs-menu-trigger";
+/// Element key for the Receipts & Records category overflow / dropdown trigger.
+pub const RECORDS_MENU_KEY: &str = "records-menu-trigger";
+/// Element key for the waiting-Sign-ins indicator dot on a Home overflow/menu button.
+pub const TABS_SIGNIN_MARK_KEY: &str = "tabs-signin-mark";
+
+/// Hysteresis slack (pt) between entering and leaving tab overflow so live resizing never flickers.
+const OVERFLOW_SLACK: f32 = 16.0;
+
+/// Measured rendered width of the `More ▾` overflow button, including its optional waiting-Sign-ins
+/// dot (`6 pt` dot + `5 pt` gap) and padding.
+fn more_button_wide(has_dot: bool) -> f32 {
+    let dot = if has_dot { 6.0 + 5.0 } else { 0.0 };
+    9.0 + 8.0 + dot + measure_wide("More", TAB_FONT).ceil() + 5.0 + 11.0 + 2.0
+}
+
+/// Number key shown beside a Home tab in the overflow popup: only `1`–`5` on Home sections and
+/// Sign-ins (matching `app.rs`), never custom splits or pinned labels.
+fn home_tab_shortcut_digit(is_home: bool, orig_idx: usize) -> Option<usize> {
+    (is_home && orig_idx < 5).then_some(orig_idx + 1)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TabOverflow {
+    /// Every tab fits horizontally on one line.
+    All,
+    /// Tabs in `visible` stay directly visible; only `overflow` sit behind `More ▾`.
+    /// `visible` always holds at least 2 tabs (including `active_idx` when present).
+    Partial { visible: Vec<usize>, overflow: Vec<usize> },
+    /// Fewer than 2 tabs fit beside `More ▾`; fold into a single active-tab dropdown pill.
+    Collapsed,
+}
+
+/// Rendered horizontal width of `indices` (sorted) including inter-item gaps and the hairline
+/// divider before `divider_before` when indices span across it.
+fn visible_strip_width(widths: &[f32], indices: &[usize], gap: f32, divider_before: Option<usize>) -> f32 {
+    if indices.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0f32;
+    let mut saw_before = false;
+    let mut divider_done = false;
+    for (pos, &idx) in indices.iter().enumerate() {
+        if pos > 0 {
+            total += gap;
+        }
+        if let Some(div) = divider_before {
+            if idx < div {
+                saw_before = true;
+            } else if saw_before && !divider_done {
+                divider_done = true;
+                total += 2.0 * DIVIDER_PAD + DIVIDER_W + gap;
+            }
+        }
+        total += widths[idx];
+    }
+    total
+}
+
+/// Decides whether all tabs fit, some stay visible beside `More ▾`, or fewer than two fit and
+/// collapse to one dropdown pill. Applies `OVERFLOW_SLACK` hysteresis when leaving overflow, and
+/// accounts for both `more_w` (measured `More ▾` width) and `divider_before` (the hairline divider
+/// before custom splits / pinned labels) so `More ▾` can never clip off `band-start`.
+fn plan_tab_overflow(
+    widths: &[f32],
+    gap: f32,
+    active_idx: usize,
+    avail: f32,
+    was_overflowing: bool,
+    more_w: f32,
+    divider_before: Option<usize>,
+) -> TabOverflow {
+    let n = widths.len();
+    if n <= 1 || !avail.is_finite() {
+        return TabOverflow::All;
+    }
+    let all_idx: Vec<usize> = (0..n).collect();
+    let total_all = visible_strip_width(widths, &all_idx, gap, divider_before);
+    let exit_need = if was_overflowing { total_all + OVERFLOW_SLACK } else { total_all };
+    if exit_need <= avail {
+        return TabOverflow::All;
+    }
+
+    let budget = (avail - more_w - gap).max(0.0);
+    let mut visible: Vec<usize> = Vec::new();
+    for idx in 0..n {
+        let mut candidate = visible.clone();
+        candidate.push(idx);
+        if visible_strip_width(widths, &candidate, gap, divider_before) <= budget {
+            visible = candidate;
+        } else {
+            break;
+        }
+    }
+
+    // Keep the active tab directly visible whenever at least one tab fits beside `More ▾`.
+    if active_idx < n && !visible.contains(&active_idx) {
+        loop {
+            let mut candidate = visible.clone();
+            candidate.push(active_idx);
+            candidate.sort_unstable();
+            if visible_strip_width(widths, &candidate, gap, divider_before) <= budget {
+                visible = candidate;
+                break;
+            }
+            if visible.pop().is_none() {
+                break;
+            }
+        }
+    }
+
+    if visible.len() >= 2 && visible.len() < n {
+        let overflow: Vec<usize> = (0..n).filter(|i| !visible.contains(i)).collect();
+        TabOverflow::Partial { visible, overflow }
+    } else if visible.len() == n {
+        TabOverflow::All
+    } else {
+        TabOverflow::Collapsed
+    }
+}
+
+/// Compact `6 pt` accent dot shown on `More ▾` (or the collapsed dropdown pill) whenever waiting
+/// `Sign-ins` sit inside the menu so incoming codes are never hidden silently.
+fn signin_overflow_dot(k: &Kit) -> El {
+    let i = theme::ink(k.dark);
+    el()
+        .key(TABS_SIGNIN_MARK_KEY)
+        .size(6.0, 6.0)
+        .radius(3.0)
+        .fill(i.accent)
+        .a11y_hidden()
+}
+
+/// Builds a single Home tab button (`role="tab"`).
+fn home_tab_pill(k: &Kit, mail: &Mail, t: &crate::mail::strip::Tabbed, pad: f32, tight: u8) -> El {
+    let i = theme::ink(k.dark);
+    let is_home = t.key.starts_with("split-");
+    let in_search = mail.finder().is_some_and(|f| f.split.is_none());
+    let active = t.active && !mail.composing_new() && !in_search;
+    let event = t.event.clone();
+    let badge = tab_badge(t);
+    let is_attention = t.key == "split-needs_you" || t.key == "split-signins";
+    let section_empty = is_home && t.key != "split-signins" && mail.splits_here() && badge.is_none() && t.key.strip_prefix("split-").is_some_and(|id| mail.home_section_total(id) == 0);
+    let label = if t.count > 0 { format!("{}, {}{}", t.name, t.count, if t.all { "" } else { " unread" }) } else { t.name.clone() };
+    let text_color = if active {
+        i.text
+    } else if section_empty {
+        i.faint
+    } else {
+        i.muted
+    };
+    let count_color = if is_attention && !active {
+        i.accent
+    } else if active {
+        i.muted
+    } else {
+        i.faint
+    };
+    let badge = badge.filter(|_| tight < 2 || active || is_attention);
+    let mut b = row()
+        .key(tab_key(&t.key))
+        .role("tab")
+        .label(label)
+        .focus_selected(active)
+        .h(f::target())
+        .px(pad)
+        .gap(COUNT_GAP)
+        .center_y()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, i.accent)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(t.name.clone()).font(TAB_FONT).color(text_color).group_color(i.text).a11y_hidden())
+        .children(badge.map(|n| text(crate::mail::dir::grouped(n)).key("tab-count").font(COUNT_FONT).color(count_color).a11y_hidden()))
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            turn::note_nav_source(turn::NavSource::TopTabs);
+            if backs_first(&s.mail, &event, active) {
+                s.send(Event::Back, tx);
+                if active {
+                    return;
+                }
+            }
+            s.send(event.clone(), tx);
+        });
+    if let Some(tip) = home_tab_help(&t.key) {
+        b = b.help(tooltip::unless_touch(tip.to_owned()));
+    }
+    if active {
+        k.interactive_with(b.fill(i.selected), rune::Color::TRANSPARENT, i.pressed)
+    } else {
+        k.interactive(b)
+    }
+}
+
+/// Opens a native `PopupMenu` for the given Home tab subset (with original `1–9` shortcut numbers).
+fn open_home_tabs_popup(
+    anchor: &'static str,
+    entries: &[(usize, String, String, Option<usize>, bool, bool, Event)],
+    tx: &mut Tx,
+) {
+    use rune::{PopupItem, PopupMenu};
+    let mut menu = PopupMenu::new();
+    let mut saw_home = false;
+    let mut separated = false;
+    for (orig_idx, key, title, count, is_active, is_home, _) in entries {
+        if *is_home {
+            saw_home = true;
+        } else if saw_home && !separated {
+            separated = true;
+            menu = menu.separator();
+        }
+        let text = match count {
+            Some(n) => format!("{title}  {}", crate::mail::dir::grouped(*n)),
+            None => title.clone(),
+        };
+        let mut item = PopupItem::new(key.clone(), text).checked(*is_active);
+        if let Some(digit) = home_tab_shortcut_digit(*is_home, *orig_idx)
+            && let Ok(sc) = digit.to_string().parse::<rune::Shortcut>()
+        {
+            item = item.key_equivalent(sc);
+        }
+        menu = menu.item(item);
+    }
+    let targets: Vec<(String, bool, Event)> = entries.iter().map(|(_, k, _, _, a, _, e)| (k.clone(), *a, e.clone())).collect();
+    tx.popup_menu(menu, anchor, move |s: &mut App, picked, tx| {
+        let Some(id) = picked else { return };
+        let Some((_, was_active, event)) = targets.iter().find(|(k, _, _)| k == &id) else { return };
+        turn::note_nav_source(turn::NavSource::TopTabs);
+        if backs_first(&s.mail, event, *was_active) {
+            s.send(Event::Back, tx);
+            if *was_active {
+                return;
+            }
+        }
+        s.send(event.clone(), tx);
+    });
+}
+
+/// Compact `More ▾` overflow button for the tabs that don't fit horizontally, carrying an accent
+/// dot whenever waiting `Sign-ins` sit inside the menu.
+fn home_more_button(
+    k: &Kit,
+    tabs: &[crate::mail::strip::Tabbed],
+    overflow: &[usize],
+) -> El {
+    let i = theme::ink(k.dark);
+    let waiting_signins: usize = overflow
+        .iter()
+        .filter_map(|&idx| tabs.get(idx))
+        .filter(|t| t.key == "split-signins" && t.count > 0)
+        .map(|t| t.count)
+        .sum();
+    let spoken = if waiting_signins > 0 {
+        format!("More inbox views, {} sign-ins waiting", waiting_signins)
+    } else {
+        "More inbox views".to_owned()
+    };
+    let tip = if waiting_signins > 0 {
+        format!("More views ({waiting_signins} sign-ins waiting)")
+    } else {
+        "More views".to_owned()
+    };
+    let entries: Vec<(usize, String, String, Option<usize>, bool, bool, Event)> = overflow
+        .iter()
+        .filter_map(|&idx| {
+            let t = tabs.get(idx)?;
+            Some((idx, t.key.clone(), t.name.clone(), tab_badge(t), t.active, t.key.starts_with("split-"), t.event.clone()))
+        })
+        .collect();
+    let b = row()
+        .key(TABS_MORE_KEY)
+        .role("button")
+        .label(spoken)
+        .help(tooltip::unless_touch(tip))
+        .h(f::target())
+        .pl(9.0)
+        .pr(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, i.accent)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .children((waiting_signins > 0).then(|| signin_overflow_dot(k)))
+        .child(text("More").font(TAB_FONT).color(i.muted).group_color(i.text).a11y_hidden())
+        .child(icon(&glyphs::CHEVRON_DOWN, 11.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .on_press_tx(move |_s: &mut App, tx: &mut Tx| open_home_tabs_popup(TABS_MORE_KEY, &entries, tx));
+    k.interactive(theme::craft::press(b))
+}
+
+/// Single dropdown pill used only when fewer than two Home tabs fit beside `More ▾`.
+fn list_tabs_menu(k: &Kit, mail: &Mail, tabs: Vec<crate::mail::strip::Tabbed>) -> El {
+    let i = theme::ink(k.dark);
+    let in_search = mail.finder().is_some_and(|f| f.split.is_none());
+    let chosen = tabs.iter().find(|t| t.active).unwrap_or(&tabs[0]);
+    let active_on = chosen.active && !mail.composing_new() && !in_search;
+    let badge = tab_badge(chosen);
+    let is_attention = chosen.key == "split-needs_you" || chosen.key == "split-signins";
+    let count_color = if is_attention && !active_on { i.accent } else { i.muted };
+    let waiting_signins: usize = tabs
+        .iter()
+        .filter(|t| t.key == "split-signins" && !t.active && t.count > 0)
+        .map(|t| t.count)
+        .sum();
+    let mut spoken_parts = vec![chosen.name.clone()];
+    if chosen.count > 0 {
+        spoken_parts.push(format!("{}{}", chosen.count, if chosen.all { "" } else { " unread" }));
+    }
+    spoken_parts.push("switch inbox view".to_owned());
+    if waiting_signins > 0 {
+        spoken_parts.push(format!("{waiting_signins} sign-ins waiting"));
+    }
+    let spoken = spoken_parts.join(", ");
+    let name = chosen.name.clone();
+    let entries: Vec<(usize, String, String, Option<usize>, bool, bool, Event)> = tabs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, t)| {
+            let is_home = t.key.starts_with("split-");
+            let b = tab_badge(&t);
+            (idx, t.key, t.name, b, t.active, is_home, t.event)
+        })
+        .collect();
+    let pill = row()
+        .key(TABS_MENU_KEY)
+        .role("button")
+        .label(spoken)
+        .help(tooltip::unless_touch(if waiting_signins > 0 {
+            format!("Switch inbox view ({waiting_signins} sign-ins waiting)")
+        } else {
+            "Switch inbox view".to_owned()
+        }))
+        .h(f::target())
+        .pl(10.0)
+        .pr(9.0)
+        .gap(6.0)
+        .center_y()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, i.accent)
+        .hover_group()
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(name).font(TAB_FONT).color(if active_on { i.text } else { i.muted }).group_color(i.text).truncate().shrink().min_w(0.0).a11y_hidden())
+        .children(badge.map(|n| text(crate::mail::dir::grouped(n)).key("tab-count").font(COUNT_FONT).color(count_color).a11y_hidden()))
+        .children((waiting_signins > 0).then(|| signin_overflow_dot(k)))
+        .child(icon(&glyphs::CHEVRON_DOWN, 11.0).color(i.muted).group_color(i.text).a11y_hidden())
+        .on_press_tx(move |_s: &mut App, tx: &mut Tx| open_home_tabs_popup(TABS_MENU_KEY, &entries, tx));
+    let pill = if active_on {
+        k.interactive_with(theme::craft::press(pill.fill(i.selected)), rune::Color::TRANSPARENT, i.pressed)
+    } else {
+        k.interactive(theme::craft::press(pill))
+    };
+    row().key("list-tabs").center_y().min_w(0.0).shrink().transition(rune::Transition::none()).instant_changes().child(pill)
+}
+
+/// Measured rendered width of one Home tab at `pad` and `tight` in the current zoomed coordinate
+/// space (`cx.zoom(zoom)` already scales `f::width()` and fonts together).
+fn home_tab_rendered_width(mail: &Mail, t: &crate::mail::strip::Tabbed, pad: f32, tight: u8) -> f32 {
+    let in_search = mail.finder().is_some_and(|f| f.split.is_none());
+    let active = t.active && !mail.composing_new() && !in_search;
+    let is_attention = t.key == "split-needs_you" || t.key == "split-signins";
+    let badge = tab_badge(t).filter(|_| tight < 2 || active || is_attention);
+    let badge_w = badge.map_or(0.0, |n| COUNT_GAP + measure_wide(&crate::mail::dir::grouped(n), COUNT_FONT).ceil());
+    2.0 * pad + measure_wide(&t.name, TAB_FONT).ceil() + badge_w
+}
+
+/// The inbox's tabs at the list's top (or in the band): keeps every tab that fits cleanly on one
+/// line, places only overflowing tabs behind `More ▾` (with an accent dot whenever waiting Sign-ins
+/// sit in overflow), and folds to a single dropdown pill only when fewer than two tabs fit.
 fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
     let tabs = mail.tabs();
     if tabs.is_empty() {
@@ -186,10 +571,51 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
     let i = theme::ink(k.dark);
     let tight = TIGHT.get();
     let (pad, gap) = if tight > 0 { (TIGHT_PAD, TIGHT_GAP) } else { (TAB_PAD, TAB_GAP) };
+    // Keep unread counts on visible tabs when folding (`tight.min(1)`): overflowing tabs already
+    // free room, so visible tabs should not drop their counts beside `More ▾`.
+    let visible_tight = tight.min(1);
+    let widths: Vec<f32> = tabs.iter().map(|t| home_tab_rendered_width(mail, t, pad, visible_tight)).collect();
+    let active_idx = tabs.iter().position(|t| t.active).unwrap_or(0);
+    let divider_before = tabs.iter().position(|t| !t.key.starts_with("split-")).filter(|&pos| pos > 0);
+    let has_waiting_signins = tabs.iter().any(|t| t.key == "split-signins" && !t.active && t.count > 0);
+    let plan = plan_tab_overflow(
+        &widths,
+        gap,
+        active_idx,
+        TAB_AVAIL.get(),
+        WAS_OVERFLOW.get(),
+        more_button_wide(has_waiting_signins),
+        divider_before,
+    );
+    WAS_OVERFLOW.set(!matches!(plan, TabOverflow::All));
+
+    match plan {
+        TabOverflow::Collapsed => return Some(list_tabs_menu(k, mail, tabs)),
+        TabOverflow::Partial { visible, overflow } => {
+            let mut r = row().key("list-tabs").role("tablist").focus_group().label("Inbox").gap(gap).center_y().transition(rune::Transition::none()).instant_changes();
+            let mut saw_home = false;
+            let mut divider_done = false;
+            for idx in visible {
+                let t = &tabs[idx];
+                let is_home = t.key.starts_with("split-");
+                if is_home {
+                    saw_home = true;
+                } else if saw_home && !divider_done {
+                    divider_done = true;
+                    r = r.child(row().key("tabs-divider").px(DIVIDER_PAD).center().a11y_hidden().child(el().w(DIVIDER_W).h(DIVIDER_H).fill(i.rule)));
+                }
+                r = r.child(home_tab_pill(k, mail, t, pad, visible_tight));
+            }
+            r = r.child(home_more_button(k, &tabs, &overflow));
+            return Some(r);
+        }
+        TabOverflow::All => {}
+    }
+
     let mut r = row().key("list-tabs").role("tablist").focus_group().label("Inbox").gap(gap).center_y().transition(rune::Transition::none()).instant_changes();
     let mut saw_home = false;
     let mut divider_done = false;
-    for t in tabs {
+    for t in &tabs {
         let is_home = t.key.starts_with("split-");
         if is_home {
             saw_home = true;
@@ -197,71 +623,7 @@ fn list_tabs(k: &Kit, mail: &Mail) -> Option<El> {
             divider_done = true;
             r = r.child(row().key("tabs-divider").px(DIVIDER_PAD).center().a11y_hidden().child(el().w(DIVIDER_W).h(DIVIDER_H).fill(i.rule)));
         }
-        // Writing a new message or viewing in-card Search is on none of the tabs.
-        let in_search = mail.finder().is_some_and(|f| f.split.is_none());
-        let active = t.active && !mail.composing_new() && !in_search;
-        let event = t.event.clone();
-        let badge = tab_badge(&t);
-        let is_attention = t.key == "split-needs_you" || t.key == "split-signins";
-        let section_empty = is_home && t.key != "split-signins" && mail.splits_here() && badge.is_none() && t.key.strip_prefix("split-").is_some_and(|id| mail.home_section_total(id) == 0);
-        let label = if t.count > 0 { format!("{}, {}{}", t.name, t.count, if t.all { "" } else { " unread" }) } else { t.name.clone() };
-        let text_color = if active {
-            i.text
-        } else if section_empty {
-            i.faint
-        } else {
-            i.muted
-        };
-        let count_color = if is_attention && !active {
-            i.accent
-        } else if active {
-            i.muted
-        } else {
-            i.faint
-        };
-        // Short of room, only the chosen tab and the two that ask something of you keep their number.
-        let badge = badge.filter(|_| tight < 2 || active || is_attention);
-        let mut b = row()
-            .key(tab_key(&t.key))
-            .role("tab")
-            .label(label)
-            .focus_selected(active)
-            // The band's height, as every control in it.
-            .h(f::target())
-            .px(pad)
-            .gap(COUNT_GAP)
-            .center_y()
-            .radius(8.0)
-            .focusable(true)
-            .focus_ring(2.0, -2.0, i.accent)
-            .hover_group()
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(text(t.name).font(TAB_FONT).color(text_color).group_color(i.text).a11y_hidden())
-            .children(badge.map(|n| text(crate::mail::dir::grouped(n)).key("tab-count").font(COUNT_FONT).color(count_color).a11y_hidden()))
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-                turn::note_nav_source(turn::NavSource::TopTabs);
-                // Another tab or place takes what's open with it itself, once its list is on
-                // screen (Mail::go_to); the tab in view, or one of the person's own splits, goes
-                // back to the list first.
-                if backs_first(&s.mail, &event, active) {
-                    s.send(Event::Back, tx);
-                    if active {
-                        return;
-                    }
-                }
-                s.send(event.clone(), tx);
-            });
-        if let Some(tip) = home_tab_help(&t.key) {
-            b = b.help(tooltip::unless_touch(tip.to_owned()));
-        }
-        // Hover never overwrites the active pill's `i.selected` fill.
-        let b = if active {
-            k.interactive_with(b.fill(i.selected), rune::Color::TRANSPARENT, i.pressed)
-        } else {
-            k.interactive(b)
-        };
-        r = r.child(b);
+        r = r.child(home_tab_pill(k, mail, t, pad, tight));
     }
     Some(r)
 }
@@ -281,6 +643,89 @@ fn records_tabs(k: &Kit, mail: &Mail) -> Option<El> {
     let active_filter = view.effective_filter;
     let i = theme::ink(k.dark);
     let in_search = mail.finder().is_some_and(|f| f.split.is_none());
+    let visible = view.category_counts.visible_filters();
+    let widths: Vec<f32> = visible
+        .iter()
+        .map(|&filter| {
+            let count = view.category_counts.for_filter(filter);
+            let badge_w = if count > 0 { COUNT_GAP + measure_wide(&crate::mail::dir::grouped(count), COUNT_FONT).ceil() } else { 0.0 };
+            2.0 * TAB_PAD + measure_wide(filter.label(), TAB_FONT).ceil() + badge_w
+        })
+        .collect();
+    let active_idx = visible.iter().position(|&f| f == active_filter).unwrap_or(0);
+    let plan = plan_tab_overflow(&widths, TAB_GAP, active_idx, TAB_AVAIL.get(), WAS_OVERFLOW.get(), more_button_wide(false), None);
+    WAS_OVERFLOW.set(!matches!(plan, TabOverflow::All));
+
+    let make_records_popup = |anchor: &'static str, choices: Vec<(usize, crate::mail::receipts_view::ReceiptFilter, usize)>, active_f: crate::mail::receipts_view::ReceiptFilter, tx: &mut Tx| {
+        use rune::{PopupItem, PopupMenu};
+        let mut menu = PopupMenu::new();
+        for (orig_idx, filter, count) in &choices {
+            let text = if *count > 0 {
+                format!("{}  {}", filter.label(), crate::mail::dir::grouped(*count))
+            } else {
+                filter.label().to_owned()
+            };
+            let mut item = PopupItem::new(filter.slug(), text).checked(*filter == active_f);
+            if let Ok(sc) = (orig_idx + 1).to_string().parse::<rune::Shortcut>() {
+                item = item.key_equivalent(sc);
+            }
+            menu = menu.item(item);
+        }
+        tx.popup_menu(menu, anchor, move |s: &mut App, picked, tx| {
+            let Some(slug) = picked else { return };
+            let Some(&(_, filter, _)) = choices.iter().find(|(_, f, _)| f.slug() == slug) else { return };
+            turn::note_nav_source(turn::NavSource::TopTabs);
+            tx.color_motion(rune::Spring::NONE);
+            if reading(&s.mail) {
+                s.send(Event::Back, tx);
+            }
+            s.mail.receipts_show(|r| r.set_filter(filter));
+            turn::tend(&s.mail, tx);
+            tx.scroll_to_instant(list::KEY, 0.0, 0.0);
+        });
+    };
+
+    if matches!(plan, TabOverflow::Collapsed) {
+        let active_count = view.category_counts.for_filter(active_filter);
+        let active_on = !mail.composing_new() && !in_search;
+        let spoken = if active_count > 0 {
+            format!("{}, {active_count}, switch category", active_filter.label())
+        } else {
+            format!("{}, switch category", active_filter.label())
+        };
+        let choices: Vec<_> = visible.iter().enumerate().map(|(idx, &f)| (idx, f, view.category_counts.for_filter(f))).collect();
+        let pill = row()
+            .key(RECORDS_MENU_KEY)
+            .role("button")
+            .label(spoken)
+            .help(tooltip::unless_touch("Switch Receipts & Records category".to_owned()))
+            .h(f::target())
+            .pl(10.0)
+            .pr(9.0)
+            .gap(6.0)
+            .center_y()
+            .radius(8.0)
+            .focusable(true)
+            .focus_ring(2.0, -2.0, i.accent)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(text(active_filter.label()).font(TAB_FONT).color(if active_on { i.text } else { i.muted }).group_color(i.text).truncate().shrink().min_w(0.0).a11y_hidden())
+            .children((active_count > 0).then(|| text(crate::mail::dir::grouped(active_count)).key("tab-count").font(COUNT_FONT).color(i.muted).a11y_hidden()))
+            .child(icon(&glyphs::CHEVRON_DOWN, 11.0).color(i.muted).group_color(i.text).a11y_hidden())
+            .on_press_tx(move |_s: &mut App, tx: &mut Tx| make_records_popup(RECORDS_MENU_KEY, choices.clone(), active_filter, tx));
+        let pill = if active_on {
+            k.interactive_with(theme::craft::press(pill.fill(i.selected)), rune::Color::TRANSPARENT, i.pressed)
+        } else {
+            k.interactive(theme::craft::press(pill))
+        };
+        return Some(row().key("records-tabs").center_y().min_w(0.0).shrink().transition(rune::Transition::none()).instant_changes().child(pill));
+    }
+
+    let (shown_indices, overflow_indices): (Vec<usize>, Vec<usize>) = match plan {
+        TabOverflow::Partial { visible: v, overflow: o } => (v, o),
+        _ => ((0..visible.len()).collect(), Vec::new()),
+    };
     let mut r = row()
         .key("records-tabs")
         .role("tablist")
@@ -290,7 +735,8 @@ fn records_tabs(k: &Kit, mail: &Mail) -> Option<El> {
         .center_y()
         .transition(rune::Transition::none())
         .instant_changes();
-    for filter in view.category_counts.visible_filters() {
+    for idx in shown_indices {
+        let filter = visible[idx];
         let count = view.category_counts.for_filter(filter);
         let active = active_filter == filter && !mail.composing_new() && !in_search;
         let label = if count > 0 {
@@ -339,6 +785,29 @@ fn records_tabs(k: &Kit, mail: &Mail) -> Option<El> {
             k.interactive(b)
         };
         r = r.child(b);
+    }
+    if !overflow_indices.is_empty() {
+        let choices: Vec<_> = overflow_indices.iter().map(|&idx| (idx, visible[idx], view.category_counts.for_filter(visible[idx]))).collect();
+        let more = row()
+            .key(RECORDS_MENU_KEY)
+            .role("button")
+            .label("More categories")
+            .help(tooltip::unless_touch("More categories".to_owned()))
+            .h(f::target())
+            .pl(9.0)
+            .pr(8.0)
+            .gap(5.0)
+            .center_y()
+            .radius(8.0)
+            .focusable(true)
+            .focus_ring(2.0, -2.0, i.accent)
+            .hover_group()
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(text("More").font(TAB_FONT).color(i.muted).group_color(i.text).a11y_hidden())
+            .child(icon(&glyphs::CHEVRON_DOWN, 11.0).color(i.muted).group_color(i.text).a11y_hidden())
+            .on_press_tx(move |_s: &mut App, tx: &mut Tx| make_records_popup(RECORDS_MENU_KEY, choices.clone(), active_filter, tx));
+        r = r.child(k.interactive(theme::craft::press(more)));
     }
     Some(r)
 }
@@ -680,6 +1149,36 @@ const TIGHT_PAD: f32 = 8.0;
 const TIGHT_GAP: f32 = 2.0;
 thread_local! {
     static TIGHT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Available horizontal width (pt) for the active tab strip this frame (`f32::INFINITY` when
+    /// unbounded, e.g. in isolated tab-strip unit tests).
+    static TAB_AVAIL: std::cell::Cell<f32> = const { std::cell::Cell::new(f32::INFINITY) };
+    /// Previous frame's overflow state, used with `OVERFLOW_SLACK` so live resizing never flickers.
+    static WAS_OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Measured full-width of the Home tab strip at normal spacing in the active zoomed coordinate space.
+fn tabs_wide_scaled(mail: &Mail) -> f32 {
+    let tabs = mail.tabs();
+    if tabs.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    let mut saw_home = false;
+    let mut divider_done = false;
+    for (idx, t) in tabs.iter().enumerate() {
+        if idx > 0 {
+            total += TAB_GAP;
+        }
+        let is_home = t.key.starts_with("split-");
+        if is_home {
+            saw_home = true;
+        } else if saw_home && !divider_done {
+            divider_done = true;
+            total += 2.0 * DIVIDER_PAD + DIVIDER_W + TAB_GAP;
+        }
+        total += home_tab_rendered_width(mail, t, TAB_PAD, 0);
+    }
+    total
 }
 
 /// How tight `n` tabs stand when the band has `left` points over with them at their ease: the last ones
@@ -725,6 +1224,9 @@ fn tabs(k: &Kit, mail: &Mail) -> Option<El> {
     // has them (list_tabs). Crossfade/slide on sidebar place switches is driven by
     // `turn::band_strip` so Home tabs never double-fade or jump on horizontal tab switches.
     let r = list_tabs(k, mail)?;
+    if WAS_OVERFLOW.get() {
+        return Some(row().key("tabs").min_w(0.0).shrink().transition(rune::Transition::none()).instant_changes().child(r));
+    }
     Some(row().key("tabs").min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).scroll_margin(16.0).transition(rune::Transition::none()).instant_changes().child(r))
 }
 
@@ -928,10 +1430,9 @@ pub(super) fn away(s: &App, k: &Kit) -> Option<El> {
     Some(text(drawn).key("link-line").font(ty::META).color(theme::ink(k.dark).muted).truncate().shrink().min_w(0.0).mr(10.0).role("status").label(words))
 }
 
-/// What the list's band has left for the screener's line (parts/clean.rs) once everything else
-/// in it has its room: past the sidebar's button and the tabs or active place pill, and before
-/// Compose and search's field (split.rs `tail_wide`).
-fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
+/// Total horizontal width available for the tab strip inside `list_band` (before subtracting the
+/// strip itself).
+fn band_tab_avail(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
     let mail = &s.mail;
     let wide = |words: &str, font: rune::TextStyle| measure_wide(words, font);
     let trail = band_trail_pad(chrome, a.side == 0.0);
@@ -942,12 +1443,26 @@ fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
     // "3 new" after the tabs or place pill, with the gap before it.
     let n = news(mail);
     let chip = if n > 0 { 14.0 + 16.0 + 11.0 + 5.0 + wide(&format!("{n} new"), weight(ty::META, 520.0)) } else { 0.0 };
+    let all_accounts = if mail.past_chosen_account() { 12.0 + wide("All accounts", ty::META).ceil() } else { 0.0 };
+    let demo = if s.onboard.demo {
+        6.0 + 8.0 + wide(crate::onboard::words::DEMO_MAIL, ty::META).ceil() + 24.0 + wide(crate::onboard::words::ADD_YOURS, ty::UI_MEDIUM).ceil()
+    } else {
+        0.0
+    };
+    inner - button - chip - all_accounts - demo - 12.0 - away
+}
+
+/// What the list's band has left for the screener's line (parts/clean.rs) once everything else
+/// in it has its room: past the sidebar's button and the tabs or active place pill, and before
+/// Compose and search's field (split.rs `tail_wide`).
+fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
+    let mail = &s.mail;
     let strip_w = if !mail.sender_overlay() && !mail.tabs().is_empty() {
-        tabs_wide(mail)
+        tabs_wide_scaled(mail)
     } else {
         tab_wide(&place_label(mail), mail.band_unread())
     };
-    inner - button - strip_w - chip - 12.0 - away
+    band_tab_avail(s, a, chrome) - strip_w
 }
 
 /// The list's band: the sidebar's button at its start (when collapsed/drawer), then either the
@@ -962,9 +1477,19 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     // as one closes stay where they were drawn (an empty end was 0 high, and they dropped 16 pt
     // to its middle on their way out).
     let senders = crate::parts::clean::new_senders(s, k, || line_room(s, a, chrome));
-    // The download's few letters beside the tabs ("6%", its arrow and the gap) are theirs to make room for.
+    // The download's few letters beside the tabs ("6%", its arrow and the gap) and any visible
+    // new-senders chip are theirs to make room for so `More ▾` never clips off `band-start`.
     let download = if crate::onboard::backfill(s).is_some() { 56.0 } else { 0.0 };
+    let senders_w = if senders.is_some() {
+        s.mail
+            .new_senders_line()
+            .filter(|_| !f::phone())
+            .map_or(0.0, |(_, counted)| measure_wide(&counted, weight(ty::CONTROL, 520.0)).ceil() + 20.0 + 10.0)
+    } else {
+        0.0
+    };
     TIGHT.set(tight_for(line_room(s, a, chrome) - download, mail.tabs().len()));
+    TAB_AVAIL.set((band_tab_avail(s, a, chrome) - download - senders_w).max(0.0));
     // The screener's line has that room first; the download's then says its least.
     let room = if senders.is_some() || s.onboard.demo { 0.0 } else { line_room(s, a, chrome) };
     let end = row()
@@ -993,24 +1518,63 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let (strip_key, strip_el) = match tabs(k, mail).filter(|_| title.is_none()) {
         Some(tabs_el) => ("band-strip-home".to_owned(), tabs_el),
         None => match records_tabs(k, mail).filter(|_| title.is_none()) {
-            Some(rec_tabs) => (
-                "band-strip-records".to_owned(),
-                row().key("tabs").min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).scroll_margin(16.0).transition(rune::Transition::none()).instant_changes().child(rec_tabs),
-            ),
+            Some(rec_tabs) => {
+                let wrap = row().key("tabs").min_w(0.0).shrink().transition(rune::Transition::none()).instant_changes();
+                let wrap = if WAS_OVERFLOW.get() { wrap } else { wrap.scroll_x().scroll_edge_fade(16.0).scroll_margin(16.0) };
+                ("band-strip-records".to_owned(), wrap.child(rec_tabs))
+            }
             None => {
                 let pill = match title {
-                    Some(clean_title) => row()
-                        .key("band-place")
-                        .h(f::target())
-                        .px(TAB_PAD)
-                        .center_y()
-                        .min_w(0.0)
-                        .shrink()
-                        .radius(8.0)
-                        .fill(i.selected)
-                        .transition(rune::Transition::none())
-                        .instant_changes()
-                        .child(clean_title),
+                    Some(clean_title) => {
+                        let close_ev = if mail.reading_places() {
+                            Event::Reading(crate::mail::reading::Act::Close)
+                        } else if mail.cleaning() {
+                            Event::Clean(crate::mail::clean::Act::Close)
+                        } else if mail.screening() {
+                            Event::Screen(crate::mail::screen::Act::Close)
+                        } else {
+                            Event::Suggest(crate::mail::suggest::Act::Close)
+                        };
+                        let back = k.interactive(theme::craft::press(
+                            row()
+                                .key("clean-back")
+                                .role("button")
+                                .label("Back")
+                                .help(tooltip::unless_touch(tooltip::with_keys("Back", ["Esc"])))
+                                .shortcut_hint("Esc")
+                                .size(f::target(), f::target())
+                                .center()
+                                .radius(8.0)
+                                .focusable(true)
+                                .focus_ring(2.0, 1.0, i.accent)
+                                .hover_group()
+                                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                                .cursor(rune::Cursor::Pointer)
+                                .child(icon(&icons::BACK, 14.0).color(i.muted).group_color(i.text).a11y_hidden())
+                                .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(close_ev.clone(), tx)),
+                        ));
+                        row()
+                            .key("band-place-wrap")
+                            .gap(4.0)
+                            .center_y()
+                            .min_w(0.0)
+                            .shrink()
+                            .transition(rune::Transition::none())
+                            .instant_changes()
+                            .child(back)
+                            .child(
+                                row()
+                                    .key("band-place")
+                                    .h(f::target())
+                                    .px(TAB_PAD)
+                                    .center_y()
+                                    .min_w(0.0)
+                                    .shrink()
+                                    .radius(8.0)
+                                    .fill(i.selected)
+                                    .child(clean_title),
+                            )
+                    }
                     None => place(k, mail),
                 };
                 (place_strip_key(mail), pill)
@@ -2133,6 +2697,90 @@ mod tests {
         // Five tabs 8 nearer each, and 4 in each of the four gaps: 56.
         assert_eq!(super::tight_for(-56.0, 5), 1);
         assert_eq!(super::tight_for(-57.0, 5), 2);
+    }
+
+    #[test]
+    fn overflow_keeps_fitting_tabs_uses_hysteresis_and_marks_waiting_signins() {
+        use super::{OVERFLOW_SLACK, TabOverflow, home_tab_shortcut_digit, more_button_wide, plan_tab_overflow, visible_strip_width};
+        let w = [110.0, 82.0, 102.0, 92.0, 92.0];
+        let gap = 2.0;
+        let more_w = more_button_wide(true);
+        let total = w.iter().sum::<f32>() + gap * 4.0; // 486.0
+
+        // Wide window (including 125% zoom when all 5 tabs fit): zero folding.
+        assert_eq!(plan_tab_overflow(&w, gap, 0, total, false, more_w, None), TabOverflow::All);
+
+        // Hysteresis slack prevents boundary flicker while resizing out of overflow.
+        assert_ne!(plan_tab_overflow(&w, gap, 0, total + OVERFLOW_SLACK - 1.0, true, more_w, None), TabOverflow::All);
+        assert_eq!(plan_tab_overflow(&w, gap, 0, total + OVERFLOW_SLACK, true, more_w, None), TabOverflow::All);
+
+        // Medium narrow window (~360 pt): first 2–3 tabs stay visible, only the rest go in More.
+        assert_eq!(
+            plan_tab_overflow(&w, gap, 0, 360.0, false, more_w, None),
+            TabOverflow::Partial { visible: vec![0, 1], overflow: vec![2, 3, 4] }
+        );
+        // Active tab that would overflow swaps into visible so the current view stays named.
+        assert_eq!(
+            plan_tab_overflow(&w, gap, 4, 360.0, false, more_w, None),
+            TabOverflow::Partial { visible: vec![0, 4], overflow: vec![1, 2, 3] }
+        );
+
+        // Very narrow window (< 2 tabs fit beside More): collapses to single dropdown pill.
+        assert_eq!(plan_tab_overflow(&w, gap, 0, 220.0, false, more_w, None), TabOverflow::Collapsed);
+
+        // Divider before a pinned label is budgeted so visible tabs + divider + More never clip.
+        let w_pin = [110.0, 82.0, 102.0, 92.0, 74.0]; // index 4 is a pinned label
+        let avail = 360.0;
+        if let TabOverflow::Partial { visible, .. } = plan_tab_overflow(&w_pin, gap, 4, avail, false, more_w, Some(4)) {
+            let rendered = visible_strip_width(&w_pin, &visible, gap, Some(4)) + gap + more_w;
+            assert!(rendered <= avail + 0.01, "More button must never clip: {rendered} > {avail}");
+        }
+
+        // Only Home tabs 1..=5 advertise number shortcuts; custom splits & pinned labels get none.
+        assert_eq!(home_tab_shortcut_digit(true, 0), Some(1));
+        assert_eq!(home_tab_shortcut_digit(true, 4), Some(5));
+        assert_eq!(home_tab_shortcut_digit(true, 5), None);
+        assert_eq!(home_tab_shortcut_digit(false, 2), None);
+
+        // Rendered `More ▾` carries the waiting-Sign-ins accent mark when Sign-ins is in overflow,
+        // and visible tabs keep their unread counts even when TIGHT == 2.
+        let mail = crate::parts::signin::tests::test_mail();
+        let has_signins = mail.tabs().iter().any(|t| t.key == "split-signins" && t.count > 0);
+        fn view(m: &Mail, _cx: &mut rune::Cx<Mail>) -> El {
+            let k = theme::kit(theme::Look { dark: true, ..Default::default() });
+            list_tabs(&k, m).unwrap_or_else(rune::el)
+        }
+        TIGHT.set(2);
+        TAB_AVAIL.set(340.0);
+        WAS_OVERFLOW.set(false);
+        let mut rt = rune::Runtime::new(mail, view, (640.0, 64.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let els = rt.elements();
+        assert!(els.iter().any(|e| e.key.as_deref() == Some(TABS_MORE_KEY)), "medium narrow renders More button");
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("list-split-needs_you")), "leading tabs stay visible");
+        if has_signins {
+            assert!(
+                els.iter().any(|e| e.key.as_deref() == Some(TABS_SIGNIN_MARK_KEY)),
+                "waiting Sign-ins in overflow must show accent mark on More"
+            );
+        }
+        // Collapsed dropdown VoiceOver label includes BOTH active count and waiting Sign-ins.
+        TAB_AVAIL.set(180.0);
+        rt.invalidate();
+        rt.frame(0.0);
+        let collapsed_els = rt.elements();
+        let trigger = collapsed_els.iter().find(|e| e.key.as_deref() == Some(TABS_MENU_KEY)).expect("collapsed menu trigger");
+        if has_signins {
+            let lbl = trigger.label.as_deref().unwrap_or("");
+            assert!(lbl.contains("sign-ins waiting"), "missing waiting sign-ins in label: {lbl}");
+            let chosen_count = rt.state.tabs().iter().find(|t| t.active).map_or(0, |t| t.count);
+            if chosen_count > 0 {
+                assert!(lbl.contains(&chosen_count.to_string()), "missing active count {chosen_count} in label: {lbl}");
+            }
+        }
+        TIGHT.set(0);
+        TAB_AVAIL.set(f32::INFINITY);
+        WAS_OVERFLOW.set(false);
     }
 
     #[test]

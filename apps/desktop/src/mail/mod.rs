@@ -647,9 +647,9 @@ pub enum Effect {
     ScrollReader(f32),
     /// Print the open conversation: a page for the system's browser and its print dialog.
     Print,
-    /// A new message to the Crypt team, prefilled (native::feedback).
+    /// A new public GitHub issue on notkainoa/crypt for feedback (native::feedback).
     SendFeedback,
-    /// A new GitHub issue, prefilled, in the browser (native::report_issue).
+    /// A new public GitHub issue on notkainoa/crypt for a bug or crash (native::report_issue).
     ReportIssue,
     /// Make match `.1` in formatted message `.0` the current one and bring it into view.
     RevealMatch(String, usize),
@@ -1162,11 +1162,11 @@ pub enum Event {
     Files(browse::Act),
     /// The keyboard shortcuts sheet (?), opened or closed.
     ToggleShortcuts,
-    /// A message to the Crypt team with the build, the system and the log's summary
-    /// (Help › Send Feedback…, ⌘K).
+    /// Opens a prefilled public GitHub issue on notkainoa/crypt for feedback
+    /// (Help › Send Feedback on Public GitHub…, ⌘K).
     SendFeedback,
-    /// A new GitHub issue with the same facts, in the browser (Help, ⌘K, Settings, a message
-    /// that couldn't be shown).
+    /// Opens a prefilled public GitHub issue on notkainoa/crypt for a problem or crash
+    /// (Help, ⌘K, Settings, a message that couldn't be shown).
     ReportIssue,
     /// A new message with the original attached, as Save Original… would save it.
     ForwardAttachment,
@@ -5846,11 +5846,34 @@ impl Mail {
         let due = s.at_ms != self.sorted_again_read && self.clock.now_ms < s.at_ms + inbox_core::time::DAY_MS;
         (due && self.splits_here() && self.finder.is_none() && self.settings().ai_home_sorting).then(|| crate::words::sorted_again(s)).flatten()
     }
-    /// Who sorts the mail where no AI does, over the inbox's tabs until the person has read it: they
-    /// see mail sorted and may never have added an AI. Said once the engine has said AI is off.
+    /// The AI that can be asked now; none while "No AI" (`off`) is chosen, no key is set, or
+    /// OpenCode isn't connected. Shared by Settings, the sorting strip, drafts, and setup.
+    pub fn ai_in_use(&self) -> Option<inbox_api::AiProviderId> {
+        let cfg = self.ai.config.as_ref()?;
+        let opencode = (self.opencode_on() == Some(true)).then_some(inbox_api::AiProviderId::OpenCode);
+        if cfg.off {
+            None
+        } else if cfg.provider == inbox_api::AiProviderId::OpenCode {
+            opencode
+        } else if cfg.can_ask() {
+            Some(cfg.provider)
+        } else {
+            opencode
+        }
+    }
+    /// Who sorts the mail where no AI is connected, over the inbox's tabs until the person has
+    /// read it. Hidden when an AI is connected (even with auto-sorting off by choice) and while
+    /// OpenCode's startup status is still loading, without marking it read so someone who later
+    /// disconnects is still told once.
     pub fn sorted_here_line(&self) -> Option<&'static str> {
-        let off = self.ai.config.as_ref().is_some_and(|c| !c.auto_triage);
-        (off && !self.sorted_here_read && self.splits_here() && self.finder.is_none() && self.settings().ai_home_sorting).then_some(crate::words::SORTED_HERE)
+        let cfg = self.ai.config.as_ref()?;
+        if cfg.auto_triage || self.ai_in_use().is_some() {
+            return None;
+        }
+        if !cfg.off && self.opencode_on().is_none() {
+            return None;
+        }
+        (!self.sorted_here_read && self.splits_here() && self.finder.is_none() && self.settings().ai_home_sorting).then_some(crate::words::SORTED_HERE)
     }
     pub fn sorted_here_read(&self) -> bool {
         self.sorted_here_read
@@ -6691,17 +6714,18 @@ impl Mail {
                 })
     }
 
-    /// Whether the app offers to write with AI: where one is set up, and in the demo, which has drafts
-    /// of its own.
+    /// Whether the app offers to write with AI: where one is connected (respecting "No AI"), and in
+    /// the demo, which has drafts of its own.
     pub fn writes_with_ai(&self) -> bool {
-        self.ai.can_be_asked() || (self.dir.demo() && !inbox_engine::ai::secrets::demo_unsorted())
+        let configured = if self.ai.config.is_some() { self.ai_in_use().is_some() } else { self.ai.can_be_asked() };
+        configured || (self.dir.demo() && !inbox_engine::ai::secrets::demo_unsorted())
     }
 
     /// "Draft with OpenCode" among the commands a menu shows: as it is where an AI can write it; with
     /// none, it doesn't promise a draft. It's left out of the list nobody has typed in, and typed for,
     /// it's called what it does then: opens where one is set up. Its key goes on saying how.
     pub fn offer_drafting(&self, commands: &mut Vec<Command>, typed: bool) {
-        if self.writes_with_ai() || self.agent_connected() {
+        if self.writes_with_ai() {
             return;
         }
         let drafts = |c: &Command| c.event == Event::Write(crate::write::Act::Start);
@@ -10670,7 +10694,7 @@ impl Mail {
             self.reader.print_asked_earlier = false;
             self.revs.reader += 1;
             if self.reader.print_all && total > HTML_AHEAD_EACH * 10 {
-                self.print_notice(format!("Printing {} messages", crate::parts::thread::thousands(shown)), now, fx);
+                self.print_notice(crate::words::plural_grouped(shown, "Printing {n} message", "Printing {n} messages"), now, fx);
             }
             fx.push(Effect::Print);
             return;
@@ -13405,9 +13429,9 @@ impl Mail {
                         self.show_notice_for(NoticeKind::Info, crate::words::NO_LABELS.to_owned(), None, UndoRef::None, 3.0, now, &mut fx);
                     }
                 } else if c == 'o' && self.plain() && !self.bundles {
-                    // G O as in Superhuman: the inbox's Other.
+                    // G O as in Superhuman: Other.
                     self.set_overlay(Overlay::None);
-                    fx.extend(self.step(Event::SetTab("other"), now));
+                    fx.extend(self.step(Event::SetScope(dir::bucket_scope(inbox_api::SidebarBucket::EverythingElse)), now));
                     fx.push(Effect::Focus(FocusTarget::List));
                 } else if c == ';' {
                     // G ; as in Superhuman: the snippets, which are in Settings.

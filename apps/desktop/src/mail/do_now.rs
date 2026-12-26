@@ -1146,16 +1146,52 @@ mod tests {
         assert_eq!(mail.sorted_again_line(), None);
     }
 
-    /// Mail sorted with no AI added says who sorted it, until it's read, and never once an AI does.
+    /// Mail sorted with no AI connected says who sorted it until read; never when an AI is
+    /// connected (even with sorting off), unless "No AI" (`off`) is explicitly chosen.
     #[test]
     fn mail_sorted_without_ai_says_so_until_it_is_read() {
         let mut mail = Mail::new(Settings::default(), test_clock(), &HashMap::new());
         landed(&mut mail, vec![make_summary("a", "Hello", NOW_MS - HOUR_MS, None, false, None, vec![])], false, 1.0);
+        let oc = |on: bool| inbox_api::OpenCode {
+            on,
+            model: None,
+            models: Vec::new(),
+            address: None,
+            absent: false,
+            here: Default::default(),
+            problem: None,
+            resumes_at_ms: None,
+            sorting_off: false,
+            writes: on,
+        };
         let with = |auto_triage: bool| Some(inbox_api::AiConfigView { auto_triage, ..Default::default() });
         assert_eq!(mail.sorted_here_line(), None, "the engine hasn't said yet");
         mail.ai.config = with(true);
         assert_eq!(mail.sorted_here_line(), None);
+        // Before OpenCode status arrives on startup, wait rather than flashing "without AI".
         mail.ai.config = with(false);
+        assert_eq!(mail.sorted_here_line(), None, "wait for OpenCode startup status");
+        // OpenCode connected with sorting off (both as drafts-only and as chosen provider): silent,
+        // and does not mark the banner read.
+        mail.set_opencode(oc(true));
+        assert_eq!(mail.sorted_here_line(), None);
+        assert!(!mail.sorted_here_read());
+        mail.ai.config = Some(inbox_api::AiConfigView { provider: inbox_api::AiProviderId::OpenCode, auto_triage: false, ..Default::default() });
+        assert_eq!(mail.sorted_here_line(), None);
+        // Explicit "No AI" (`off: true`) wins even while OpenCode is running.
+        mail.ai.config = Some(inbox_api::AiConfigView { off: true, auto_triage: false, ..Default::default() });
+        assert!(mail.sorted_here_line().is_some_and(|w| w.contains("without AI")));
+        // Another provider with a key and sorting off: silent.
+        mail.ai.config = Some(inbox_api::AiConfigView {
+            provider: inbox_api::AiProviderId::Anthropic,
+            key_source: inbox_api::KeySource::Keychain,
+            auto_triage: false,
+            ..Default::default()
+        });
+        assert_eq!(mail.sorted_here_line(), None);
+        // Disconnected later with no key: still shown once until "Got it".
+        mail.ai.config = with(false);
+        mail.set_opencode(oc(false));
         assert!(mail.sorted_here_line().is_some_and(|w| w.contains("without AI")));
         let fx = mail.step(Event::SortedHereRead, 2.0);
         assert!(fx.contains(&crate::mail::Effect::SavePanes), "kept for the next start");
@@ -1272,19 +1308,25 @@ mod tests {
         assert_ne!(says("due"), says("plain"));
     }
 
-    /// Four unread from new people, one of them with a warning: it is said once, as what it is.
+    /// Four unread from new people, one of them with a warning: only the unusual sender is shown
+    /// under Needs you — tab and sidebar counts ("Also new: …") are never repeated there.
     #[test]
     fn an_unusual_sender_is_counted_once_under_needs_you() {
         let people = inbox_core::views::HOME_NEW_PEOPLE;
         let mut mail = Mail::new(Settings::default(), test_clock(), &HashMap::new());
         let row = |id: &str| make_summary(id, "Hello", NOW_MS - HOUR_MS, None, false, None, vec![]);
         let mut page = make_page(HOME_NEEDS_YOU, vec![Row::Thread(row("a"))], test_clock());
-        page.sections[1].count = Count::default();
+        page.sections[1].count = Count { total: 5, unread: 5 };
         page.sections.push(Section { id: people, name: "New people", count: Count { total: 4, unread: 4 } });
         mail.land(List::from_page(page), false, &mut Vec::new());
         let new: Vec<Row> = ["p", "q", "r", "s"].into_iter().map(|id| Row::Thread(Summary { warning: (id == "q").then(|| "New address".to_owned()), ..row(id) })).collect();
         mail.split_cache.insert((mail.route.scope.clone(), people), make_page(people, new, test_clock()));
-        assert_eq!(crate::parts::remainder::said(&mail), ["1 unusual sender", "3 from new people"]);
+        assert_eq!(crate::parts::remainder::said(&mail), ["1 unusual sender"]);
+
+        // With no unusual senders, nothing is shown at all even when other tabs have unread mail.
+        let plain: Vec<Row> = ["p", "q", "r", "s"].into_iter().map(|id| Row::Thread(row(id))).collect();
+        mail.split_cache.insert((mail.route.scope.clone(), people), make_page(people, plain, test_clock()));
+        assert!(crate::parts::remainder::said(&mail).is_empty());
     }
 
     /// The number on Needs you is all of it: reading a mail doesn't lower it, being done with it does.

@@ -293,17 +293,7 @@ impl Ctx<'_> {
 
 /// The AI that can be asked now; none while it is off, has no key, or isn't connected.
 pub(crate) fn ai_in_use(mail: &Mail) -> Option<AiProviderId> {
-    let cfg = mail.ai.config.as_ref()?;
-    let opencode = (mail.opencode_on() == Some(true)).then_some(AiProviderId::OpenCode);
-    if cfg.off {
-        None
-    } else if cfg.provider == AiProviderId::OpenCode {
-        opencode
-    } else if cfg.can_ask() {
-        Some(cfg.provider)
-    } else {
-        opencode
-    }
+    mail.ai_in_use()
 }
 
 /// OpenCode is connected and isn't the chosen AI: it writes when asked. The engine sorts with the chosen
@@ -865,7 +855,10 @@ fn item<S: AiSettingsHost>(c: &Ctx, id: &str, found: bool) -> Option<El> {
                 None => state_line(k, key, "This version", Some(&state), ""),
             })
         }
-        "report" => row(None, act::<S>(k, "report-issue-open", name, "Report", pick(|s: &mut S, tx| s.set_mac(MacChange::ReportIssue, tx)))),
+        "report" => row(
+            Some("Opens a prefilled public GitHub issue in your browser. Nothing is sent until you submit."),
+            act::<S>(k, "report-issue-open", name, "Open GitHub", pick(|s: &mut S, tx| s.set_mac(MacChange::ReportIssue, tx))),
+        ),
         _ => None,
     }
 }

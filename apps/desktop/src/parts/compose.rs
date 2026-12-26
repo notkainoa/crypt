@@ -68,8 +68,9 @@ fn foot() -> f32 {
 }
 
 /// The height a full page's message has, from the band to the page's foot.
-fn page_room(mail: &Mail) -> f32 {
-    (theme::frame::body() - crate::layout::Layout::Column.reader().top - foot() - crate::parts::notice::room(mail)).max(0.0)
+/// Transient notices float over the page without resizing the compose card or shifting Send.
+fn page_room(_mail: &Mail) -> f32 {
+    (theme::frame::body() - crate::layout::Layout::Column.reader().top - foot()).max(0.0)
 }
 
 /// The subject heads the message, as it heads the conversation once it's sent.
@@ -770,7 +771,7 @@ fn send_button<S: Host>(k: &Kit, mode: Mode, press: Press) -> El {
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
         .children(forward.then(|| icon(&crate::parts::thread::FORWARD, 14.0).color(i.on_primary).a11y_hidden()))
         .child(text(word).font(weight(ty::CONTROL, 600.0)).color(i.on_primary).a11y_hidden())
-        .children((!theme::frame::touch()).then(|| text(crate::words::send_key_hint()).font(ty::META).color(k.alpha(i.on_primary, 0.72)).a11y_hidden()))
+        .children((!theme::frame::touch()).then(|| text(crate::words::send_key_hint()).font(ty::META).color(k.alpha(i.on_primary, 0.88)).a11y_hidden()))
         .on_press_tx(|s: &mut S, tx: &mut Tx| {
             s.send(Event::SendMessage, tx)
         });
@@ -1365,7 +1366,7 @@ fn recipients<S: Host>(k: &Kit, mail: &Mail, c: &Composer, f: Field, label: &str
     let mut list = col()
         .key(format!("people-{label}"))
         .role("listbox")
-        .label(format!("{} suggestions", found.len()))
+        .label(crate::words::plural(found.len(), "{n} suggestion", "{n} suggestions"))
         .pin(Some(LABEL_W + 8.0), Some(top), Some(0.0), None)
         .padding(4.0)
         .gap(2.0)
@@ -1399,8 +1400,8 @@ fn recipients<S: Host>(k: &Kit, mail: &Mail, c: &Composer, f: Field, label: &str
             .radius(8.0)
             .fill(if on { i.selection } else { rune::Color::TRANSPARENT })
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-            .children(named.then(|| text(name.clone()).font(weight(ty::ROW, 520.0)).color(i.text).a11y_hidden()))
-            .child(text(addr.clone()).font(ty::UI).color(i.muted).truncate().shrink().a11y_hidden())
+            .children(named.then(|| text(name.clone()).font(weight(ty::ROW, 520.0)).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden()))
+            .child(text(addr.clone()).font(ty::UI).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden())
             .children(doubt.map(|why| row().gap(5.0).center_y().min_w(0.0).shrink().a11y_hidden().child(icon(&crate::parts::impostor::ALERT, 12.0).color(k.c.danger.fg)).child(text(why).font(ty::META).color(i.muted).truncate().shrink())))
             .on_press_tx(move |s: &mut S, _tx: &mut Tx| s.compose_pick(f, token.clone()));
         list = list.child(k.interactive(pick));
@@ -2152,6 +2153,24 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     } else {
         writing
     };
+    let suggestions_open = *mail.overlay() == crate::mail::Overlay::None
+        && [Field::To, Field::Cc, Field::Bcc]
+            .into_iter()
+            .any(|f| !c.suggestions(f, mail.people(), mail.doubtful()).is_empty());
+    // Cap wrapped recipient/header rows inside an inline reply/forward card so 40+ recipients
+    // scroll cleanly instead of pushing the card's top off-screen; skip the scroll clip while
+    // recipient suggestions are open so `.pin().raise()` matches and lookalike warnings are never
+    // clipped.
+    let fields = if card && !suggestions_open {
+        col()
+            .key("compose-fields-scroll")
+            .w_full()
+            .max_h(116.0)
+            .scroll(rune::ScrollSpec { stick_bottom: false })
+            .child(fields)
+    } else {
+        fields
+    };
     let doc = doc.children(server_bar::<S>(k, d)).children(line_top.map(|(line, _)| text(line.clone()).key("compose-line").role("status").font(ty::META).color(i.muted).wrap().w_full().pb(6.0))).child(fields).child(rule()).child(writing);
     // Send stays with the writing, just under it as it grows, and holds to the pane's foot once
     // the message reaches it.
@@ -2180,7 +2199,9 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         // Send later's button, and the folded files' count ("12 files").
         saved + if d.engine { 38.0 } else { 0.0 } + if files_folded { 90.0 } else { 0.0 }
     };
-    let fit = foot_fit(crate::parts::thread::card_inner_width(look, crate::parts::thread::pane()), d.mode, press, others);
+    let foot_room = crate::parts::thread::card_inner_width(look, crate::parts::thread::pane());
+    let fit = foot_fit(foot_room, d.mode, press, others);
+    let whole_alone = foot_fit_whole_alone(foot_room, d.mode, press, others);
     let foot = col()
         .key("compose-foot")
         .w_full()
@@ -2191,7 +2212,7 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         .fill(ground)
         .children((d.engine && c.later_open).then(|| later_row::<S>(k, mail, c)))
         .children(crate::parts::write::line::<S>(k, mail, c))
-        .children(ai_draft_line::<S>(k, mail, c))
+        .children(mail.writes_with_ai().then(|| ai_draft_line::<S>(k, mail, c)).flatten())
         .children(crate::parts::snippets::offer::<S>(k, mail, c))
         .children(saved_over)
         // The tools quiet on the left (Attach, Send later where the account can hold one, the
@@ -2207,7 +2228,7 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                 .children(d.engine.then(|| later_button::<S>(k, c.later_open)))
                 // Only with an AI to write them: without one the button leads nowhere (⌘J says how to
                 // set one up).
-                .children(mail.writes_with_ai().then(|| write_from_notes_controls::<S>(k, mail, c, fit)))
+                .children(mail.writes_with_ai().then(|| write_from_notes_controls::<S>(k, mail, c, fit, whole_alone)))
                 .children(crate::parts::followup::compose_word::<S>(k, mail, c))
                 // One group at the line's end, so Send keeps its place at the right at every width,
                 // even where something here (a follow-up's words) still wraps.
@@ -2581,7 +2602,7 @@ fn discard_button<S: Host>(k: &Kit) -> El {
         // Its word says what it does; the tooltip adds only its keys.
         .help(tooltip::unless_touch(tooltip::keys(crate::keys::chord(true, true, false, ","))))
         .help_above()
-        .h(if theme::frame::touch() { theme::frame::target() } else { 34.0 })
+        .h(if theme::frame::touch() { theme::frame::target() } else { 32.0 })
         .px(12.0)
         .center()
         .radius(8.0)
@@ -2939,11 +2960,27 @@ fn foot_fit(room: f32, mode: Mode, press: Press, others: f32) -> FootFit {
     let send = 32.0 + 10.0 + wide(press.word(mode), weight(ty::CONTROL, 600.0)) + wide(crate::words::send_key_hint(), ty::META) + if mode == Mode::Forward { 22.0 } else { 0.0 };
     // Attach stands 8 points out to the left; Send has 6 more before it.
     let fixed = 24.0 + GAP + GAP + wide("Discard", ty::UI) + 24.0 + GAP + 6.0 + send + others;
-    // Its padding, glyph, the gap after it and its hairline.
-    let tool = |words: &str| 38.0 + wide(words, ty::UI_MEDIUM);
-    let whole = tool("Write from notes") + 5.0 + wide(if crate::keys::mac() { "⌘J" } else { "Ctrl+J" }, ty::META);
-    let tones = GAP + 6.0 + NOTES_TONES.iter().map(|(l, _)| wide(l, weight(ty::META, 560.0)) + 14.0).sum::<f32>() + 2.0 * (NOTES_TONES.len() - 1) as f32;
+    // Its padding (`px(10)`*2), glyph (`13`), gap (`6`), and border (`2`) = `41.0`.
+    let tool = |words: &str| 41.0 + wide(words, ty::UI_MEDIUM);
+    let whole = tool("Write from notes") + 6.0 + wide(if crate::keys::mac() { "⌘J" } else { "Ctrl+J" }, ty::META);
+    // Tone group chrome (`8.0` padding + border) + `px(8)`*2 (`16.0`) per pill + `2.0` active border.
+    let tones = GAP
+        + 8.0
+        + NOTES_TONES.iter().map(|(l, _)| wide(l, weight(ty::META, 560.0)) + 16.0).sum::<f32>()
+        + 2.0
+        + 2.0 * (NOTES_TONES.len() - 1) as f32;
     FootFit { tones: fixed + tool("Write") + tones <= room, whole: fixed + whole + tones <= room }
+}
+
+/// Whether full `"Write from notes ⌘J"` fits on one line beside Attach, Discard and Send when the
+/// tone pills are hidden.
+fn foot_fit_whole_alone(room: f32, mode: Mode, press: Press, others: f32) -> bool {
+    const GAP: f32 = 6.0;
+    let wide = |words: &str, font: rune::TextStyle| rune::text::measure(words, &[], font, None).0.ceil();
+    let send = 32.0 + 10.0 + wide(press.word(mode), weight(ty::CONTROL, 600.0)) + wide(crate::words::send_key_hint(), ty::META) + if mode == Mode::Forward { 22.0 } else { 0.0 };
+    let fixed = 24.0 + GAP + GAP + wide("Discard", ty::UI) + 24.0 + GAP + 6.0 + send + others;
+    let whole = 41.0 + wide("Write from notes", ty::UI_MEDIUM) + 6.0 + wide(if crate::keys::mac() { "⌘J" } else { "Ctrl+J" }, ty::META);
+    fixed + whole <= room
 }
 
 /// Writes in this tone from now on, and writes again in it at once if there are notes to write from.
@@ -2963,19 +3000,50 @@ fn pick_notes_tone<S: Host>(s: &mut S, tone: inbox_api::DraftTone, tx: &mut Tx) 
     }
 }
 
-/// Inline AI "Write from notes" (`⌘J`) toolbar button with sparkle glyph + compact tone selector
-/// (`Concise` / `Warm` / `Direct`), available in both Reply and New Compose.
-fn write_from_notes_controls<S: Host>(k: &Kit, mail: &Mail, c: &Composer, fit: FootFit) -> El {
+/// Whether an AI "Write from notes" request is currently in flight for *this* draft (never
+/// leaking across drafts if the person switches drafts while a rewrite is running).
+fn notes_in_flight_for(mail: &Mail, c: &Composer) -> bool {
+    mail.ai.compose_notes_in_flight
+        && c.draft
+            .as_ref()
+            .zip(c.compose_notes_req.as_ref())
+            .is_some_and(|(d, (req_id, _))| d.id == *req_id)
+}
+
+/// Whether AI "Write from notes" has been invoked on the current draft (either in flight now for
+/// this draft or already expanded for this draft). The tone selector stays tucked away until then.
+fn notes_used_for(mail: &Mail, c: &Composer) -> bool {
+    notes_in_flight_for(mail, c)
+        || c.draft
+            .as_ref()
+            .zip(c.last_rough_notes.as_ref())
+            .is_some_and(|(d, (id, n))| d.id == *id && !n.trim().is_empty())
+}
+
+/// Inline AI "Write from notes" (`⌘J`) toolbar button with sparkle glyph + progressive tone
+/// selector (`Concise` / `Warm` / `Direct`) revealed only once `Write from notes` is used,
+/// aligned to the 32 pt secondary footer rhythm beside Send.
+fn write_from_notes_controls<S: Host>(k: &Kit, mail: &Mail, c: &Composer, fit: FootFit, whole_alone: bool) -> El {
     let i = theme::ink(k.dark);
-    let in_flight = mail.ai.compose_notes_in_flight;
+    let in_flight = notes_in_flight_for(mail, c);
+    let show_tones = fit.tones && notes_used_for(mail, c);
     let active_tone = c.ai_notes_tone;
     let sc = if crate::keys::mac() { "⌘J" } else { "Ctrl+J" };
+    let show_whole = !theme::frame::phone() && if show_tones { fit.whole } else { whole_alone };
     let btn_label = if in_flight {
         "Writing…"
-    } else if theme::frame::phone() || !fit.whole {
+    } else if !show_whole {
         "Write"
     } else {
         "Write from notes"
+    };
+    let rest_label = if !show_whole { "Write" } else { "Write from notes" };
+    let rest_w = {
+        let mut w = 20.0 + 13.0 + 6.0 + rune::text::measure(rest_label, &[], ty::UI_MEDIUM, None).0.ceil();
+        if !theme::frame::touch() && show_whole {
+            w += 6.0 + rune::text::measure(sc, &[], ty::META, None).0.ceil();
+        }
+        w
     };
     let trigger = if in_flight {
         row()
@@ -2984,11 +3052,12 @@ fn write_from_notes_controls<S: Host>(k: &Kit, mail: &Mail, c: &Composer, fit: F
             .label("Writing from notes")
             .disabled(true)
             .focusable(false)
-            .h(28.0)
-            .px(9.0)
-            .gap(5.0)
-            .center_y()
-            .radius(7.0)
+            .h(32.0)
+            .min_w(rest_w)
+            .px(10.0)
+            .gap(6.0)
+            .center()
+            .radius(8.0)
             .fill(i.chip)
             .border(1.0, i.rule)
             .cursor(rune::Cursor::Default)
@@ -3002,11 +3071,11 @@ fn write_from_notes_controls<S: Host>(k: &Kit, mail: &Mail, c: &Composer, fit: F
             .help(tooltip::unless_touch("Write from notes".to_owned()))
             .help_above()
             .shortcut_hint(sc)
-            .h(28.0)
-            .px(9.0)
-            .gap(5.0)
+            .h(32.0)
+            .px(10.0)
+            .gap(6.0)
             .center_y()
-            .radius(7.0)
+            .radius(8.0)
             .craft_key(k.dark)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
@@ -3018,13 +3087,13 @@ fn write_from_notes_controls<S: Host>(k: &Kit, mail: &Mail, c: &Composer, fit: F
                 let tone = s.composer().ai_notes_tone;
                 s.send(Event::ComposeFromNotes { tone }, tx);
             });
-        if !theme::frame::touch() && fit.whole {
+        if !theme::frame::touch() && show_whole {
             b = b.child(text(sc).font(ty::META).color(i.faint).a11y_hidden());
         }
         k.interactive(b)
     };
 
-    if !fit.tones {
+    if !show_tones {
         return trigger;
     }
     let mut tones = row()
@@ -3034,11 +3103,11 @@ fn write_from_notes_controls<S: Host>(k: &Kit, mail: &Mail, c: &Composer, fit: F
         .role("group")
         .label("Writing tone")
         .focus_group()
-        .h(28.0)
-        .px(2.0)
+        .h(32.0)
+        .px(3.0)
         .gap(2.0)
         .center_y()
-        .radius(7.0)
+        .radius(8.0)
         .fill(i.well)
         .border(1.0, i.rule);
     for (idx, (label, tone)) in NOTES_TONES.into_iter().enumerate() {
@@ -3053,10 +3122,10 @@ fn write_from_notes_controls<S: Host>(k: &Kit, mail: &Mail, c: &Composer, fit: F
                 .position_in_set(idx + 1, NOTES_TONES.len())
                 .disabled(true)
                 .focusable(false)
-                .h(24.0)
-                .px(7.0)
+                .h(26.0)
+                .px(8.0)
                 .center()
-                .radius(5.0)
+                .radius(6.0)
                 .fill(if on { i.chip } else { rune::Color::TRANSPARENT })
                 .cursor(rune::Cursor::Default)
                 .child(text(label).font(ty::META).color(i.faint).a11y_hidden())
@@ -3069,10 +3138,10 @@ fn write_from_notes_controls<S: Host>(k: &Kit, mail: &Mail, c: &Composer, fit: F
                 .help_above()
                 .checked(on)
                 .position_in_set(idx + 1, NOTES_TONES.len())
-                .h(24.0)
-                .px(7.0)
+                .h(26.0)
+                .px(8.0)
                 .center()
-                .radius(5.0)
+                .radius(6.0)
                 .focusable(true)
                 .focus_selected(on)
                 .focus_ring(2.0, 1.0, i.accent)
@@ -3387,13 +3456,15 @@ mod tests {
             let look = theme::begin(cx, false, &settings.theme, settings.accent, s.mail.clock());
             let k = theme::kit(look);
             let fit = FootFit { tones: true, whole: true };
-            rune_kit::root(col().key("window").w_full().h_full().child(write_from_notes_controls::<ReaderTestHost>(&k, &s.mail, &s.composer, fit)), Vec::new())
+            rune_kit::root(col().key("window").w_full().h_full().child(write_from_notes_controls::<ReaderTestHost>(&k, &s.mail, &s.composer, fit, true)), Vec::new())
         }
         // As on Windows, or a Mac with Keyboard navigation on, then as a Mac comes: Tab skips plain
         // buttons there, and must still reach the tones.
         for every_control in [true, false] {
             let mut composer = test_composer_with_sig("");
             composer.body.replace_text("tell them thursday works, bring the plans".to_owned());
+            let draft_id = composer.draft.as_ref().expect("draft").id.clone();
+            composer.last_rough_notes = Some((draft_id, "tell them thursday works, bring the plans".to_owned()));
             assert!(composer.has_words());
             let mut rt = rune::Runtime::new(ReaderTestHost::writing(composer), view, (840.0, 200.0), rune::Env::new(true, 1.0));
             rt.set_full_keyboard_access(every_control);
@@ -3553,6 +3624,45 @@ mod tests {
         // A model that failed has no words: what the person wrote stays, even where it would be replaced.
         assert!(!insert_ai_draft(&mut c, "", true));
         assert_eq!(c.body.text, "Thanks, Thursday works for me.\n\n-- \nAlex");
+    }
+
+    #[test]
+    fn tones_stay_hidden_until_write_from_notes_is_used() {
+        use crate::parts::thread::summary::tests::ReaderTestHost;
+        fn view(s: &ReaderTestHost, cx: &mut rune::Cx<ReaderTestHost>) -> El {
+            let settings = s.mail.settings();
+            let look = theme::begin(cx, false, &settings.theme, settings.accent, s.mail.clock());
+            let k = theme::kit(look);
+            let fit = FootFit { tones: true, whole: true };
+            rune_kit::root(col().key("window").w_full().h_full().child(write_from_notes_controls::<ReaderTestHost>(&k, &s.mail, &s.composer, fit, true)), Vec::new())
+        }
+        let mut composer = test_composer_with_sig("");
+        composer.body.replace_text("thursday 3pm works".to_owned());
+        let draft_id = composer.draft.as_ref().expect("draft").id.clone();
+        let mut rt = rune::Runtime::new(ReaderTestHost::writing(composer), view, (840.0, 200.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("compose-ai-notes")));
+        assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("compose-ai-notes-tones")));
+
+        // An in-flight AI rewrite for a different draft must NOT leak tones into this draft.
+        rt.state.mail.ai.compose_notes_in_flight = true;
+        rt.state.composer.compose_notes_req = Some(("other-draft".into(), "other notes".into()));
+        rt.invalidate();
+        rt.frame(0.05);
+        assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("compose-ai-notes-tones")));
+
+        // In flight for *this* draft reveals the tones.
+        rt.state.composer.compose_notes_req = Some((draft_id.clone(), "thursday 3pm works".into()));
+        rt.invalidate();
+        rt.frame(0.08);
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("compose-ai-notes-tones")));
+
+        rt.state.mail.ai.compose_notes_in_flight = false;
+        rt.state.composer.compose_notes_req = None;
+        rt.state.composer.last_rough_notes = Some((draft_id, "thursday 3pm works".to_owned()));
+        rt.invalidate();
+        rt.frame(0.1);
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("compose-ai-notes-tones")));
     }
 }
 

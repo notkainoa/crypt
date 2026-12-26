@@ -1,7 +1,7 @@
-//! The impostor guard's line in the reader (the engine reads the signs: inbox-engine's
-//! impostor.rs): one calm sentence under the message's header saying what doesn't match, in
-//! place of the name-and-address doubt (`thread::sender_doubt`) when both would speak. Never a
-//! banner, never red words: the glyph alone carries the warning's colour.
+//! The impostor guard's callout in the reader (the engine reads the signs: inbox-engine's
+//! impostor.rs): one calm tinted strip under the message's header saying what doesn't match, in
+//! place of the name-and-address doubt (`thread::sender_doubt`) when both would speak. Uses the
+//! theme's danger token softly so the warning stands clear of the sender's body in light and dark.
 
 use inbox_api::{Impostor, ReaderMessage};
 use rune::{El, Icon, icon, row, text};
@@ -43,21 +43,42 @@ pub fn short_words(sign: &Impostor) -> String {
     }
 }
 
-/// The line, or None.
+/// The callout strip inside an open message, or None.
 pub fn line(k: &Kit, m: &ReaderMessage) -> Option<El> {
     let said = words(m)?;
     let i = theme::ink(k.dark);
+    let tint = k.alpha(k.c.danger.fg, if k.dark { 0.12 } else { 0.08 });
+    let edge = k.alpha(k.c.danger.fg, if k.dark { 0.30 } else { 0.24 });
     Some(
         row()
             .key("impostor")
             .w_full()
-            .mt(-6.0)
-            .gap(6.0)
+            .mt(2.0)
+            .mb(4.0)
+            .px(12.0)
+            .py(9.0)
+            .gap(8.0)
             .items_start()
+            .radius(8.0)
+            .fill(tint)
+            .border(1.0, edge)
             .role("note")
             .label(said.clone())
-            .child(row().h(ty::META.line_height).center_y().child(icon(&ALERT, 13.0).color(k.c.danger.fg).a11y_hidden()))
-            .child(text(said).font(ty::META).color(i.text).wrap().shrink().a11y_hidden()),
+            .child(
+                row()
+                    .h(ty::UI.line_height)
+                    .center_y()
+                    .child(icon(&ALERT, 14.0).color(k.c.danger.fg).a11y_hidden()),
+            )
+            .child(
+                text(said)
+                    .font(crate::theme::weight(ty::UI, 520.0))
+                    .color(i.text)
+                    .wrap()
+                    .shrink()
+                    .min_w(0.0)
+                    .a11y_hidden(),
+            ),
     )
 }
 

@@ -10,13 +10,14 @@ pub fn lead<'a>(thread: &'a Thread, dir: &Directory) -> Option<&'a Address> {
     thread.messages.iter().map(|m| &m.from).find(|a| !dir.is_mine(&a.email)).or_else(|| thread.messages.first().and_then(|m| m.to.first()))
 }
 
-/// Up to two initials for a name: the first letters of its first two words that start with a
-/// letter or digit ("Harbor Coffee Co." is HC, "Hana Sato (Forgeline)" is HS).
+/// Up to two initials for a name: the first alphanumeric character of its first two words
+/// ("Harbor Coffee Co." is HC, "\"Sarah\" Lee" is SL, "ßeta Alpha" is capped to two characters).
 pub fn initials(name: &str) -> String {
     name.split(|c: char| c.is_whitespace() || c == '-')
-        .filter_map(|w| w.chars().next().filter(|c| c.is_alphanumeric()))
+        .filter_map(|w| w.chars().find(|c| c.is_alphanumeric()))
         .take(2)
         .flat_map(char::to_uppercase)
+        .take(2)
         .collect()
 }
 
@@ -45,5 +46,19 @@ pub fn file_size(bytes: u64) -> String {
         format!("{} KB", (bytes as f64 / 1024.0).round().max(1.0))
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::initials;
+
+    #[test]
+    fn initials_handles_punctuation_and_sharp_s() {
+        assert_eq!(initials("Harbor Coffee Co."), "HC");
+        assert_eq!(initials("\"Sarah\" Lee"), "SL");
+        assert_eq!(initials("(Acme) Support"), "AS");
+        assert_eq!(initials("ßeta Alpha"), "SS");
+        assert_eq!(initials("🎉"), "");
     }
 }

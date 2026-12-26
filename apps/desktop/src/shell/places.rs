@@ -108,6 +108,7 @@ pub fn find_field(s: &App, k: &Kit) -> El {
             true
         })
         .text_highlights(problems)
+        .dir_by_paragraph()
 }
 
 /// The store couldn't be read: said where the mail would be.
@@ -504,7 +505,7 @@ fn find_results_with<S: Host>(
         }
     }
     if !q.is_empty() && empty.is_none() && f.indexing > 0 {
-        head = head.child(line("find-indexing", format!("Still indexing {} messages, so some may be missing.", crate::mail::dir::grouped(f.indexing)), i.faint));
+        head = head.child(line("find-indexing", crate::words::plural_grouped(f.indexing, "Still indexing {n} message, so some may be missing.", "Still indexing {n} messages, so some may be missing."), i.faint));
     }
     // The matches, as a virtual list: rows build as they scroll in, and the next page is asked
     // for before the person reaches the end.
@@ -811,10 +812,10 @@ fn line_row(r: El, who: El, subject: String, preview: String, preview_color: run
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer);
     if f::phone() {
-        let top = row().w_full().gap(10.0).center_y().child(who.truncate().grow(1.0).shrink()).child(end);
+        let top = row().w_full().gap(10.0).center_y().child(who.truncate().grow(1.0).shrink().min_w(0.0)).child(end);
         return r.child(col().grow(1.0).min_w(0.0).gap(1.0).child(top).child(row().w_full().gap(8.0).child(subject).child(preview)).a11y_hidden());
     }
-    r.child(row().w(f::sender()).min_w(f::sender()).child(who.truncate().shrink()).a11y_hidden())
+    r.child(row().w(f::sender()).min_w(f::sender()).child(who.truncate().shrink().min_w(0.0)).a11y_hidden())
         .child(el().w(24.0))
         .child(row().grow(1.0).min_w(0.0).gap(14.0).clip_rounded(0.0).child(subject).child(preview).a11y_hidden())
         .child(el().w(16.0))
@@ -827,7 +828,7 @@ fn line_row(r: El, who: El, subject: String, preview: String, preview_color: run
 pub fn drafts_list(s: &App, k: &Kit) -> El {
     let mail = &s.mail;
     let i = theme::ink(k.dark);
-    let mut body = col().key("draft-rows").w_full().pt(4.0).pb(64.0);
+    let mut body = col().key("draft-rows").role("listbox").label("Drafts").w_full().pt(4.0).pb(64.0);
     let unsure = sending_rows(s, k, false);
     let rows_shown = unsure.len();
     if !unsure.is_empty() {
@@ -851,16 +852,27 @@ pub fn drafts_list(s: &App, k: &Kit) -> El {
             None if !d.local => text("On the server").font(ty::META).color(i.faint),
             None => text(crate::words::draft_row_mark(d.local && !d.on_server, &mail.clock().list_date(d.date))).font(ty::META).color(i.muted),
         };
-        let (preview, preview_color) = match failure {
-            Some(why) => (why, k.c.danger.fg),
+        let (preview, preview_color) = match &failure {
+            Some(why) => (why.clone(), k.c.danger.fg),
             None => (d.preview.clone(), i.faint),
+        };
+        let spoken = {
+            let mut parts = vec![format!("Draft, {to}"), subject.clone()];
+            if let Some(why) = &failure {
+                parts.push(format!("Not sent: {why}"));
+            } else if d.went {
+                parts.push(crate::words::DRAFT_ROW_WENT.to_owned());
+            } else if d.local && !d.on_server && !cfg!(target_arch = "wasm32") {
+                parts.push(concat!("on ", mac!()).to_owned());
+            }
+            parts.join(", ")
         };
         let who = text(to).font(weight(crate::parts::rows::column::ROW_TEXT, crate::parts::rows::column::SENDER_READ)).color(if d.to.is_empty() { i.muted } else { i.text });
         let here = n == mail.draft_at();
         let mut r = row()
             .key(format!("draft-{}", d.id))
             .role("option")
-            .label(if d.local && !d.on_server && !cfg!(target_arch = "wasm32") { format!(concat!("Draft, {}, on ", mac!()), d.subject) } else { format!("Draft, {}", d.subject) })
+            .label(spoken)
             .hover_group()
             .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::OpenDraftRow(n), tx));
         // Under a finger there's no hover to see it by: Discard is in the draft.
@@ -876,6 +888,8 @@ pub fn drafts_list(s: &App, k: &Kit) -> El {
                 .size(28.0, 28.0)
                 .center()
                 .radius(7.0)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, i.accent)
                 .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                 .cursor(rune::Cursor::Pointer)
                 .child(icon(&icons::TRASH, 15.0).color(i.muted).a11y_hidden())
@@ -1068,12 +1082,15 @@ pub fn selection_bar(s: &App, k: &Kit) -> Option<El> {
     // In Trash and Spam, what's done there.
     let held = |key: &inbox_api::Key| mail.in_trash(key) || mail.in_spam(key);
     let can = |f: fn(&crate::mail::dir::Rights) -> bool| mail.picked().iter().any(|key| !held(key) || f(&mail.rights(key)));
+    let can_remind = mail.picked().iter().any(|key| !held(key) && mail.can_remind(key));
+    let n_str = crate::mail::dir::grouped(n);
     let actions = row()
         .key("pick-actions")
         .gap(6.0)
         .center_y()
-        .children(can(|r| r.archive).then(|| glyph_button(k, "pick-archive", &icons::ARCHIVE, &format!("{} ({n})", crate::words::ARCHIVE), &["E"], false, Event::Archive).help_above().transition(super::dock::fade())))
-        .children(can(|r| r.trash).then(|| glyph_button(k, "pick-delete", &icons::TRASH, &format!("Delete {n}"), &["#"], false, Event::Delete).help_above().transition(super::dock::fade())))
+        .children(can(|r| r.archive).then(|| glyph_button(k, "pick-archive", &icons::ARCHIVE, &format!("{}: {n_str}", crate::words::ARCHIVE), &["E"], false, Event::Archive).help_above().transition(super::dock::fade())))
+        .children(can_remind.then(|| glyph_button(k, "pick-remind", &icons::CLOCK, &format!("{}…", crate::words::REMIND), &["H"], false, Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())).help_above().transition(super::dock::fade())))
+        .children(can(|r| r.trash).then(|| glyph_button(k, "pick-delete", &icons::TRASH, &format!("Delete {n_str}"), &["#"], false, Event::Delete).help_above().transition(super::dock::fade())))
         .child(glyph_button(k, "pick-star", if all_starred { &glyphs::STAR_FILLED } else { &glyphs::STAR }, if all_starred { "Remove star" } else { "Star" }, &["S"], false, Event::ToggleStar).help_above())
         .child(glyph_button(k, "pick-read", if all_read { &icons::ENVELOPE } else { &icons::ENVELOPE_OPEN }, if all_read { "Mark as unread" } else { "Mark as read" }, &["U"], false, Event::ToggleRead).help_above())
         .child(file_button(mail, k));

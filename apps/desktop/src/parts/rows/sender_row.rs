@@ -87,10 +87,10 @@ fn act<S: Host>(k: &Kit, s: &SenderFold, words: &'static str, what: Act) -> El {
             .key(format!("fold-act-{words}"))
             .role("button")
             .label(format!("{words}: {}", s.name))
-            .h(22.0)
-            .px(6.0)
+            .h(28.0)
+            .px(8.0)
             .center()
-            .radius(5.0)
+            .radius(6.0)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
             .hover_group()
@@ -127,7 +127,7 @@ pub fn sender_row<S: Host>(k: &Kit, mail: &Mail, s: &SenderFold, look: RowLook, 
     let two_line = look.split || look.narrow;
     let size = super::avatar_size(look.density, two_line);
     let avatar = look.avatars.then(|| super::avatar_of(k, mail, account, &s.name, s.addresses.first().map(String::as_str), picked, unread, size).mr(super::avatar_gap(two_line)));
-    let name = text(s.name.clone()).key("sender-name").font(weight(ROW_TEXT, tone.sender_weight)).color(tone.sender_color).truncate().shrink().min_w(0.0);
+    let name = text(s.name.clone()).key("sender-name").font(weight(ROW_TEXT, tone.sender_weight)).color(tone.sender_color).help_when_truncated(s.name.clone()).truncate().shrink().min_w(0.0);
     let who = row().key("sender").gap(7.0).center_y().min_w(0.0).a11y_hidden().child(name).child(count(k, s));
     let when = text(column::row_date(mail.clock(), s.newest)).key("time").font(ty::META).color(tone.time_color).a11y_hidden();
     // What the soonest thing still to come in them says, after its day, or the newest one; or, open,
@@ -148,7 +148,7 @@ pub fn sender_row<S: Host>(k: &Kit, mail: &Mail, s: &SenderFold, look: RowLook, 
             .center_y()
             .a11y_hidden()
             .children(coming.map(|c| day_text(k, day_words(c.when, mail.clock()))))
-            .child(text(subject).key("subject").font(ROW_TEXT).color(tone.lead_color).truncate().shrink().min_w(0.0))
+            .child(text(subject.clone()).key("subject").font(ROW_TEXT).color(tone.lead_color).help_when_truncated(subject).truncate().shrink().min_w(0.0))
             .child(text(preview).key("snippet").font(ROW_TEXT).color(tone.tail_color).truncate().grow(1.0).shrink().min_w(0.0))
     };
     let shown = if two_line {

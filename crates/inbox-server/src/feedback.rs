@@ -1,10 +1,8 @@
-//! Feedback's facts only this computer can tell (`inbox_api::feedback` words the message):
-//! the system and its version, the chip, and the app's own log: the end of the profile's
-//! service.log (the service's output, the engine's notes among it), and the first line of each
-//! recent crash report. The desktop's Help › Send Feedback… and Report an Issue on GitHub…, and
-//! the agents' feedback_draft and issue_url, all gather the facts here, so they say the same.
+//! Crash-only facts gathered from this computer for public GitHub issues (`inbox_api::feedback`
+//! formats the URL and body): operating system, processor, and sanitized crash places from recent
+//! crash reports. Never reads `service.log` or engine mail logs into public issue URLs so email
+//! addresses, subjects, names, folders, or server names cannot leak.
 
-use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
@@ -12,27 +10,24 @@ use std::time::{Duration, SystemTime};
 use inbox_api::feedback::{self, Facts, Prefill};
 use inbox_core::settings::Theme;
 
-/// How much of the end of service.log is read.
-const TAIL: u64 = 256 * 1024;
 /// Crash reports this recent are read, the newest few.
 const CRASH_AGE: Duration = Duration::from_secs(14 * 24 * 3600);
 const CRASH_FILES: usize = 5;
 
-/// What the message and the issue say, for this profile: the app's version as the service and
-/// the app give it ("0.1.0 (1933) · 5973776"), the theme in words, each account's kind and sync
-/// (`feedback::accounts`), and the crash reports' folder where the caller knows it.
-pub fn facts(profile: &Path, version: String, theme: String, accounts: Vec<(String, String)>, crashes: Option<PathBuf>) -> Facts {
+/// Public-safe facts for GitHub Issues: version, OS/chip, and sanitized recent crash places only.
+/// Profile logs (`service.log`, engine logs) and account lists are deliberately excluded.
+pub fn facts(_profile: &Path, version: String, _theme: String, _accounts: Vec<(String, String)>, crashes: Option<PathBuf>) -> Facts {
     let crashes = crashes.or_else(crash_folder);
-    Facts { version, system: system(), chip: chip(), theme, accounts: Some(accounts), log: log_lines(profile, crashes.as_deref()) }
+    Facts { version, system: system(), chip: chip(), log: crashes.as_deref().map(crash_lines).unwrap_or_default(), ..Facts::default() }
 }
 
-/// The feedback message for this profile (`facts`, worded by `feedback::prefill`).
+/// Public feedback text (`facts`, worded by `feedback::prefill`; no email recipient).
 pub fn prefill(profile: &Path, version: String, theme: String, accounts: Vec<(String, String)>, crashes: Option<PathBuf>) -> Prefill {
     feedback::prefill(&facts(profile, version, theme, accounts, crashes))
 }
 
-/// What a crash's issue can say as the app closes: the version, system and chip, and the crash
-/// reports (the one just written among them); no profile, theme or accounts.
+/// What a crash's issue carries as the app closes: version, system, chip, and sanitized crash
+/// places (the one just written among them).
 pub fn crash_facts(version: String, crashes: Option<&Path>) -> Facts {
     let log = crashes.map(crash_lines).unwrap_or_default();
     Facts { version, system: system(), chip: chip(), log, ..Facts::default() }
@@ -50,7 +45,7 @@ pub fn theme_words(id: &str, appearance: &str) -> String {
 }
 
 /// "macOS 26.1", "Windows 11 Pro 10.0.26100", "Ubuntu 24.04": asked once a run (a process on a
-/// Mac), so opening the message again waits for nothing.
+/// Mac), so opening the issue again waits for nothing.
 pub fn system() -> String {
     static SYSTEM: OnceLock<String> = OnceLock::new();
     SYSTEM
@@ -101,43 +96,14 @@ pub fn crash_folder() -> Option<PathBuf> {
     if cfg!(target_os = "macos") { std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Logs/Inbox")) } else { None }
 }
 
-/// The log's lines as written, oldest first: the end of service.log, this process's engine notes
-/// where they don't go there already (an engine in the app itself: test profiles, headless runs),
-/// then one line for each failure in the recent crash reports. Nothing is redacted here
-/// (`feedback::log_summary` does).
-pub fn log_lines(profile: &Path, crashes: Option<&Path>) -> Vec<String> {
-    let mut lines = tail(&profile.join("service.log"));
-    if !inbox_engine::mirrored() {
-        lines.extend(inbox_engine::recent_log().into_iter().map(|l| format!("inbox-engine: {}: {}", l.what, l.detail)));
-    }
-    if let Some(folder) = crashes {
-        lines.extend(crash_lines(folder));
-    }
-    lines
+/// Sanitized crash-location lines only (never `service.log` or engine logs).
+pub fn log_lines(_profile: &Path, crashes: Option<&Path>) -> Vec<String> {
+    crashes.map(crash_lines).unwrap_or_default()
 }
 
-/// The last `TAIL` bytes of a file as lines, a line cut by the start left out.
-fn tail(path: &Path) -> Vec<String> {
-    let Ok(mut file) = std::fs::File::open(path) else { return Vec::new() };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let from = len.saturating_sub(TAIL);
-    if file.seek(SeekFrom::Start(from)).is_err() {
-        return Vec::new();
-    }
-    let mut bytes = Vec::new();
-    if file.take(TAIL).read_to_end(&mut bytes).is_err() {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    if from > 0 && !lines.is_empty() {
-        lines.remove(0);
-    }
-    lines
-}
-
-/// "crash report 2026-11-30 10:10: panicked on thread main at src/x.rs:12" for each failure in
-/// the newest reports of the last two weeks, oldest first. The panic's own message is left out.
+/// "crash report 2026-11-30 10:10: panicked on thread main at apps/desktop/src/app.rs:12" for each
+/// failure in the newest reports of the last two weeks, oldest first. The panic's own message,
+/// usernames in paths, addresses, and non-crash lines are stripped out.
 fn crash_lines(folder: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
     let now = SystemTime::now();
@@ -159,15 +125,59 @@ fn crash_lines(folder: &Path) -> Vec<String> {
         for line in text.lines() {
             let Some(on) = line.find("on thread ") else { continue };
             let lead = if line.contains("caught") { "caught a panic" } else { "panicked" };
-            let rest = &line[on..];
-            // "on thread main at file.rs:12:" or "…:12, the app went on:" or "…:12: what".
-            let place_end = rest.find(" at ").map_or(rest.len(), |at| {
-                let place = &rest[at + 4..];
-                let cut = place.find(", ").or_else(|| place.find(": ")).unwrap_or(place.len());
-                at + 4 + place[..cut].trim_end_matches(':').len()
-            });
-            out.push(format!("crash report {stamp}: {lead} {}", &rest[..place_end]));
+            let candidate = if stamp.is_empty() {
+                format!("{lead} {}", &line[on..])
+            } else {
+                format!("crash report {stamp}: {lead} {}", &line[on..])
+            };
+            if let Some(clean) = feedback::sanitize_crash_line(&candidate) {
+                out.push(clean);
+            }
         }
     }
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facts_reads_only_sanitized_crash_places_and_ignores_service_log() {
+        let root = std::env::temp_dir().join(format!("aplos-feedback-srv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let profile = root.join("profile");
+        let crashes = root.join("crashes");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&crashes).unwrap();
+
+        // Write a sensitive service.log that must NEVER be read into public GitHub facts.
+        std::fs::write(
+            profile.join("service.log"),
+            "inbox: error IMAP folder='Board Minutes' server=imap.northwind.example from=claire@northwind.example subject=\"Acquisition\"\n",
+        )
+        .unwrap();
+
+        // Write a crash report containing a home path with username and a panic payload quoting mail.
+        std::fs::write(
+            crashes.join("inbox-2026-12-25-143000-42.log"),
+            "Aplos Mail 0.1.0, macOS 26.1\n\n\
+             Panicked on thread main at /Users/jordan.ellis/code/aplos/apps/desktop/src/app.rs:77:\n\
+             could not decode message from Mira Sato <mira@northwind.example> subject=\"Secret Offer\"\n",
+        )
+        .unwrap();
+
+        let f = facts(&profile, "0.1.0 (343) · eb9ef36".into(), "Slate, dark".into(), vec![("Gmail".into(), "up to date".into())], Some(crashes.clone()));
+        let url = feedback::issue_url(&f);
+        assert!(url.starts_with("https://github.com/notkainoa/crypt/issues/new?"));
+        assert_eq!(f.log, vec!["crash report 2026-12-25 14:30: panicked on thread main at apps/desktop/src/app.rs:77"]);
+
+        let joined = format!("{url} {}", f.log.join(" "));
+        for forbidden in ["Board Minutes", "imap.northwind.example", "claire@northwind.example", "Acquisition", "jordan.ellis", "Mira", "mira@northwind.example", "Secret Offer"] {
+            assert!(!joined.contains(forbidden), "leaked {forbidden:?} in {joined}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
