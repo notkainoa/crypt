@@ -14,7 +14,7 @@ inbox-source = { path = "../../crates/inbox-source" }
 inbox-store = { path = "../../crates/inbox-store", default-features = false }
 inbox-server = { path = "../../crates/inbox-server", default-features = false }
 inbox-platform.workspace = true
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 source-synthetic = { path = "../../crates/source-synthetic", default-features = false }
 jiff = "=0.2.46"
 
