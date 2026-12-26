@@ -40,5 +40,5 @@ pub fn blocked<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::Unblock(address.clone()), tx));
         out = out.child(row().key(format!("blocked-{}", b.address)).role("listitem").label(shown.clone()).w_full().h(36.0).px(24.0).gap(12.0).center_y().justify_between().child(text(shown).font(ty::CONTROL).color(i.text).truncate().shrink().a11y_hidden()).child(k.interactive(unblock)));
     }
-    Some(col().key("blocked").w_full().pb(8.0).child(super::settings::heading(k, "blocked-heading", crate::words::BLOCKED_SENDERS)).child(out))
+    Some(col().key("blocked-heading").w_full().py(4.0).child(out))
 }

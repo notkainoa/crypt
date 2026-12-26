@@ -355,6 +355,7 @@ pub struct Dir {
     scene_addresses: Vec<String>,
     /// `show_one`'s.
     scene_one: bool,
+    scene_own: bool,
     /// `show_offline`'s.
     scene_offline: Option<i64>,
     pub boxes: Vec<BoxInfo>,
@@ -420,6 +421,11 @@ impl Dir {
         self.scene_one = true;
         self.troubled();
     }
+    /// A headless scene's: every account a person's own, and all well.
+    pub fn show_own(&mut self) {
+        self.scene_own = true;
+        self.troubled();
+    }
     /// A headless scene's: every account a person's own, last in step at `synced_ms`, and no network.
     pub fn show_offline(&mut self, synced_ms: i64) {
         self.scene_offline = Some(synced_ms);
@@ -446,6 +452,19 @@ impl Dir {
         }
         if self.scene_one {
             self.accounts.truncate(1);
+        }
+        if self.scene_own {
+            for (n, a) in self.accounts.iter_mut().enumerate() {
+                a.info.kind = if n % 2 == 0 { "imap" } else { "google" }.into();
+                a.rights.can_send = true;
+                a.rights.remote_writes = true;
+                if a.identities.is_empty() {
+                    let own = |address: &str, default: bool| serde_json::json!({ "address": address, "name": a.info.owner, "default": default, "verified": true, "signature_html": "", "signature": "" });
+                    let first = a.info.address.clone().unwrap_or_default();
+                    let all = if n == 0 { vec![own(&first, true), own("hello@jordan-ellis.example", false)] } else { vec![own(&first, true)] };
+                    a.identities = serde_json::from_value(all.into()).unwrap_or_default();
+                }
+            }
         }
         if let Some(ms) = self.scene_offline {
             self.network = inbox_api::NetworkPath::Offline;
@@ -516,7 +535,7 @@ impl Dir {
             || (&self.inbox, &self.starred, &self.provider_inbox, &self.provider_starred) != (inbox, starred, provider_inbox, provider_starred)
             || (&self.disk_full, &self.damaged, &self.download_anyway, &self.leaves_replies, &self.network, &self.repairing) != (disk_full, damaged, download_anyway, leaves_replies, network, repairing)
             || self.failed_sign_in != *failed_sign_in;
-        *self = Dir { revision: page.revision, row_meta_rev, accounts: page.accounts, boxes: page.boxes, unified: page.unified, inbox: page.inbox, starred: page.starred, provider_inbox: page.provider_inbox, needs_you: page.needs_you, provider_starred: page.provider_starred, progress, ready: true, disk_full: page.disk_full, damaged: page.damaged, unreadable: false, download_anyway: page.download_anyway, leaves_replies: page.leaves_replies, network: page.network, repairing: page.repairing, failed_sign_in: page.failed_sign_in.clone(), scene_trouble: self.scene_trouble, scene_refused: self.scene_refused, scene_addresses: std::mem::take(&mut self.scene_addresses), scene_offline: self.scene_offline, scene_one: self.scene_one, repair };
+        *self = Dir { revision: page.revision, row_meta_rev, accounts: page.accounts, boxes: page.boxes, unified: page.unified, inbox: page.inbox, starred: page.starred, provider_inbox: page.provider_inbox, needs_you: page.needs_you, provider_starred: page.provider_starred, progress, ready: true, disk_full: page.disk_full, damaged: page.damaged, unreadable: false, download_anyway: page.download_anyway, leaves_replies: page.leaves_replies, network: page.network, repairing: page.repairing, failed_sign_in: page.failed_sign_in.clone(), scene_trouble: self.scene_trouble, scene_refused: self.scene_refused, scene_addresses: std::mem::take(&mut self.scene_addresses), scene_offline: self.scene_offline, scene_one: self.scene_one, scene_own: self.scene_own, repair };
         self.progress.retain(|(a, _)| self.accounts.iter().any(|x| x.info.id == *a));
         crate::parts::mark::set_marks(&self.accounts);
         let now = inbox_core::time::since_epoch().as_millis() as i64;
@@ -930,10 +949,11 @@ pub fn sentence(f: Fault) -> &'static str {
         Fault::Provider(p) if p.reason == "noInboxFolder" => "This account has no Inbox folder.",
         Fault::Provider(p) if p.reason == "actionUnavailable" => "This account doesn't allow changes in that folder.",
         // Sort again and Catch up with OpenCode (the engine's `open_cannot_sort_again`).
-        Fault::Provider(p) if p.reason == "openCodeSortsArrivals" => "Nothing was sorted again: this OpenCode model only sorts new mail as it arrives. To sort again, choose a model that writes in Settings › AI.",
-        Fault::Provider(p) if p.reason == "openCodeSortNone" => "Nothing was sorted: choose a model for sorting in Settings › AI first.",
-        Fault::Provider(p) if p.reason == "openCodeSortOff" => "Nothing was sorted: OpenCode isn't connected. Connect it in Settings › AI.",
-        Fault::Provider(p) if p.reason == "openCodeSortAway" => "Nothing was sorted: OpenCode isn't running. Start it in Settings › AI.",
+        Fault::Provider(p) if p.reason == "openCodeSortsArrivals" => "Nothing was sorted again: this OpenCode model only sorts new mail as it arrives. To sort again, choose a model that writes in Settings › Sorting and AI.",
+        Fault::Provider(p) if p.reason == "openCodeSortNone" => "Nothing was sorted: choose a model for sorting in Settings › Sorting and AI first.",
+        Fault::Provider(p) if p.reason == "noAi" => "No AI is chosen, so nothing connects to OpenCode. Choose it in Settings › Sorting and AI first.",
+        Fault::Provider(p) if p.reason == "openCodeSortOff" => "Nothing was sorted: OpenCode isn't connected. Connect it in Settings › Sorting and AI.",
+        Fault::Provider(p) if p.reason == "openCodeSortAway" => "Nothing was sorted: OpenCode isn't running. Start it in Settings › Sorting and AI.",
         Fault::Provider(p) => provider_sentence(p.kind),
         Fault::Credentials => concat!("Aplos Mail couldn't open ", mac!(keychain), ". Unlock it, then try again."),
         Fault::ReadOnly => crate::words::READ_ONLY,

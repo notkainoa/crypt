@@ -324,7 +324,7 @@ fn mac_row(server: &ServerView, this: &str) -> Value {
 /// The refusal for a tier this caller doesn't have: sending, or the setup.
 pub(super) fn denied(caller: &Caller, tier: Tier) -> Value {
     let what = if tier == Tier::Send { "Sending" } else { "Changing the setup" };
-    refusal(format!("{what} is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › Agents.", caller.name))
+    refusal(format!("{what} is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › More › AI tools that use your mail.", caller.name))
 }
 
 /// The client the service's own routes are asked with, made once.

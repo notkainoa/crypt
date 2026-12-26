@@ -47,9 +47,11 @@ pub fn agent_failure(reason: &str) -> Option<&'static str> {
         "unsubscribeSignIn" => "The list's page wants a sign-in, so OpenCode stopped. Unsubscribe again to open the page yourself.",
         "unsubscribeNoBrowser" => "OpenCode has no browser to open the list's page with. Unsubscribe again to open it yourself.",
         "unsubscribeAgentFailed" => "OpenCode couldn't finish the list's page. Unsubscribe again to open it yourself.",
+        "unsubscribeOff" => "The AI was turned off, so nothing was done.",
+        "unsubscribeStopped" => "Aplos stopped because the AI was turned off. The list may already have heard. Unsubscribe again to look at its page yourself.",
         "openCodeAway" => "OpenCode isn't answering, so nothing was done. Try again when it's running.",
-        "accountOff" => "AI is off for this account, so nothing was done. You can turn it on in Settings › AI.",
-        "openCodeOff" => "OpenCode isn't connected, so nothing was done. Connect it in Settings › OpenCode.",
+        "accountOff" => "AI is off for this account, so nothing was done. You can turn it on in Settings › Sorting and AI.",
+        "openCodeOff" => "OpenCode isn't connected, so nothing was done. Connect it in Settings › Sorting and AI.",
         _ => return None,
     })
 }

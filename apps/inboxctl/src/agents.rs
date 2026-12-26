@@ -106,7 +106,7 @@ fn confirm(id: &str, tier: &str) -> Result<()> {
 /// The question, answered by typing the client's name at a terminal.
 fn confirm_words(id: &str, question: &str) -> Result<()> {
     if !std::io::stdin().is_terminal() {
-        return Err("allowing an agent is yours to do: run this yourself in Terminal (it asks you to confirm), or use Aplos Mail › Settings › Agents. Nothing was changed.".into());
+        return Err("allowing an agent is yours to do: run this yourself in Terminal (it asks you to confirm), or use Aplos Mail › Settings › More › AI tools that use your mail. Nothing was changed.".into());
     }
     eprint!("{question} Type {id} to confirm: ");
     std::io::stderr().flush()?;

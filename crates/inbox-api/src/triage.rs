@@ -2294,6 +2294,54 @@ impl AiConfigView {
     pub fn can_ask(&self) -> bool {
         !self.off && (!self.provider.needs_key() || self.key_source != KeySource::None)
     }
+
+    /// Who gets what this AI reads: the company as people know it, or the host of an address of the
+    /// person's own. None: it runs on the computer the mail is on.
+    pub fn sent_to(&self) -> Option<String> {
+        let own = self.custom_base_url.as_deref().map(host).filter(|h| !h.is_empty());
+        match (self.provider, own) {
+            (AiProviderId::Ollama, None) => None,
+            (AiProviderId::Ollama, Some(h)) if h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) => None,
+            (_, Some(h)) => Some(h.to_owned()),
+            (AiProviderId::Gemini, None) => Some("Google".to_owned()),
+            (p, None) => Some(p.label().to_owned()),
+        }
+    }
+
+    /// All that goes to the AI while it sorts by itself, for the person to read before they turn it on
+    /// and while it is on: what comes in, what a catch-up covers (`catchup_scope`), and what they scroll
+    /// to, as the engine has it. Every place that offers the switch says this, the phone's too.
+    /// `arrivals_only`: an OpenCode model that only answers set questions, and reads mail as it comes
+    /// in. `here`: how the computer the mail is on is called there ("this Mac").
+    pub fn sorting_sends(&self, arrivals_only: bool, here: &str) -> String {
+        let what = match self.catchup_scope {
+            _ if arrivals_only => "New mail is",
+            TriageCatchupScope::ActiveAnd14Days => "New mail, mail from the last 14 days (30 in the inbox) and older mail you scroll to are",
+            TriageCatchupScope::Last30Days => "New mail, mail from the last 30 days and older mail you scroll to are",
+            TriageCatchupScope::Last90Days => "New mail, mail from the last 90 days and older mail you scroll to are",
+            TriageCatchupScope::Everything => "New mail and all the mail already here are",
+        };
+        let mut said = match self.sent_to() {
+            Some(who) => format!("{what} sent to {who} for sorting."),
+            None => format!("{what} read for sorting on {here}, and nowhere else."),
+        };
+        // (Its suggested replies wait for the same switch.)
+        if self.provider == AiProviderId::OpenCode && !self.chat_model.is_empty() {
+            said.push_str(" Opening a mail that asks you something sends it too, to suggest replies.");
+        }
+        said
+    }
+}
+
+/// The host in an address: no scheme, name, port or path.
+fn host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let rest = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    match rest.strip_prefix('[') {
+        Some(six) => six.split(']').next().unwrap_or(""),
+        None => rest.split(':').next().unwrap_or(""),
+    }
 }
 
 impl Default for AiConfigView {

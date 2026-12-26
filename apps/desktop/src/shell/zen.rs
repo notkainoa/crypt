@@ -801,7 +801,7 @@ fn sorting_words(ai: &crate::mail::ai_state::AiState) -> Option<(String, bool, &
             _ if pending > 0 => format!("Catching up {}…", crate::mail::dir::grouped(pending as usize)),
             _ => "Catching up…".to_owned(),
         };
-        return Some((label, false, "The AI is sorting. Press for more in Settings › AI."));
+        return Some((label, false, "The AI is sorting. Press for more in Settings › Sorting and AI."));
     }
 
     // Off is the person's choice (and the default), not something to nag about.
@@ -811,18 +811,18 @@ fn sorting_words(ai: &crate::mail::ai_state::AiState) -> Option<(String, bool, &
 
     if paused && (pending > 0 || untriaged > 0) {
         let why = match reason {
-            Some("budget") => "Today's limit for AI is used up. Press to open Settings › AI.",
-            Some("auth") => "The AI needs a key. Press to open Settings › AI.",
-            Some("timeout") => "The AI took too long to answer, so mail is sorted without it for now. Press to open Settings › AI.",
-            Some("offline") => "You're offline, so the AI isn't sorting. Press to open Settings › AI.",
-            _ => "The AI isn't sorting right now. Press to open Settings › AI.",
+            Some("budget") => "Today's limit for AI is used up. Press to open Settings › Sorting and AI.",
+            Some("auth") => "The AI needs a key. Press to open Settings › Sorting and AI.",
+            Some("timeout") => "The AI took too long to answer, so mail is sorted without it for now. Press to open Settings › Sorting and AI.",
+            Some("offline") => "You're offline, so the AI isn't sorting. Press to open Settings › Sorting and AI.",
+            _ => "The AI isn't sorting right now. Press to open Settings › Sorting and AI.",
         };
         return Some(("AI paused".to_owned(), true, why));
     }
 
     if untriaged > 0 {
         let label = format!("{} not sorted", crate::mail::dir::grouped(untriaged as usize));
-        return Some((label, false, "Some mail isn't sorted yet. Press to open Settings › AI."));
+        return Some((label, false, "Some mail isn't sorted yet. Press to open Settings › Sorting and AI."));
     }
 
     None

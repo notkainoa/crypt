@@ -59,7 +59,7 @@ const RETRIES: [u64; 5] = [30, 120, 600, 3_600, 21_600];
 const MINUTE: i64 = 60_000;
 const DAY: i64 = 24 * 60 * 60 * 1000;
 /// What a firing says while it waits, and when it can go no further.
-const WAITING: &str = "Waits for Settings › OpenCode: Connect.";
+const WAITING: &str = "Waits for Settings › Sorting and AI: Connect.";
 const UNCONNECTED: &str = "OpenCode wasn't connected.";
 const UNSURE: &str = "Not sure it ran; it won't run again by itself.";
 const OFF: &str = "Stopped: the hook is off.";
@@ -509,7 +509,7 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
 
 /// What a caller that may not change the setup is told.
 fn not_allowed(caller: &Caller) -> Value {
-    refusal(format!("Changing the setup is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › Agents.", caller.name))
+    refusal(format!("Changing the setup is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › More › AI tools that use your mail.", caller.name))
 }
 
 /// Writes the profile's hooks, keeping the URLs the person allowed, and tells the hub whether any
@@ -636,7 +636,7 @@ async fn test_hook(served: &Served, agents: &Agents, caller: &Caller, arguments:
         },
     };
     if matches!(hook.run, Target::Opencode(_)) && !matches!(ask(served, Command::OpenCodeStatus).await, Ok(Answer::OpenCode(status)) if status.on) {
-        return Ok(refusal("This hook sends to OpenCode, which isn't connected: the person connects it in Aplos Mail › Settings › OpenCode."));
+        return Ok(refusal("This hook sends to OpenCode, which isn't connected: the person connects it in Aplos Mail › Settings › Sorting and AI."));
     }
     let now = now();
     let mut firing = sample(hook, event, agents.hooks.id("test", now), now);
@@ -1325,7 +1325,7 @@ impl Session {
         }
     }
 
-    /// Whether the person pressed Connect in Settings › OpenCode; OpenCode is used only then.
+    /// Whether the person pressed Connect in Settings › AI; OpenCode is used only then.
     async fn connected(&self) -> bool {
         matches!(ask(&self.served, Command::OpenCodeStatus).await, Ok(Answer::OpenCode(status)) if status.on)
     }

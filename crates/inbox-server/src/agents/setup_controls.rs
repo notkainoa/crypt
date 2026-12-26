@@ -293,7 +293,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Remote access",
             name: "list_devices",
-            description: "Every device paired or signed in to this Mac, oldest first, as Settings › Remote access lists them.",
+            description: "Every device paired or signed in to this Mac, oldest first, as Settings › More › Your other devices lists them.",
             tier: Tier::Read,
             confirm: false,
             schema: object(json!({}), &[]),

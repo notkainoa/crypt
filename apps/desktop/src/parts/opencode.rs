@@ -165,8 +165,9 @@ pub fn connection<S: Host>(k: &Kit, mail: &Mail, chosen: bool) -> El {
     }
     // What is sent, and when: never by connecting alone.
     let by_itself = mail.ai.config.as_ref().is_some_and(|c| c.auto_triage);
+    let all = super::settings::sorting_sends(mail);
     let sends = match (ready, chosen) {
-        (true, true) if by_itself => w::OPENCODE_SENDS_NEW,
+        (true, true) if by_itself => all.as_str(),
         (true, true) => w::OPENCODE_SENDS_ASKED,
         (true, false) => w::OPENCODE_SENDS_BESIDE,
         (false, _) if !typed && here == OpenCodeHere::Missing => w::OPENCODE_INSTALL,
@@ -182,6 +183,7 @@ pub fn connection<S: Host>(k: &Kit, mail: &Mail, chosen: bool) -> El {
         return c.child(row().w_full().child(button::<S>(k, "opencode-other-button", w::OPENCODE_OTHER, false, !state.busy, Event::OpenCodeRemote).ml(-12.0)));
     }
     // Another server: its address and password, then Connect.
+    let kept = status.as_ref().and_then(|s| s.address.as_deref()).is_some_and(|a| a == state.address.text.trim().trim_end_matches('/'));
     let address = rune::text_input(&state.address, ty::UI)
         .key("opencode-address")
         .single_line()
@@ -190,6 +192,7 @@ pub fn connection<S: Host>(k: &Kit, mail: &Mail, chosen: bool) -> El {
         .placeholder("https://…", i.faint)
         .caret(i.text, k.selection())
         .label("Address")
+        .on_input_key(super::settings::field_escape::<S>)
         .on_edit(|s: &mut S| &mut s.opencode_edit().address);
     let password = rune::text_input(&state.password, ty::UI)
         .key("opencode-password")
@@ -197,9 +200,10 @@ pub fn connection<S: Host>(k: &Kit, mail: &Mail, chosen: bool) -> El {
         .secure()
         .w_full()
         .color(i.text)
-        .placeholder("Password", i.faint)
+        .placeholder(if kept { "Your saved password" } else { "Password" }, i.faint)
         .caret(i.text, k.selection())
         .label("Password")
+        .on_input_key(super::settings::field_escape::<S>)
         .on_edit(|s: &mut S| &mut s.opencode_edit().password);
     c.child(
         row()
@@ -212,4 +216,15 @@ pub fn connection<S: Host>(k: &Kit, mail: &Mail, chosen: bool) -> El {
             .child(boxed(k, password))
             .child(button::<S>(k, "opencode-connect-to", "Connect", true, !state.busy, Event::OpenCodeConnect)),
     )
+    // One it was connected to before: that it is kept, and the way to have it forgotten.
+    .children(status.as_ref().is_some_and(|s| s.address.is_some()).then(|| {
+        row()
+            .key("opencode-kept")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .child(note(k, "opencode-kept-words", w::OPENCODE_KEPT.to_owned(), false).shrink())
+            .child(button::<S>(k, "opencode-forget", "Forget", false, !state.busy, Event::OpenCodeDisconnect))
+    }))
 }

@@ -539,13 +539,14 @@ fn sort(s: &App, k: &Kit, i: &Ink, x: &Setup) -> Vec<El> {
             _ if !known(s, x) => ("Looking up your AI settings…".to_owned(), false),
             _ => match picked {
                 // What Settings says of it, before it's turned on.
-                Some(AiProviderId::Gemini) => (format!("{} {}", sends("Google"), crate::words::GOOGLE_FREE_KEY), false),
+                Some(AiProviderId::Gemini) => (format!("{} {}", sends(s, x, AiProviderId::Gemini), crate::words::GOOGLE_FREE_KEY), false),
                 Some(AiProviderId::OpenCode) => open_note(s, x),
-                Some(p) => (sends(name(p).0), false),
+                Some(p) => (sends(s, x, p), false),
                 None => (concat!("No AI is on. Without one, ", mac!(), " sorts your mail by simple rules and sends it nowhere.").to_owned(), false),
             },
         };
-        out.push(at(500.0, 530.0, 560.0, 60.0, text(words.clone()).font(ty::UI).color(if wrong { k.c.danger.fg } else { i.muted }).align(rune::Align::Center).wrap().max_lines(3).w_full().role("status")).key(format!("setup-note-{words}")).transition(Transition::opacity()));
+        // (Wide enough that what goes where, and what Google may do with it, is never cut short.)
+        out.push(at(500.0, 530.0, 700.0, 60.0, text(words.clone()).font(ty::UI).color(if wrong { k.c.danger.fg } else { i.muted }).align(rune::Align::Center).wrap().max_lines(3).w_full().role("status")).key(format!("setup-note-{words}")).transition(Transition::opacity()));
         out.push(foot(
             "setup-foot-pick",
             vec![
@@ -572,16 +573,25 @@ fn sort(s: &App, k: &Kit, i: &Ink, x: &Setup) -> Vec<El> {
 /// OpenCode's sorting models see only what lands from now on.
 const NEW_ONLY: &str = concat!("New mail goes to it as it lands. What's here already is sorted on ", mac!(), ".");
 
-/// And what else goes there, where OpenCode has a model for drafts (Settings' OPENCODE_SENDS_NEW).
+/// And what else goes there, where OpenCode has a model for drafts (as `AiConfigView::sorting_sends` says it).
 const ASKED_TOO: &str = "Opening a mail that asks you something sends it there too, to suggest replies.";
 
 fn writes(s: &App, x: &Setup) -> bool {
     x.rehearsal.is_none() && (s.mail.opencode().status.as_ref().is_some_and(|o| o.writes) || s.mail.ai.config.as_ref().is_some_and(|c| c.provider == AiProviderId::OpenCode && !c.chat_model.is_empty()))
 }
 
-/// Said before "Turn on AI" is pressed: what goes where once it is.
-fn sends(to: &str) -> String {
-    format!("Off until you turn it on. Then your recent and new mail goes to {to} to be sorted.")
+/// Said before "Turn on AI" is pressed: all that goes where once it is, in the words Settings has for it
+/// (`AiConfigView::sorting_sends`).
+fn sends(s: &App, x: &Setup, p: AiProviderId) -> String {
+    let mut c = s.mail.ai.config.clone().unwrap_or_default();
+    if c.provider != p || x.rehearsal.is_some() {
+        // (Picked just now: its own address and models come with the engine's answer.)
+        (c.provider, c.custom_base_url, c.chat_model) = (p, None, String::new());
+    }
+    let all = c.sorting_sends(p == AiProviderId::OpenCode && new_only(s, x), mac!());
+    let mut rest = all.chars();
+    let first = rest.next().map(|f| f.to_lowercase().to_string()).unwrap_or_default();
+    format!("Off until you turn it on. Then {first}{}", rest.as_str())
 }
 
 /// The same for OpenCode, or what stands in the way.
@@ -591,8 +601,7 @@ fn open_note(s: &App, x: &Setup) -> (String, bool) {
     match open(s, x) {
         Open::On { .. } if sorter(s, x).is_none() => ("Pick the model that sorts your mail.".to_owned(), false),
         Open::On { free } => {
-            let what = if new_only(s, x) { "Off until you turn it on. Then new mail goes to OpenCode to be sorted.".to_owned() } else { sends("OpenCode") };
-            let what = if writes(s, x) { format!("{what} {ASKED_TOO}") } else { what };
+            let what = sends(s, x, AiProviderId::OpenCode);
             (if free { format!("{what} Its free models only sort: for Ask and drafts, connect a provider in OpenCode.") } else { what }, false)
         }
         Open::Starting | Open::Connecting | Open::Looking => (w::OPENCODE_SENDS_NOTHING.to_owned(), false),
@@ -761,7 +770,7 @@ fn desk(s: &App, k: &Kit, i: &Ink, x: &Setup) -> El {
     let layout = s.mail.settings().view_layout;
     let native = 200.0;
     let grow = 2.0;
-    let pic = if layout == ViewLayout::Split { set::split_picture(k, native) } else { set::zen_picture(k, native) };
+    let pic = if layout == ViewLayout::Split { super::layouts::split_picture(k, native) } else { super::layouts::zen_picture(k, native) };
     let h = (native * 0.56).round();
     let window = row()
         .key(format!("setup-desk-{}", if layout == ViewLayout::Split { "split" } else { "zen" }))

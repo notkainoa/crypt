@@ -1056,8 +1056,6 @@ pub enum Action {
     /// Settings: this account's own page, and back to the list.
     OpenDetail(String),
     CloseDetail,
-    /// Settings' Advanced part opened or closed.
-    ToggleAdvanced,
 }
 
 /// The roles an IMAP server may leave unnamed, in the order the step asks for them.
@@ -1101,8 +1099,6 @@ pub struct Accounts {
     /// The next frame's change animates though no input caused it (the sheet turning a
     /// provider's, the step an answer leads to, the sheet leaving on the new account).
     pub animate: bool,
-    /// Settings' Advanced part is open (closed each time Settings closes).
-    pub advanced: bool,
     /// Settings shows this account's own page (its id) instead of the list.
     pub detail: Option<String>,
     pub added: Option<Added>,

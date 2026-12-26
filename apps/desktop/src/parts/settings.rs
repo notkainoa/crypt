@@ -1,6 +1,6 @@
-//! Full in-window Settings modal: a quiet two-pane sheet styled with Aplos Mail's Strata × Detent
-//! tokens. A left sidebar carries live search (`/`) and minimal category navigation; the right pane
-//! renders minimal grouped cards with live effect and a top-right close button (`×` / `Esc`).
+//! Settings. Its pages, the first one and the search are in `pages.rs`; how the search understands
+//! what is typed is in `finder.rs` and `words.rs`. Here is what they are built from: cards, switches
+//! and choices, the AI's own rows (`ai_parts`), signatures, and the sheets below.
 //!
 //! Compact secondary dialogs (`Overlay::AddAccount`, `Overlay::Rule`, `Overlay::DeleteLabel`) keep
 //! their focused single-column sheet in `sheet()` and `delete_dialog()`.
@@ -11,7 +11,7 @@ use inbox_api::{
     reasoning_description,
 };
 use inbox_core::settings::{RowLines, ThreadReadMode, ViewLayout};
-use inbox_core::{Accent, Appearance, PresetId, QuietDays, QuietHours, TextSize, Theme, ThemeId};
+use inbox_core::{Accent, Appearance, QuietDays, QuietHours, TextSize, Theme, ThemeId};
 use rune::{Color, El, Icon, PopupItem, PopupMenu, Shadow, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
@@ -26,222 +26,26 @@ use crate::parts::keycap;
 use crate::theme::Craft as _;
 use crate::theme::{self, chosen_style, ty, weight};
 
-/// Key for the Settings sidebar search input (recognized as a typing field in `app::typing`).
+mod finder;
+mod pages;
+mod words;
+
+use pages::ai_in_use;
+pub(crate) use pages::sorting_sends;
+pub use pages::{Section, section_for_key};
+#[cfg(test)]
+pub use pages::{not_everywhere, places};
+
+/// Key for the Settings search input (recognized as a typing field in `app::typing`).
 pub const SEARCH_KEY: &str = "settings-search";
 
 /// Compact sheet width (Add account, Rule editor).
 const SHEET_W: f32 = 560.0;
 const ROW_H: f32 = 48.0;
-/// Full Settings modal geometry.
-const MODAL_MIN_W: f32 = 300.0;
-const MODAL_MAX_W: f32 = 1020.0;
-const MODAL_MIN_H: f32 = 360.0;
-const MODAL_MAX_H: f32 = 780.0;
-const SIDEBAR_MIN_W: f32 = 196.0;
-const SIDEBAR_MAX_W: f32 = 236.0;
-const TWO_PANE_MIN_W: f32 = 640.0;
-
-/// Reactive Settings modal dimensions derived from window size and safe-area insets.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ModalGeometry {
-    modal_w: f32,
-    modal_h: f32,
-    pad_x: f32,
-    pad_y: f32,
-    two_pane: bool,
-    sidebar_w: f32,
-    content_pad_x: f32,
-    content_w: f32,
-}
-
-fn modal_geometry(width: f32, height: f32, safe_top: f32, safe_bottom: f32) -> ModalGeometry {
-    let min_pad_x = if width < 700.0 { 16.0 } else { 24.0 };
-    let min_pad_y = if height < 680.0 { 20.0 } else { 24.0 };
-
-    let avail_w = (width - min_pad_x * 2.0).max(0.0);
-    let avail_h = (height - safe_top - safe_bottom).max(0.0);
-    let max_fit_h = (avail_h - min_pad_y * 2.0).max(0.0);
-
-    // Smoothly reactive proportional sizing so both the modal and its outer margins
-    // breathe with the window instead of locking to fixed side margins, while capping
-    // at ergonomic reading/form bounds on large displays.
-    let target_w = (240.0 + width * 0.56).round();
-    let modal_w = target_w.clamp(MODAL_MIN_W, MODAL_MAX_W).min(avail_w);
-
-    let target_h = (160.0 + avail_h * 0.64).round();
-    let modal_h = target_h.clamp(MODAL_MIN_H, MODAL_MAX_H).min(max_fit_h);
-
-    let two_pane = modal_w >= TWO_PANE_MIN_W;
-    let sidebar_w = if two_pane {
-        (modal_w * 0.23).round().clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
-    } else {
-        0.0
-    };
-    let content_pad_x = if !two_pane {
-        16.0
-    } else if modal_w < 740.0 {
-        22.0
-    } else if modal_w >= 960.0 {
-        32.0
-    } else {
-        28.0
-    };
-    let pane_w = if two_pane { modal_w - sidebar_w - 1.0 } else { modal_w };
-    let content_w = (pane_w - content_pad_x * 2.0).max(260.0);
-
-    ModalGeometry {
-        modal_w,
-        modal_h,
-        pad_x: min_pad_x,
-        pad_y: min_pad_y,
-        two_pane,
-        sidebar_w,
-        content_pad_x,
-        content_w,
-    }
-}
 /// Swatch press target: 32pt.
 const TARGET: f32 = 32.0;
 
-/// Top-level sections in the Settings sidebar.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Section {
-    #[default]
-    General,
-    Appearance,
-    Accounts,
-    Ai,
-    Inbox,
-    Snippets,
-    Rules,
-    Keyboard,
-    Privacy,
-    Advanced,
-}
-
-impl Section {
-    const ALL: [Section; 10] = [
-        Section::General,
-        Section::Appearance,
-        Section::Accounts,
-        Section::Ai,
-        Section::Inbox,
-        Section::Snippets,
-        Section::Rules,
-        Section::Keyboard,
-        Section::Privacy,
-        Section::Advanced,
-    ];
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Section::General => crate::words::GENERAL,
-            Section::Appearance => "Appearance",
-            Section::Accounts => "Accounts",
-            Section::Ai => "AI",
-            Section::Inbox => "Inbox",
-            Section::Snippets => crate::words::SNIPPETS,
-            Section::Rules => "Rules",
-            Section::Keyboard => "Keyboard",
-            Section::Privacy => "Privacy",
-            Section::Advanced => crate::words::ADVANCED,
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Section::General => "settings-nav-general",
-            Section::Appearance => "settings-nav-appearance",
-            Section::Accounts => "settings-nav-accounts",
-            Section::Ai => "settings-nav-ai",
-            Section::Inbox => "settings-nav-inbox",
-            Section::Snippets => "settings-nav-snippets",
-            Section::Rules => "settings-nav-rules",
-            Section::Keyboard => "settings-nav-keyboard",
-            Section::Privacy => "settings-nav-privacy",
-            Section::Advanced => "settings-nav-advanced",
-        }
-    }
-
-    fn glyph(self) -> &'static Icon {
-        match self {
-            Section::General => &icons::GEAR,
-            Section::Appearance => &icons::APPEARANCE,
-            Section::Accounts => &icons::ACCOUNT,
-            Section::Ai => &icons::SPARKLE,
-            Section::Inbox => &icons::TRAY,
-            Section::Snippets => &icons::DRAFT,
-            Section::Rules => &icons::SLIDERS,
-            Section::Keyboard => &icons::KEYBOARD,
-            Section::Privacy => &icons::SHIELD,
-            Section::Advanced => &icons::TERMINAL,
-        }
-    }
-}
-
-/// Maps any setting or heading key (`OpenSettingsAt(key)`) to the sidebar section that owns it.
-pub fn section_for_key(key: &str) -> Section {
-    if key == "ai" || key.starts_with("ai-") || key.starts_with("opencode") {
-        return Section::Ai;
-    }
-    if in_advanced(key) {
-        return Section::Advanced;
-    }
-    if key == crate::mail::rules::SECTION || key.starts_with("rule") {
-        return Section::Rules;
-    }
-    if key == "accounts-heading" || key == "signatures" || key.starts_with("account-") {
-        return Section::Accounts;
-    }
-    if key == "snippets-heading" || key == "snippets" || key.starts_with("snippet-") {
-        return Section::Snippets;
-    }
-    if matches!(
-        key,
-        "appearance-heading"
-            | "mode"
-            | "theme"
-            | "accent"
-            | "text-size"
-            | "sidebar-setting"
-            | "view-layout-setting"
-            | "row-lines"
-            | "reduce-motion"
-            | "opening"
-            | "reset-appearance"
-    )
-        || key.starts_with("theme-")
-    {
-        return Section::Appearance;
-    }
-    if matches!(key, "inbox-heading" | "bundles" | "fold-senders" | "codes-done" | "auto-archive-signin" | "morning-brief") {
-        return Section::Inbox;
-    }
-    if matches!(key, "keyboard-heading" | "keyboard" | "keymap-preset" | "reset-keybindings")
-        || key.starts_with("keybind-")
-    {
-        return Section::Keyboard;
-    }
-    if matches!(
-        key,
-        "images" | "images-heading" | "auto-images" | "images-exceptions" | "pictures" | "pictures-heading" | "contact-pictures" | "gravatar" | "blocked" | "blocked-heading"
-    ) || key.starts_with("trusted-")
-        || key.starts_with("blocked-")
-    {
-        return Section::Privacy;
-    }
-    Section::General
-}
-
-/// What lives in Settings' Advanced section, by key.
-pub fn in_advanced(key: &str) -> bool {
-    key == "advanced"
-        || ["agent", "remote-open", "client-", "clients-", "ms-client"]
-            .iter()
-            .any(|p| key.starts_with(p))
-}
-
-/// Host bridge for `Section::Ai` settings actions (`AiReq::*` + dedicated AI text fields),
+/// Host bridge for the AI's settings actions (`AiReq::*` + dedicated AI text fields),
 /// implemented directly for [`crate::app::App`] so Settings stays decoupled from `Host`.
 pub trait AiSettingsHost: Host {
     fn ai_ask(&mut self, req: AiReq, tx: &mut Tx);
@@ -287,18 +91,10 @@ impl AiSettingsHost for crate::app::App {
     }
 }
 
-/// Effective AI display toggles for `Section::Ai` (`Settings` defaults + any in-session edits
-/// until Wave C wires dedicated `Event::SetAi*` persistence variants).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AiDisplayPrefs {
-    pub ai_row_summaries: bool,
-    pub ai_row_actions: bool,
-    pub ai_home_sorting: bool,
-    pub thread_read_mode: ThreadReadMode,
-}
-
 #[derive(Default)]
 struct AiSettingsUi {
+    /// The AI chosen here that isn't ready yet: the list marks it and shows what it needs.
+    setting_up: Option<AiProviderId>,
     editing_key: bool,
     key_revealed: bool,
     key_notice: Option<(String, bool)>,
@@ -319,30 +115,14 @@ pub fn on_ai_key_saved() {
         u.editing_key = false;
         u.key_revealed = false;
         u.key_notice = None;
+        u.setting_up = None;
     });
-}
-
-/// Reads the current AI display preferences from persisted `mail.settings()`.
-pub fn ai_display_prefs(mail: &Mail) -> AiDisplayPrefs {
-    let s = mail.settings();
-    AiDisplayPrefs {
-        ai_row_summaries: s.ai_row_summaries,
-        ai_row_actions: s.ai_row_actions,
-        ai_home_sorting: s.ai_home_sorting,
-        thread_read_mode: s.thread_read_mode,
-    }
 }
 
 /// Surface fill for grouped setting cards inside the `i.page` content pane.
 fn card_fill(dark: bool) -> Color {
     let i = theme::ink(dark);
     if dark { i.float } else { i.raised }
-}
-
-/// Background fill for the left Settings navigation rail.
-fn sidebar_fill(dark: bool) -> Color {
-    let i = theme::ink(dark);
-    if dark { i.sidebar } else { i.canvas }
 }
 
 /// A shared setting row used by embedded sub-pages (`accounts::detail`, `opencode`, `agents`,
@@ -665,46 +445,6 @@ fn segments_w<S: Host, T: Copy + PartialEq + 'static>(
         .build(k)
 }
 
-fn text_sizes<S: Host>(k: &Kit, current: TextSize, content_w: f32) -> El {
-    let labels: Vec<&str> = TextSize::ALL.iter().map(|o| o.name()).collect();
-    let selected = TextSize::ALL.iter().position(|o| *o == current);
-    let width = seg_w_for(&labels, content_w);
-    theme::Segmented::new(&labels, selected)
-        .label("Text size".to_owned())
-        .width(Some(width))
-        .on_pick(move |s: &mut S, i: usize, tx: &mut Tx| {
-            if let Some(o) = TextSize::ALL.get(i) {
-                s.send(Event::SetTextSize(*o), tx);
-                tx.scroll_into_view("text-size");
-            }
-        })
-        .build(k)
-}
-
-fn mac_segments_w<S: Host, T: Copy + PartialEq + 'static>(
-    k: &Kit,
-    label: &str,
-    options: &[T],
-    current: T,
-    name: fn(T) -> &'static str,
-    change: fn(T) -> MacChange,
-    content_w: f32,
-) -> El {
-    let labels: Vec<&str> = options.iter().map(|o| name(*o)).collect();
-    let selected = options.iter().position(|o| *o == current);
-    let width = seg_w_for(&labels, content_w);
-    let options = options.to_vec();
-    theme::Segmented::new(&labels, selected)
-        .label(label.to_owned())
-        .width(Some(width))
-        .on_pick(move |s: &mut S, i: usize, tx: &mut Tx| {
-            if let Some(o) = options.get(i) {
-                s.set_mac(change(*o), tx);
-            }
-        })
-        .build(k)
-}
-
 /// One quiet note/action row inside a card.
 fn card_note<S: Host>(k: &Kit, key: &str, line: &str, action: Option<(&str, MacChange)>) -> El {
     let i = theme::ink(k.dark);
@@ -739,7 +479,7 @@ fn card_note<S: Host>(k: &Kit, key: &str, line: &str, action: Option<(&str, MacC
     r
 }
 
-/// Quiet text button (Reset appearance, Open themes folder, Reset shortcuts).
+/// Quiet text button (Open themes folder, Reset shortcuts).
 fn quiet<S: Host>(k: &Kit, key: &str, label: String, event: Event) -> El {
     let i = theme::ink(k.dark);
     let b = row()
@@ -833,11 +573,7 @@ fn themes<S: Host>(k: &Kit, current: &ThemeId, content_w: f32) -> El {
     }
     let n = all.len();
     let gap = 6.0;
-    let grid_w = if theme::frame::phone() {
-        (content_w - 32.0).max(200.0)
-    } else {
-        (content_w - 150.0).clamp(240.0, 360.0)
-    };
+    let grid_w = content_w.max(200.0);
     let cols = if grid_w < 240.0 || n <= 2 || n == 4 { 2 } else { 3 };
     let w = ((grid_w - (cols as f32 - 1.0) * gap) / cols as f32).floor();
     let half = |r: theme::ThemeRef, accent: Accent, dark: bool, corners: [f32; 4]| {
@@ -958,7 +694,7 @@ fn theme_notes<S: Host>(k: &Kit) -> Option<El> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Section views
+// Pieces of the pages
 
 /// Half-hour time-of-day selector button for Quiet hours (`00:00`..`23:30`, preserving any custom
 /// stored minute), formatted on the person's 12- or 24-hour clock.
@@ -1030,360 +766,6 @@ fn quiet_time_button<S: Host>(
             false
         });
     k.interactive(b)
-}
-
-fn general_section<S: Host>(k: &Kit, mail: &Mail, mac: &MacState, remote: &crate::remote::Remote, content_w: f32) -> El {
-    let mut out = col().key("settings-general").w_full().gap(20.0);
-    if !cfg!(target_arch = "wasm32") {
-        use inbox_mac::{LoginItem, Permission};
-
-        // Notifications & badge card
-        let mut notif_rows = Vec::new();
-        notif_rows.push(card_row(
-            k,
-            "notify",
-            "New mail",
-            Some("What brings up an alert. Newsletters, offers and updates never do. Conversations you watch do, unless it's off."),
-            mac_segments_w::<S, Notify>(
-                k,
-                "Notifications",
-                &Notify::ALL,
-                mac.prefs.notify,
-                Notify::name,
-                MacChange::Notify,
-                content_w,
-            ),
-            stack_for(&Notify::ALL, Notify::name, content_w),
-        ));
-        #[cfg(target_os = "macos")]
-        if mac.permission == Permission::Refused && mac.prefs.notify != Notify::Off {
-            notif_rows.push(card_note::<S>(
-                k,
-                "notify-off",
-                "Notifications are turned off in System Settings.",
-                Some(("Open System Settings", MacChange::OpenNotificationSettings)),
-            ));
-        }
-        #[cfg(target_os = "windows")]
-        if mac.permission == Permission::Refused && mac.prefs.notify != Notify::Off {
-            notif_rows.push(card_note::<S>(
-                k,
-                "notify-off",
-                "Notifications are turned off in Windows Settings.",
-                Some(("Open Settings", MacChange::OpenNotificationSettings)),
-            ));
-        }
-        #[cfg(target_os = "linux")]
-        if matches!(mac.permission, Permission::Refused | Permission::Unavailable) && mac.prefs.notify != Notify::Off {
-            notif_rows.push(card_note::<S>(k, "notify-off", "No desktop notification service is running.", None));
-        }
-
-        // Quiet hours toggle and schedule controls
-        let qh = mail.settings().quiet_hours;
-        let clock = mail.clock();
-        let hour12 = if clock.zone == inbox_core::time::Zone::System {
-            inbox_core::time::hour12()
-        } else {
-            clock.hour12
-        };
-        notif_rows.push(card_row(
-            k,
-            "quiet-hours",
-            crate::words::QUIET_HOURS,
-            Some(crate::words::QUIET_HOURS_DESC),
-            toggle_switch::<S>(
-                k,
-                "quiet-hours",
-                crate::words::QUIET_HOURS,
-                qh.enabled,
-                move |s, on, tx| {
-                    s.send(Event::SetQuietHours(QuietHours { enabled: on, ..qh }), tx);
-                },
-            ),
-            false,
-        ));
-        if qh.enabled {
-            let i = theme::ink(k.dark);
-            let time_controls = row()
-                .key("quiet-hours-range")
-                .gap(8.0)
-                .center_y()
-                .child(quiet_time_button::<S>(
-                    k,
-                    "quiet-hours-start",
-                    "Quiet hours start",
-                    qh.start_min,
-                    hour12,
-                    move |s, start_min, tx| {
-                        s.send(Event::SetQuietHours(QuietHours { start_min, ..qh }), tx);
-                    },
-                ))
-                .child(text("to").font(ty::META).color(i.muted).a11y_hidden())
-                .child(quiet_time_button::<S>(
-                    k,
-                    "quiet-hours-end",
-                    "Quiet hours end",
-                    qh.end_min,
-                    hour12,
-                    move |s, end_min, tx| {
-                        s.send(Event::SetQuietHours(QuietHours { end_min, ..qh }), tx);
-                    },
-                ));
-            let same_time_note = qh.is_empty_window().then_some(crate::words::QUIET_HOURS_SAME_TIME);
-            notif_rows.push(card_row(
-                k,
-                "quiet-hours-time",
-                crate::words::QUIET_HOURS_HOURS,
-                same_time_note,
-                time_controls,
-                true,
-            ));
-
-            let day_labels: Vec<&str> = QuietDays::ALL.iter().map(|d| d.name()).collect();
-            let day_selected = QuietDays::ALL.iter().position(|&d| d == qh.days);
-            let day_width = seg_w_for(&day_labels, content_w);
-            let days_control = theme::Segmented::new(&day_labels, day_selected)
-                .label("Quiet hours days".to_owned())
-                .width(Some(day_width))
-                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                    if let Some(&days) = QuietDays::ALL.get(idx) {
-                        s.send(Event::SetQuietHours(QuietHours { days, ..qh }), tx);
-                    }
-                })
-                .build(k);
-            notif_rows.push(card_row(
-                k,
-                "quiet-hours-days",
-                crate::words::QUIET_HOURS_DAYS,
-                None,
-                days_control,
-                true,
-            ));
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            notif_rows.push(card_row(
-                k,
-                "badge",
-                crate::words::BADGE_LABEL,
-                Some("Count what needs you on the app icon, or all unread mail."),
-                mac_segments_w::<S, crate::native::Badge>(
-                    k,
-                    crate::words::BADGE_LABEL,
-                    &crate::native::Badge::ALL,
-                    mac.prefs.badge_choice(),
-                    crate::native::Badge::name,
-                    MacChange::Badge,
-                    content_w,
-                ),
-                stack_for(&crate::native::Badge::ALL, crate::native::Badge::name, content_w),
-            ));
-        }
-        out = out.child(group_card(k, "mac-notifications", Some("mac-heading"), Some("Notifications"), notif_rows));
-
-        // Startup & system card
-        let mut sys_rows = Vec::new();
-        if mac.login != LoginItem::Unavailable {
-            let on = matches!(mac.login, LoginItem::On | LoginItem::NeedsApproval);
-            sys_rows.push(card_row(
-                k,
-                "login",
-                "Open at login",
-                Some("Launch automatically when you sign in to this computer."),
-                toggle_switch::<S>(k, "login", "Open at login", on, |s, v, tx| s.set_mac(MacChange::Login(v), tx)),
-                false,
-            ));
-            #[cfg(target_os = "macos")]
-            if mac.login == LoginItem::NeedsApproval {
-                sys_rows.push(card_note::<S>(
-                    k,
-                    "login-approve",
-                    "Allow login access in System Settings › Login Items.",
-                    Some(("Open Login Items", MacChange::OpenLoginItems)),
-                ));
-            } else if mac.login_error.is_some() {
-                sys_rows.push(card_note::<S>(
-                    k,
-                    "login-error",
-                    "Couldn't update login item. Allow it in System Settings › Login Items.",
-                    Some(("Open Login Items", MacChange::OpenLoginItems)),
-                ));
-            }
-            #[cfg(target_os = "windows")]
-            if mac.login_error.is_some() {
-                sys_rows.push(card_note::<S>(
-                    k,
-                    "login-error",
-                    "Couldn't set to open at login.",
-                    Some(("Open Startup Apps", MacChange::OpenLoginItems)),
-                ));
-            }
-            #[cfg(target_os = "linux")]
-            if mac.login_error.is_some() {
-                sys_rows.push(card_note::<S>(k, "login-error", "Couldn't update autostart entry.", None));
-            }
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(control) = mail_links::<S>(k, &mac.mail_links) {
-            sys_rows.push(card_row(
-                k,
-                "mail-links",
-                "Email links",
-                Some("Default mail client for mailto: links."),
-                control,
-                false,
-            ));
-        }
-        if !sys_rows.is_empty() {
-            out = out.child(group_card(k, "mac-system", None, Some("System"), sys_rows));
-        }
-    }
-
-    // Updates & support card
-    let mut app_rows = Vec::new();
-    let update = match mac.update {
-        crate::native::Update::Off => None,
-        crate::native::Update::Idle => Some((crate::native::name_and_version(), Some(crate::words::CHECK_FOR_UPDATES))),
-        crate::native::Update::Checking => Some((crate::words::CHECKING_FOR_UPDATES.to_owned(), None)),
-        crate::native::Update::Current => Some((crate::words::UP_TO_DATE.to_owned(), Some(crate::words::CHECK_FOR_UPDATES))),
-        crate::native::Update::Ready => Some((crate::words::UPDATE_READY.to_owned(), Some(crate::words::RESTART_TO_UPDATE))),
-    };
-    if let Some((line, action)) = update {
-        app_rows.push(card_note::<S>(k, "updates", &line, action.map(|a| (a, MacChange::Update))));
-    }
-    app_rows.push(card_note::<S>(
-        k,
-        "report-issue",
-        "Found a bug or have feedback?",
-        Some((crate::words::REPORT_ISSUE, MacChange::ReportIssue)),
-    ));
-    out = out.child(group_card(k, "general-app", None, Some("About"), app_rows));
-
-    if cfg!(target_arch = "wasm32") {
-        out = out.child(card_box(k, "general-session", Some(("session-heading", "Session")), crate::parts::remote::sign_out::<S>(k, remote)));
-    }
-    out
-}
-
-fn appearance_section<S: Host>(k: &Kit, mail: &Mail, content_w: f32) -> El {
-    let settings = mail.settings();
-    let i = theme::ink(k.dark);
-    let mut out = col().key("settings-appearance").w_full().gap(20.0);
-
-    // Theme & colors card
-    let mut theme_rows = Vec::new();
-    theme_rows.push(card_row(
-        k,
-        "mode",
-        "Mode",
-        Some("Follow your system appearance or lock light or dark."),
-        segments_w::<S, Appearance>(
-            k,
-            "Mode",
-            &Appearance::ALL,
-            settings.appearance,
-            Appearance::name,
-            Event::SetAppearance,
-            content_w,
-        ),
-        stack_for(&Appearance::ALL, Appearance::name, content_w),
-    ));
-
-    let theme_row = if theme::frame::phone() {
-        col()
-            .key("theme")
-            .role("presentation")
-            .w_full()
-            .px(16.0)
-            .py(12.0)
-            .gap(10.0)
-            .child(text("Theme").font(ty::CONTROL).color(i.text).a11y_hidden())
-            .child(themes::<S>(k, &settings.theme, content_w))
-    } else {
-        row()
-            .key("theme")
-            .role("presentation")
-            .w_full()
-            .px(16.0)
-            .py(12.0)
-            .gap(16.0)
-            .items_start()
-            .justify_between()
-            .child(row().h(34.0).center_y().child(text("Theme").font(ty::CONTROL).color(i.text).a11y_hidden()))
-            .child(themes::<S>(k, &settings.theme, content_w))
-    };
-    theme_rows.push(theme_row);
-    if let Some(notes) = theme_notes::<S>(k) {
-        theme_rows.push(notes);
-    }
-    theme_rows.push(card_row(k, "accent", "Accent", None, accents::<S>(k, settings.accent), true));
-    out = out.child(group_card(k, "appearance-theme", Some("appearance-heading"), Some("Theme"), theme_rows));
-
-    // Layout & motion card
-    let layout_rows = vec![
-        card_row(
-            k,
-            "text-size",
-            "Text size",
-            Some("Scales text and controls across the window."),
-            text_sizes::<S>(k, settings.text_size, content_w),
-            seg_stack(&TextSize::ALL.iter().map(|o| o.name()).collect::<Vec<_>>(), content_w),
-        ),
-        sidebar_setting::<S>(k, mail.sidebar_docked(), content_w),
-        view_layout_setting::<S>(k, settings.view_layout, content_w),
-        card_row(
-            k,
-            "row-lines",
-            "Row layout",
-            Some("Auto uses 1 line when wide and 2 lines in narrow panes."),
-            segments_w::<S, RowLines>(
-                k,
-                "Row layout",
-                &RowLines::ALL,
-                settings.row_lines,
-                RowLines::name,
-                Event::SetRowLines,
-                content_w,
-            ),
-            stack_for(&RowLines::ALL, RowLines::name, content_w),
-        ),
-        card_row(
-            k,
-            "reduce-motion",
-            crate::words::REDUCE_MOTION,
-            Some("Minimize slide, fold, and fade transitions across the app."),
-            segments_w::<S, bool>(
-                k,
-                crate::words::REDUCE_MOTION,
-                &[false, true],
-                settings.reduce_motion,
-                |on| if on { "On" } else { "Off" },
-                Event::SetReduceMotion,
-                content_w,
-            ),
-            stack_for(&[false, true], |on| if on { "On" } else { "Off" }, content_w),
-        ),
-    ];
-    out = out.child(group_card(k, "appearance-layout", None, Some("Layout & motion"), layout_rows));
-
-    if !settings.is_appearance_default() {
-        out = out.child(row().w_full().child(quiet::<S>(k, "reset-appearance", "Reset appearance to defaults".to_owned(), Event::ResetAppearance)));
-    }
-    out
-}
-
-fn accounts_section<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts) -> El {
-    col()
-        .key("settings-accounts")
-        .w_full()
-        .gap(20.0)
-        .child(card_box(
-            k,
-            "accounts-group",
-            Some(("accounts-heading", "Connected accounts")),
-            accounts::section::<S>(k, mail, accounts),
-        ))
 }
 
 const CUSTOM_MODEL_SENTINEL: &str = "__custom_model__";
@@ -1817,11 +1199,88 @@ fn ai_reasoning_row<S: AiSettingsHost>(
         .child(seg)
 }
 
-fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
+/// Escape in a text field here goes one page back, as it does everywhere else in Settings. The page
+/// doesn't hear a key while a field has it, and the dialog itself would close all of it.
+pub fn field_escape<S: Host>(s: &mut S, ev: &rune::KeyEvent, _tx: &mut Tx) -> bool {
+    ev.key == rune::Key::Escape && (s.cancel_remove() || s.remote_back())
+}
+
+/// The AI's rows, each for the page that shows it (`pages.rs`).
+#[derive(Default)]
+struct AiParts {
+    /// The chosen provider's key or address.
+    connection: Vec<El>,
+    /// OpenCode's connection, which can also stand beside another provider.
+    opencode: Option<El>,
+    models: Vec<El>,
+    /// How new the list of models is.
+    status: Option<El>,
+    /// How much it may do in a day.
+    limit: Option<El>,
+    /// How much is sorted, and sorting it again.
+    again: Option<El>,
+    accounts: Vec<El>,
+    context: Option<El>,
+    /// Where a sender's mail always goes, for the list of rules.
+    learned: Vec<El>,
+}
+
+fn setting_up() -> Option<AiProviderId> {
+    AI_UI.with(|u| u.borrow().setting_up)
+}
+
+/// What was being set up is over: Settings closed.
+pub fn settings_closed() {
+    AI_UI.with(|u| *u.borrow_mut() = AiSettingsUi::default());
+}
+
+/// Nothing half typed or said goes from one provider to the next.
+fn fresh_ai_fields<S: AiSettingsHost>(s: &mut S, setting_up: Option<AiProviderId>) {
+    *s.ai_key_input_edit() = TextEdit::new("").secure();
+    *s.ai_custom_triage_model_edit() = TextEdit::new("");
+    *s.ai_custom_chat_model_edit() = TextEdit::new("");
+    s.ai_clear_status();
+    AI_UI.with(|u| *u.borrow_mut() = AiSettingsUi { setting_up, ..AiSettingsUi::default() });
+}
+
+/// No AI at all: nothing asks one from now on. Its key and models are kept for when it is chosen again.
+fn choose_no_ai<S: AiSettingsHost>(s: &mut S, tx: &mut Tx) {
+    let marked = is_marked("opencode-row") || is_marked("ai-key");
+    if marked {
+        mark_section(None);
+    }
+    fresh_ai_fields(s, None);
+    // (Kept also where nothing could be asked now: a key given later must not turn it round.)
+    if s.mail().ai.config.as_ref().is_none_or(|c| !c.off) {
+        s.ai_ask(AiReq::ConfigSet(AiConfigPatch { off: Some(true), ..AiConfigPatch::default() }), tx);
+        // It is disconnected with that.
+        s.send(Event::OpenCodeLook, tx);
+    }
+}
+
+/// An AI is chosen: it helps when asked, once it has what it needs. It never starts sorting by
+/// itself here, whichever was on before: that is its own switch.
+fn choose_ai<S: AiSettingsHost>(s: &mut S, next: AiProviderId, tx: &mut Tx) {
+    if ai_in_use(s.mail()) == Some(next) && s.mail().ai.config.as_ref().is_some_and(|c| c.provider == next) {
+        return fresh_ai_fields(s, None);
+    }
+    fresh_ai_fields(s, Some(next));
+    // Models left out, so that those chosen for it before come back.
+    s.ai_ask(AiReq::ConfigSet(AiConfigPatch { provider: Some(next), auto_triage: Some(false), ..AiConfigPatch::default() }), tx);
+    s.ai_ask(AiReq::FetchModels { provider: next, force_refresh: false }, tx);
+    if next == AiProviderId::OpenCode {
+        // Whether it runs here wasn't looked at while no AI was chosen.
+        s.send(Event::OpenCodeLook, tx);
+    }
+    if next.needs_key() {
+        tx.focus_when_shown("ai-key-input", true);
+    }
+}
+
+fn ai_parts<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> AiParts {
     let i = theme::ink(k.dark);
     let cfg = mail.ai.config.clone().unwrap_or_else(AiConfigView::default);
     let provider = cfg.provider;
-    let prefs = ai_display_prefs(mail);
     let (
         editing_key,
         key_revealed,
@@ -1848,57 +1307,10 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
     let saving_config = mail.ai.saving_config;
     let loading_models = mail.ai.models_loading.contains(&provider);
 
-    let mut out = col().key("settings-ai").w_full().gap(20.0);
+    let mut parts = AiParts::default();
 
     // ── Card 1: Provider & Credentials ───────────────────────────────────────────────────────
     let mut provider_rows = Vec::new();
-    let provider_items: Vec<(String, String, bool)> = AiProviderId::ALL
-        .into_iter()
-        .map(|p| (p.slug().to_owned(), p.label().to_owned(), p == provider))
-        .collect();
-    let provider_picker = ai_popup_button::<S>(
-        k,
-        "ai-provider-menu",
-        "AI provider",
-        provider.label().to_owned(),
-        provider_items,
-        |s, slug, tx| {
-            let Some(next) = AiProviderId::from_slug(&slug) else { return };
-            // Clear secrets, custom model editors, and stale test/fault state on provider switch.
-            *s.ai_key_input_edit() = TextEdit::new("").secure();
-            *s.ai_custom_triage_model_edit() = TextEdit::new("");
-            *s.ai_custom_chat_model_edit() = TextEdit::new("");
-            s.ai_clear_status();
-            AI_UI.with(|u| {
-                let mut u = u.borrow_mut();
-                u.editing_key = false;
-                u.key_revealed = false;
-                u.key_notice = None;
-                u.editing_custom_triage = false;
-                u.editing_custom_chat = false;
-                u.show_all_models = false;
-                u.model_notice = None;
-            });
-            // Omit `triage_model` and `chat_model` so per-provider memory restores remembered models.
-            s.ai_ask(
-                AiReq::ConfigSet(AiConfigPatch {
-                    provider: Some(next),
-                    ..AiConfigPatch::default()
-                }),
-                tx,
-            );
-            s.ai_ask(AiReq::FetchModels { provider: next, force_refresh: false }, tx);
-        },
-    );
-    provider_rows.push(card_row(
-        k,
-        "ai-provider",
-        "Provider",
-        Some("Choose which model provider powers sorting, summaries, and chat."),
-        provider_picker,
-        true,
-    ));
-
     // API Key (write-only OS Keychain, zero characters ever returned from engine)
     if provider.needs_key() {
         let key_status_line = match cfg.key_source {
@@ -2016,6 +1428,8 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                             submit_api_key(s, provider, tx);
                             true
                         }
+                        // (Nothing typed and nothing to go back to: the page's own Escape.)
+                        rune::Key::Escape if s.ai_key_input_edit().text.is_empty() && !AI_UI.with(|u| u.borrow().editing_key) => field_escape(s, ev, tx),
                         rune::Key::Escape => {
                             *s.ai_key_input_edit() = TextEdit::new("").secure();
                             AI_UI.with(|u| {
@@ -2164,6 +1578,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                         submit_ollama_url(s, tx);
                         true
                     }
+                    rune::Key::Escape if s.ai_base_url_input_edit().text == saved_url_esc => field_escape(s, ev, tx),
                     rune::Key::Escape => {
                         *s.ai_base_url_input_edit() = TextEdit::new(&saved_url_esc);
                         AI_UI.with(|u| u.borrow_mut().key_notice = None);
@@ -2230,14 +1645,9 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
     let by_opencode = provider == AiProviderId::OpenCode;
     let opencode_on = mail.opencode_on() == Some(true);
     if !cfg!(target_arch = "wasm32") && (by_opencode || opencode_on || is_marked("opencode-row")) {
-        provider_rows.push(crate::parts::opencode::connection::<S>(k, mail, by_opencode));
+        parts.opencode = Some(crate::parts::opencode::connection::<S>(k, mail, by_opencode));
     }
-    if mail.ai.sorting_went_off {
-        provider_rows.push(
-            row().key("ai-sorting-off").w_full().px(16.0).py(12.0).child(text(crate::words::SORTING_WENT_OFF).role("status").font(ty::META).color(i.text).wrap().w_full()),
-        );
-    }
-    out = out.child(group_card(k, "ai-provider-grp", Some("ai-heading"), Some("Provider"), provider_rows));
+    parts.connection = provider_rows;
 
     // ── Card 2: Models & Reasoning (Curated Latest-Per-Family + Show More + Reasoning) ──────
     // Not while OpenCode does the work and this one has no key: two cards then each said which model
@@ -2318,6 +1728,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         };
 
         let mut model_rows = Vec::new();
+        let chosen_for = |id: &str, default: &str, else_say: &'static str| if id == default { "Chosen for you." } else { else_say };
 
         // Compact live-models status, Show more / Show latest toggle & Refresh row
         let mut status_actions = row().gap(6.0).center_y().flex_wrap();
@@ -2357,7 +1768,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                 },
             ));
         }
-        model_rows.push(
+        parts.status = Some(
             row()
                 .key("ai-models-status")
                 .w_full()
@@ -2385,7 +1796,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             k,
             "ai-triage-model",
             "Model for sorting",
-            Some(if sorts_only { crate::words::OPENCODE_SORTS_ONLY } else { "Sorts new mail and writes the one-line summaries." }),
+            Some(if sorts_only { crate::words::OPENCODE_SORTS_ONLY } else { chosen_for(&triage_seed, provider.default_triage_model(), "Sorts mail and writes the short summaries.") }),
             ai_popup_entries_button::<S>(
                 k,
                 "ai-triage-model-menu",
@@ -2517,7 +1928,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             k,
             "ai-chat-model",
             "Model for questions and drafts",
-            Some(if free_only { crate::words::OPENCODE_FREE_ONLY } else if by_opencode && cfg.chat_model.is_empty() && !writers.is_empty() { crate::words::OPENCODE_PICK_WRITER } else { "Answers what you ask, sums up long conversations and drafts replies." }),
+            Some(if free_only { crate::words::OPENCODE_FREE_ONLY } else if by_opencode && cfg.chat_model.is_empty() && !writers.is_empty() { crate::words::OPENCODE_PICK_WRITER } else { chosen_for(&chat_seed, provider.default_chat_model(), "Answers what you ask, sums up and drafts.") }),
             ai_popup_entries_button::<S>(
                 k,
                 "ai-chat-model-menu",
@@ -2660,85 +2071,8 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             );
         }
 
-        out = out.child(group_card(k, "ai-models-grp", Some("ai-models"), Some("Models"), model_rows));
+        parts.models = model_rows;
     }
-
-    // ── Card 3: Triage & Reading Toggles ─────────────────────────────────────────────────────
-    let read_mode_labels: Vec<&str> = ThreadReadMode::ALL.iter().map(|m| m.name()).collect();
-    let read_mode_sel = ThreadReadMode::ALL.iter().position(|&m| m == prefs.thread_read_mode);
-    let read_mode_seg = theme::Segmented::new(&read_mode_labels, read_mode_sel)
-        .label("Default email view")
-        .width(Some(seg_w_for(&read_mode_labels, content_w)))
-        .on_pick(|s: &mut S, idx: usize, tx: &mut Tx| {
-            if let Some(&mode) = ThreadReadMode::ALL.get(idx) {
-                s.send(Event::SetThreadReadMode(mode), tx);
-            }
-        })
-        .build(k);
-
-    let auto_triage_desc = if cfg.auto_triage {
-        "On: new mail, and mail not sorted yet, goes to your AI provider in the background."
-    } else {
-        concat!("Off: emails are sorted on ", mac!(), ". They only go to your AI provider when you ask, such as with Sort again, Ask or a draft.")
-    };
-
-    let triage_rows = vec![
-        card_row(
-            k,
-            "ai-auto-triage",
-            "Sort new mail with AI",
-            Some(auto_triage_desc),
-            toggle_switch::<S>(k, "ai-auto-triage", "Sort new mail with AI", cfg.auto_triage, |s, v, tx| {
-                s.ai_ask(
-                    AiReq::ConfigSet(AiConfigPatch {
-                        auto_triage: Some(v),
-                        ..AiConfigPatch::default()
-                    }),
-                    tx,
-                );
-            }),
-            false,
-        ),
-        card_row(
-            k,
-            "ai-row-summaries",
-            "Row summaries",
-            Some("Shows one line from the AI in place of the subject."),
-            toggle_switch::<S>(k, "ai-row-summaries", "Row summaries", prefs.ai_row_summaries, |s, v, tx| {
-                s.send(Event::SetAiRowSummaries(v), tx);
-            }),
-            false,
-        ),
-        card_row(
-            k,
-            "ai-row-actions",
-            "Row action buttons",
-            Some("Puts what a mail asks for on its row, such as Reply or Pay."),
-            toggle_switch::<S>(k, "ai-row-actions", "Row action buttons", prefs.ai_row_actions, |s, v, tx| {
-                s.send(Event::SetAiRowActions(v), tx);
-            }),
-            false,
-        ),
-        card_row(
-            k,
-            "ai-home-sorting",
-            "Inbox tabs",
-            Some("Sorts the inbox into Needs you, Updates, New people, Waiting on and Sign-ins."),
-            toggle_switch::<S>(k, "ai-home-sorting", "Inbox tabs", prefs.ai_home_sorting, |s, v, tx| {
-                s.send(Event::SetAiHomeSorting(v), tx);
-            }),
-            false,
-        ),
-        card_row(
-            k,
-            "ai-read-mode",
-            "Default email view",
-            Some("Smart opens dense or structured emails in Summary and short notes in Full."),
-            read_mode_seg,
-            seg_stack(&read_mode_labels, content_w),
-        ),
-    ];
-    out = out.child(group_card(k, "ai-triage-grp", None, Some("Sorting and reading"), triage_rows));
 
     // ── Card 4: Inbox Triage Coverage & Actions ──────────────────────────────────────────────
     let status = mail.ai.status.as_ref();
@@ -2775,11 +2109,6 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         .map(|p| p.in_flight_total)
         .or_else(|| status.map(|s| s.in_flight_total))
         .unwrap_or(0);
-    let active_mode = mail
-        .ai
-        .retriage_in_flight
-        .or_else(|| progress.and_then(|p| p.in_flight_mode))
-        .or_else(|| status.and_then(|s| s.in_flight_mode));
     let triage_running = mail.ai.is_triage_running();
     let paused = progress.is_some_and(|p| p.paused) || status.is_some_and(|s| s.paused);
     let pause_reason = progress
@@ -2793,284 +2122,91 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
         .or_else(|| status.and_then(|s| s.last_run_summary.as_deref()))
         .filter(|s| !s.trim().is_empty());
 
-    let coverage_headline = if triage_running {
-        match active_mode {
-            Some(TriageRunMode::RetriageAll) if in_flight_total > 0 => {
-                format!("Sorting everything again… {} / {}", format_tokens(in_flight_done), format_tokens(in_flight_total))
-            }
-            Some(TriageRunMode::RetriageAll) => "Sorting everything again…".to_owned(),
-            _ if in_flight_total > 0 => {
-                format!("Catching up… {} / {}", format_tokens(in_flight_done), format_tokens(in_flight_total))
-            }
-            _ if pending_count > 0 => format!("Catching up… {} left", format_tokens(pending_count)),
-            _ => "Catching up…".to_owned(),
+    let done = if triage_running {
+        match (in_flight_total, pending_count) {
+            (0, 0) => "Sorting…".to_owned(),
+            (0, left) => format!("Sorting… {} left.", format_tokens(left)),
+            (all, _) => format!("Sorting… {} of {}.", format_tokens(in_flight_done), format_tokens(all)),
         }
+    } else if total_count > 0 && failed_count > 0 {
+        format!("{} of {} sorted, {} failed. What you moved yourself stays.", format_tokens(triaged_count), format_tokens(total_count), format_tokens(failed_count))
     } else if total_count > 0 {
-        if untriaged_count == 0 && failed_count == 0 {
-            format!("{} of {} sorted", format_tokens(triaged_count), format_tokens(total_count))
-        } else if failed_count > 0 {
-            format!(
-                "{} sorted · {} not yet · {} failed",
-                format_tokens(triaged_count),
-                format_tokens(untriaged_count),
-                format_tokens(failed_count)
-            )
-        } else {
-            format!("{} sorted · {} not yet", format_tokens(triaged_count), format_tokens(untriaged_count))
-        }
-    } else if triaged_count > 0 {
-        format!("{} sorted", format_tokens(triaged_count))
+        format!("{} of {} sorted. What you moved yourself stays.", format_tokens(triaged_count), format_tokens(total_count))
     } else {
-        "Nothing counted yet".to_owned()
+        "What you moved yourself stays.".to_owned()
     };
+    let stopped = paused.then_some(pause_reason).flatten().filter(|r| *r != "off");
+    let last = stopped.map(|r| match r {
+        "budget" => "Stopped: it did as much as it may in a day.",
+        "auth" => "Stopped: the AI's key isn't accepted.",
+        "offline" => "Stopped while there is no connection.",
+        "timeout" => "Stopped: the AI took too long to answer.",
+        _ => "Stopped.",
+    }).or(if triage_running { None } else { last_summary }).map(str::to_owned);
+    let bar_w = (content_w - 36.0).max(120.0);
+    let part = if in_flight_total > 0 { (in_flight_done as f32 / in_flight_total as f32).clamp(0.0, 1.0) } else { 0.0 };
 
-    let coverage_subline: Option<(String, bool)> = if paused {
-        let why = match pause_reason {
-            Some("budget") => "Paused — daily token cap reached",
-            Some("auth") => "Paused — check API key",
-            Some("offline") => "Paused — offline",
-            Some("timeout") => "Paused — the AI took too long to answer",
-            Some("off") => "The AI doesn't sort by itself",
-            _ => "Paused",
-        };
-        Some((why.to_owned(), !matches!(pause_reason, Some("off"))))
-    } else if !triage_running {
-        last_summary.map(|s| (s.to_owned(), false))
-    } else {
-        None
-    };
-
-    let cov_frac = if triage_running && in_flight_total > 0 {
-        (in_flight_done as f32 / in_flight_total as f32).clamp(0.0, 1.0)
-    } else if total_count > 0 {
-        (triaged_count as f32 / total_count as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let bar_w = (content_w - 34.0).max(120.0);
-
-    let mut headline_el = text(coverage_headline)
-        .key("ai-triage-headline")
-        .role("status")
-        .font(ty::META)
-        .color(if triage_running { i.accent } else { i.text });
-    if triage_running {
-        headline_el = headline_el.label(if matches!(active_mode, Some(TriageRunMode::RetriageAll)) {
-            "Sorting everything again…"
-        } else {
-            "Catching up…"
+    // One button, for as far back as "How far back" beside it says.
+    let waiting = untriaged_count.saturating_add(failed_count);
+    let again = ai_button::<S>(k, "ai-catchup-btn", if triage_running { "Sorting…" } else { "Sort…" }, false, false, triage_running, move |_s: &mut S, tx: &mut Tx| {
+        let rest = if waiting > 0 { format!("Only what isn't sorted yet ({})", format_tokens(waiting)) } else { "Only what isn't sorted yet".to_owned() };
+        let menu = PopupMenu::new().item(PopupItem::new("rest", rest)).item(PopupItem::new("all", "All of it again"));
+        tx.popup_menu(menu, "ai-catchup-btn", move |s: &mut S, picked, tx| match picked {
+            Some("rest") => s.send(Event::RunTriageInbox(TriageRunMode::CatchUp), tx),
+            Some("all") => s.send(Event::RunTriageInbox(TriageRunMode::RetriageAll), tx),
+            _ => {}
         });
-    }
-
-    let mut coverage_row = col()
-        .key("ai-triage-coverage")
-        .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .justify_between()
-                .flex_wrap()
-                .child(text("Sorted so far").font(ty::CONTROL).color(i.text))
-                .child(headline_el),
-        )
-        .child(
-            el()
-                .key("ai-coverage-track")
-                .w(bar_w)
-                .h(5.0)
-                .radius(2.5)
-                .fill(i.well)
-                .child(
-                    el()
-                        .key("ai-coverage-fill")
-                        .w((bar_w * cov_frac).round().max(if cov_frac > 0.0 { 4.0 } else { 0.0 }))
-                        .h(5.0)
-                        .radius(2.5)
-                        .fill(if paused && pause_reason != Some("off") { i.muted } else { i.accent }),
-                )
-                .a11y_hidden(),
-        );
-    if let Some((line, warn)) = coverage_subline {
-        coverage_row = coverage_row.child(
-            text(line)
-                .key("ai-triage-subline")
-                .role(if warn { "alert" } else { "status" })
-                .font(ty::META)
-                .color(if warn { k.c.danger.fg } else { i.muted })
-                .wrap(),
-        );
-    }
-
-    let scope = cfg.catchup_scope;
-    let scope_counts = status.map(|st| st.scope_counts).unwrap_or_default();
-    let scope_total = scope_counts.total_for(scope);
-    let scope_untriaged = scope_counts.untriaged_for(scope);
-    let effective_total = if scope_total > 0 { scope_total } else { total_count };
-    let effective_untriaged = if scope_total > 0 { scope_untriaged } else { untriaged_count };
-
-    let mut scope_pills = row()
-        .key("ai-catchup-scope-choices")
-        .role("radiogroup")
-        .label("Catch-up scope")
-        .w_full()
-        .gap(6.0)
-        .flex_wrap();
-    for (idx, opt) in TriageCatchupScope::ALL.into_iter().enumerate() {
-        let on = opt == scope;
-        let opt_label = opt.label();
-        let chip = row()
-            .key(format!("ai-scope-{}", idx))
-            .role("radio")
-            .label(opt_label.to_owned())
-            .checked(on)
-            .position_in_set(idx + 1, TriageCatchupScope::ALL.len())
-            .h(28.0)
-            .px(10.0)
-            .center()
-            .radius(7.0)
-            .focusable(true)
-            .focus_selected(on)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
+    });
+    parts.again = Some(
+        col()
+            .key("ai-catchup")
+            .w_full()
+            .px(18.0)
+            .py(10.0)
+            .gap(8.0)
             .child(
-                text(opt_label)
-                    .font(if on { ty::UI_MEDIUM } else { ty::UI })
-                    .color(if on { i.text } else { i.muted })
-                    .a11y_hidden(),
+                row()
+                    .w_full()
+                    .gap(16.0)
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(text("Sort older mail again").font(ty::CONTROL).color(if is_marked("ai-catchup") { i.accent } else { i.text }))
+                            .child(text(done).key("ai-triage-headline").role("status").font(ty::META).color(i.muted).wrap().w_full())
+                            .children(last.map(|l| text(l).key("ai-triage-subline").role(if stopped.is_some() { "alert" } else { "status" }).font(ty::META).color(if stopped.is_some() { k.c.danger.fg } else { i.muted }).wrap().w_full())),
+                    )
+                    .child(again),
             )
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                s.ai_ask(
-                    AiReq::ConfigSet(AiConfigPatch {
-                        catchup_scope: Some(opt),
-                        ..AiConfigPatch::default()
-                    }),
-                    tx,
-                );
-            });
-        let chip = if on {
-            k.interactive_with(chip.fill(i.chosen).border(1.0, i.chosen_edge), rune::Color::TRANSPARENT, i.pressed)
-        } else {
-            k.interactive(chip.fill(i.page).border(1.0, i.rule).hover(i.hover))
-        };
-        scope_pills = scope_pills.child(chip);
-    }
-    let scope_preview = format!(
-        "{}: {} conversations, {} not sorted yet",
-        scope.label(),
-        format_tokens(effective_total),
-        format_tokens(effective_untriaged),
-    );
-    let scope_row = col()
-        .key("ai-catchup-scope")
-        .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(8.0)
-        .child(
-            col()
-                .w_full()
-                .gap(2.0)
-                .child(text("Catch-up scope").font(ty::CONTROL).color(i.text))
-                .child(
-                    text("Choose how much of your inbox Aplos covers when catching up or sorting again.")
-                        .font(ty::META)
-                        .color(i.muted)
-                        .wrap(),
-                ),
-        )
-        .child(scope_pills)
-        .child(
-            text(scope_preview)
-                .key("ai-scope-preview")
-                .font(ty::META)
-                .color(i.muted)
-                .wrap(),
-        );
-
-    let catchup_needed = effective_untriaged.saturating_add(failed_count);
-    let catchup_caught_up = effective_total > 0 && catchup_needed == 0;
-    let catchup_label = if triage_running && active_mode != Some(TriageRunMode::RetriageAll) {
-        "Catching up…".to_owned()
-    } else if catchup_caught_up {
-        "All caught up".to_owned()
-    } else if catchup_needed > 0 {
-        format!("Sort the rest ({})", format_tokens(catchup_needed))
-    } else {
-        "Sort the rest".to_owned()
-    };
-    let catchup_row = card_row(
-        k,
-        "ai-catchup",
-        "Sort the rest",
-        Some("Sorts only what isn't sorted yet, in the place chosen above."),
-        ai_button::<S>(
-            k,
-            "ai-catchup-btn",
-            &catchup_label,
-            true,
-            false,
-            triage_running || catchup_caught_up,
-            |s, tx| {
-                s.send(Event::RunTriageInbox(TriageRunMode::CatchUp), tx);
-            },
-        ),
-        true,
-    );
-
-    let retriage_label = if triage_running && active_mode == Some(TriageRunMode::RetriageAll) {
-        "Sorting again…".to_owned()
-    } else if effective_total > 0 {
-        format!("Sort all again ({})", format_tokens(effective_total))
-    } else {
-        "Sort all again".to_owned()
-    };
-    let retriage_desc = if effective_total > 0 {
-        format!(
-            "Sorts all {} conversations in the place chosen above again. What you moved yourself stays.",
-            format_tokens(effective_total)
-        )
-    } else {
-        "Sorts everything in the place chosen above again. What you moved yourself stays.".to_owned()
-    };
-    let retriage_row = card_row(
-        k,
-        "ai-retriage",
-        "Sort all again",
-        Some(&retriage_desc),
-        ai_button::<S>(
-            k,
-            "ai-retriage-btn",
-            &retriage_label,
-            false,
-            false,
-            triage_running,
-            |s, tx| {
-                s.send(Event::RunTriageInbox(TriageRunMode::RetriageAll), tx);
-            },
-        ),
-        true,
+            .children(triage_running.then(|| meter(k, "ai-coverage", bar_w, part, false))),
     );
 
     // ── Daily Token Budget Row ───────────────────────────────────────────────────────────────
     let used = mail.ai.status.as_ref().map_or(cfg.daily_tokens_used, |st| st.daily_tokens_used);
     let cap = mail.ai.status.as_ref().map_or(cfg.daily_token_cap, |st| st.daily_token_cap).max(1);
     let frac = (used as f32 / cap as f32).clamp(0.0, 1.0);
-    let cap_choices: [u64; 4] = [50_000, 150_000, 300_000, 500_000];
-    let cap_items: Vec<(String, String, bool)> = cap_choices
-        .iter()
-        .map(|&v| (v.to_string(), format!("{} tokens", format_tokens(v)), v == cap))
-        .collect();
+    let cap_choices: [(u64, &str); 4] = [(50_000, "A little"), (150_000, "A normal amount"), (300_000, "A lot"), (500_000, "The most")];
+    let mut cap_items: Vec<(String, String, bool)> = cap_choices.iter().map(|&(v, name)| (v.to_string(), name.to_owned(), v == cap)).collect();
+    // A limit set another way (an agent's, an earlier version's) stays until another is chosen.
+    if !cap_items.iter().any(|c| c.2) {
+        cap_items.insert(0, (cap.to_string(), "As it is now".to_owned(), true));
+    }
+    let cap_shown = cap_items.iter().find(|c| c.2).map(|c| c.1.clone()).unwrap_or_default();
+    let used_words = match (used, (frac * 100.0).floor() as u32) {
+        (0, _) => "Nothing used today.".to_owned(),
+        (_, 0) => "Under 1% used today.".to_owned(),
+        (_, 100..) => "All of today's is used.".to_owned(),
+        (_, n) => format!("{n}% used today."),
+    };
     let cap_menu = ai_popup_button::<S>(
         k,
         "ai-token-cap-menu",
-        "Daily token limit",
-        format!("{} tokens", format_tokens(cap)),
+        "How much the AI may do in a day",
+        cap_shown,
         cap_items,
         |s, picked, tx| {
             if let Ok(v) = picked.parse::<u64>() {
@@ -3084,59 +2220,33 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
             }
         },
     );
-    let usage_meter = col()
-        .key("ai-usage-meter")
-        .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .justify_between()
-                .flex_wrap()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(160.0)
-                        .gap(2.0)
-                        .child(text("Daily token budget").font(ty::CONTROL).color(i.text))
-                        .child(
-                            text(format!("{} / {} tokens used today", format_tokens(used), format_tokens(cap)))
-                                .font(ty::META)
-                                .color(i.muted),
-                        ),
-                )
-                .child(cap_menu),
-        )
-        .child(
-            el()
-                .key("ai-usage-track")
-                .w(bar_w)
-                .h(5.0)
-                .radius(2.5)
-                .fill(i.well)
-                .child(
-                    el()
-                        .key("ai-usage-fill")
-                        .w((bar_w * frac).round().max(if used > 0 { 4.0 } else { 0.0 }))
-                        .h(5.0)
-                        .radius(2.5)
-                        .fill(if frac >= 0.95 { k.c.danger.fg } else { i.accent }),
-                )
-                .a11y_hidden(),
-        );
-
-    out = out.child(group_card(
-        k,
-        "ai-usage-grp",
-        None,
-        Some("How far it is, and what it used"),
-        vec![coverage_row, scope_row, catchup_row, retriage_row, usage_meter],
-    ));
+    parts.limit = Some(
+        col()
+            .key("ai-usage-meter")
+            .w_full()
+            .px(18.0)
+            .py(12.0)
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .center_y()
+                    .justify_between()
+                    .flex_wrap()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(160.0)
+                            .gap(1.0)
+                            .child(text("How much the AI may do in a day").font(ty::CONTROL).color(if is_marked("ai-usage-meter") { i.accent } else { i.text }))
+                            .child(text(used_words).key("ai-usage-words").font(ty::META).color(i.muted)),
+                    )
+                    .child(cap_menu),
+            )
+            .child(meter(k, "ai-usage", bar_w, frac, frac >= 0.95)),
+    );
 
     // ── Card 5: Per-Account AI Toggle ────────────────────────────────────────────────────────
     if !mail.directory().accounts.is_empty() {
@@ -3181,6 +2291,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                         s.ai_ask(
                             AiReq::ConfigSet(AiConfigPatch {
                                 set_account_enabled: Some((acct_for_toggle.clone(), next_enabled)),
+                                from_now: next_enabled && provider == AiProviderId::OpenCode,
                                 ..AiConfigPatch::default()
                             }),
                             tx,
@@ -3197,13 +2308,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                 false,
             ));
         }
-        out = out.child(group_card(
-            k,
-            "ai-accounts-grp",
-            Some("ai-accounts"),
-            Some("Accounts"),
-            acct_rows,
-        ));
+        parts.accounts = acct_rows;
     }
 
     // ── Card 6: Personal Context ("About me & sorting rules") ───────────────────────────────
@@ -3223,7 +2328,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                 i.faint,
             )
             .caret(i.text, k.selection())
-            .label("About me and sorting rules")
+            .label("What the AI knows about you")
             .on_edit(|s: &mut S| s.ai_personal_context_edit())
             .on_submit(|s: &mut S, _tx: &mut Tx| {
                 s.ai_personal_context_edit().insert("\n");
@@ -3243,11 +2348,11 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                     );
                     return true;
                 }
-                if ev.key == rune::Key::Escape {
+                if ev.key == rune::Key::Escape && s.ai_personal_context_edit().text != saved_ctx_esc {
                     *s.ai_personal_context_edit() = TextEdit::new(&saved_ctx_esc);
                     return true;
                 }
-                false
+                field_escape(s, ev, tx)
             });
         let ctx_well = theme::craft::well(
             col()
@@ -3270,9 +2375,8 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                 col()
                     .w_full()
                     .gap(2.0)
-                    .child(text("About me & sorting rules").font(ty::CONTROL).color(i.text))
                     .child(
-                        text("Tell Aplos who you are, which senders matter most, and how you want mail prioritized or filed.")
+                        text("Say who you are, which senders matter most, and how you like your mail sorted. The AI reads this with your mail.")
                             .font(ty::META)
                             .color(i.muted)
                             .wrap(),
@@ -3295,7 +2399,7 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                     .child(ai_button::<S>(
                         k,
                         "ai-personal-context-save",
-                        if saving_config { "Saving…" } else { "Save context" },
+                        if saving_config { "Saving…" } else { "Save" },
                         true,
                         false,
                         saving_config || unchanged,
@@ -3311,136 +2415,60 @@ fn ai_section<S: AiSettingsHost>(k: &Kit, mail: &Mail, content_w: f32) -> El {
                         },
                     )),
             );
-        out = out.child(group_card(
-            k,
-            "ai-context-grp",
-            Some("ai-personal-context-heading"),
-            Some("About me & sorting rules"),
-            vec![context_row],
-        ));
+        parts.context = Some(context_row);
     }
 
-    // ── Card 7: Learned Rules ────────────────────────────────────────────────────────────────
-    {
-        let mut rule_rows = Vec::new();
-        if mail.ai.rules.is_empty() {
-            let empty_msg = if mail.ai.rules_loading {
-                "Loading sender rules…"
-            } else {
-                "No rules yet. Move an email, then press “Always put …’s mail in …” in the notice."
-            };
-            rule_rows.push(
-                row()
-                    .key("ai-rules-empty")
-                    .w_full()
-                    .px(16.0)
-                    .py(14.0)
-                    .child(text(empty_msg).font(ty::META).color(i.muted).wrap().w_full()),
-            );
-        } else {
-            for (idx, rule) in mail.ai.rules.iter().enumerate() {
-                let dest = match (rule.bucket, rule.section) {
-                    (SidebarBucket::Home, Some(sec)) => format!("Home · {}", sec.label()),
-                    (SidebarBucket::Home, None) => "Home".to_owned(),
-                    (bucket, _) => bucket.label().to_owned(),
-                };
-                let is_user = rule.source.eq_ignore_ascii_case("user");
-                let badge_text = if is_user { "You" } else { "Learned" };
-                let badge = row()
-                    .key(format!("ai-rule-badge-{idx}"))
-                    .h(20.0)
-                    .px(7.0)
-                    .center()
-                    .radius(5.0)
-                    .fill(if is_user { i.chosen } else { i.chip })
-                    .border(1.0, if is_user { i.chosen_edge } else { i.rule })
-                    .child(
-                        text(badge_text)
-                            .font(ty::META)
-                            .color(if is_user { i.text } else { i.muted })
-                            .a11y_hidden(),
-                    );
-                let acct = rule.account.clone();
-                let sender = rule.sender.clone();
-                let shape = rule.shape.clone();
-                let sub = if !rule.shape.is_empty() && rule.shape != "*" && !rule.shape.eq_ignore_ascii_case("any") {
-                    format!("{dest} · {}", rule.shape)
-                } else {
-                    dest
-                };
-                let del_btn = ai_button::<S>(
-                    k,
-                    &format!("ai-rule-del-{idx}"),
-                    "Remove",
-                    false,
-                    true,
-                    false,
-                    move |s, tx| {
-                        s.ai_ask(
-                            AiReq::DeleteRule {
-                                account: acct.clone(),
-                                sender: sender.clone(),
-                                shape: shape.clone(),
-                            },
-                            tx,
-                        );
-                    },
+    for (idx, rule) in mail.ai.rules.iter().enumerate() {
+        let dest = match (rule.bucket, rule.section) {
+            (SidebarBucket::Home, Some(sec)) => sec.label().to_owned(),
+            (SidebarBucket::Home, None) => "the inbox".to_owned(),
+            (bucket, _) => bucket.label().to_owned(),
+        };
+        let some = !rule.shape.is_empty() && rule.shape != "*" && !rule.shape.eq_ignore_ascii_case("any");
+        let what = if some { format!("{} (“{}”)", rule.sender, rule.shape) } else { rule.sender.clone() };
+        let why = if rule.source.eq_ignore_ascii_case("user") { "You said so." } else { "Learned from what you do." };
+        let (acct, sender, shape) = (rule.account.clone(), rule.sender.clone(), rule.shape.clone());
+        let remove = ai_button::<S>(k, &format!("ai-rule-del-{idx}"), "Remove", false, false, false, move |s, tx| {
+            s.ai_ask(AiReq::DeleteRule { account: acct.clone(), sender: sender.clone(), shape: shape.clone() }, tx);
+        })
+        .label(format!("Remove rule for {}", rule.sender));
+        parts.learned.push(
+            row()
+                .key(format!("ai-rule-{idx}"))
+                .role("listitem")
+                .w_full()
+                .min_h(48.0)
+                .pl(12.0)
+                .py(4.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(text(format!("Mail from {what} always goes to {dest}")).font(ty::UI).color(i.text).wrap().w_full())
+                        .child(text(why).font(ty::META).color(i.muted)),
                 )
-                .label(format!("Remove rule for {}", rule.sender));
-                rule_rows.push(
-                    row()
-                        .key(format!("ai-rule-{idx}"))
-                        .w_full()
-                        .min_h(48.0)
-                        .px(16.0)
-                        .py(10.0)
-                        .gap(12.0)
-                        .center_y()
-                        .justify_between()
-                        .flex_wrap()
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(140.0)
-                                .gap(2.0)
-                                .child(
-                                    text(rule.sender.clone())
-                                        .font(ty::CONTROL)
-                                        .color(i.text)
-                                        .truncate()
-                                        .w_full()
-                                        .min_w(0.0),
-                                )
-                                .child(
-                                    text(sub)
-                                        .font(ty::META)
-                                        .color(i.muted)
-                                        .truncate()
-                                        .w_full()
-                                        .min_w(0.0),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .gap(8.0)
-                                .center_y()
-                                .child(badge)
-                                .child(del_btn),
-                        ),
-                );
-            }
-        }
-        out = out.child(group_card(
-            k,
-            "ai-rules-grp",
-            Some("ai-learned-rules"),
-            Some("Learned rules"),
-            rule_rows,
-        ));
+                .child(remove),
+        );
     }
 
-    out
+    parts
+}
+
+/// A thin bar, filled as far as `part` (0 to 1).
+fn meter(k: &Kit, key: &str, w: f32, part: f32, full: bool) -> El {
+    let i = theme::ink(k.dark);
+    el()
+        .key(format!("{key}-track"))
+        .w(w)
+        .h(5.0)
+        .radius(2.5)
+        .fill(i.well)
+        .child(el().key(format!("{key}-fill")).w((w * part).round().max(if part > 0.0 { 4.0 } else { 0.0 })).h(5.0).radius(2.5).fill(if full { k.c.danger.fg } else { i.accent }))
+        .a11y_hidden()
 }
 
 /// A sender whose mail the person keeps unfolded, with Fold again.
@@ -3465,102 +2493,6 @@ fn unfolded_row<S: Host>(k: &Kit, id: &str, name: &str) -> El {
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::FoldAgain(again.clone()), tx)),
     );
     card_row(k, &format!("unfolded-{id}"), name, None, button, false)
-}
-
-fn inbox_section<S: Host>(k: &Kit, mail: &Mail, content_w: f32) -> El {
-    let settings = mail.settings();
-    let mut fold_rows = vec![card_row(
-        k,
-        "fold-senders",
-        "One row per sender",
-        Some("In Updates, Newsletters and Other. Starred mail, sign-in codes and mail from people keep their own rows."),
-        toggle_switch::<S>(k, "fold-senders", "One row per sender", settings.fold_senders, |s, v, tx| s.send(Event::FoldSenders(v), tx)),
-        false,
-    )];
-    if settings.fold_senders {
-        fold_rows.extend(settings.never_fold.iter().map(|(id, who)| unfolded_row::<S>(k, id, &who.name)));
-    }
-    let org_rows = vec![
-        card_row(
-            k,
-            "bundles",
-            "Bundles",
-            Some("Shows the inbox as one list, with newsletters, receipts and updates in bundles. Its tabs go away."),
-            toggle_switch::<S>(k, "bundles", "Bundles", mail.bundles(), |s, v, tx| s.send(Event::SetBundles(v), tx)),
-            false,
-        ),
-        card_row(
-            k,
-            "morning-brief",
-            crate::words::MORNING_BRIEF,
-            Some("In the morning, until noon, a short summary of unread mail stands at the top of your inbox."),
-            toggle_switch::<S>(k, "morning-brief", crate::words::MORNING_BRIEF, settings.morning_brief, |s, v, tx| {
-                s.send(Event::SetMorningBrief(v), tx)
-            }),
-            false,
-        ),
-    ];
-
-    let codes_rows = vec![
-        card_row(
-            k,
-            "codes-done",
-            "Done after copying a code",
-            Some("Marks a sign-in email done once you've copied its code."),
-            toggle_switch::<S>(k, "codes-done", "Done after copying a code", crate::mail::smart::done_after_copy(), |s, v, tx| {
-                s.send(Event::Glance(crate::mail::smart::Act::DoneAfterCopy(v)), tx)
-            }),
-            false,
-        ),
-        card_row(
-            k,
-            "auto-archive-signin",
-            "Expired sign-in codes & links",
-            Some("Marks sign-in codes and links done once they've expired."),
-            segments_w::<S, bool>(
-                k,
-                "Expired sign-in codes & links",
-                &[true, false],
-                settings.auto_archive_signin_codes,
-                |b| if b { "Mark done" } else { "Keep" },
-                Event::SetAutoArchiveSignin,
-                content_w,
-            ),
-            stack_for(&[true, false], |b| if b { "Mark done" } else { "Keep" }, content_w),
-        ),
-    ];
-
-    col()
-        .key("settings-inbox")
-        .w_full()
-        .gap(20.0)
-        .child(group_card(k, "inbox-org", Some("inbox-heading"), Some("Organization"), org_rows))
-        .child(group_card(k, "inbox-fold", None, Some("Low-priority mail"), fold_rows))
-        .child(group_card(k, "inbox-codes", None, Some("Sign-in codes & links"), codes_rows))
-}
-
-fn snippets_section<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compose::Composer) -> El {
-    let i = theme::ink(k.dark);
-    col()
-        .key("settings-snippets")
-        .w_full()
-        .gap(12.0)
-        .child(
-            text("Type ; followed by a snippet name while composing to insert saved text.")
-                .font(ty::UI)
-                .color(i.muted)
-                .wrap()
-                .w_full(),
-        )
-        .child(card_box(k, "snippets-group", None, crate::parts::snippets::section::<S>(k, mail, composer)))
-}
-
-fn rules_section<S: Host>(k: &Kit, mail: &Mail) -> El {
-    col()
-        .key("settings-rules")
-        .w_full()
-        .gap(20.0)
-        .child(card_box(k, "rules-group", None, crate::parts::rules::section::<S>(k, mail)))
 }
 
 fn keyboard_section<S: Host>(k: &Kit, content_w: f32) -> El {
@@ -3648,486 +2580,8 @@ fn keyboard_section<S: Host>(k: &Kit, content_w: f32) -> El {
     out
 }
 
-fn privacy_section<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compose::Composer) -> El {
-    let i = theme::ink(k.dark);
-    let s = mail.settings();
-    let auto = mail.auto_images();
-
-    // Remote images card
-    let mut img_rows = Vec::new();
-    img_rows.push(card_row(
-        k,
-        "auto-images",
-        "Load images automatically",
-        Some("Known tracking pixels, spam, and suspicious senders always stay blocked."),
-        toggle_switch::<S>(k, "auto-images", "Load images", auto, |s, v, tx| s.send(Event::SetAutoImages(v), tx)),
-        false,
-    ));
-    if let Some(list) = composer.outbox.image_senders.as_ref()
-        && (!auto || !list.is_empty())
-    {
-        if list.is_empty() {
-            img_rows.push(
-                row()
-                    .key("images-exceptions")
-                    .w_full()
-                    .min_h(46.0)
-                    .px(16.0)
-                    .gap(16.0)
-                    .center_y()
-                    .justify_between()
-                    .child(text("Always show images from").font(ty::CONTROL).color(i.text))
-                    .child(text("No one yet").font(ty::UI).color(i.muted)),
-            );
-        } else {
-            let mut trusted_list = col()
-                .key("images-exceptions")
-                .w_full()
-                .py(6.0)
-                .child(
-                    row()
-                        .w_full()
-                        .px(16.0)
-                        .pt(6.0)
-                        .pb(4.0)
-                        .child(text("Always show images from").font(ty::META).color(i.muted)),
-                );
-            let mut list_el = col().key("images-list").w_full().role("list");
-            for entry in list {
-                let sender = entry.sender.clone();
-                let shown = match sender.strip_prefix('@') {
-                    Some(domain) => format!("Anyone at {domain}"),
-                    None => sender.clone(),
-                };
-                let a = sender.clone();
-                let remove = row()
-                    .key(format!("trusted-{sender}-remove"))
-                    .role("button")
-                    .label(format!("Stop always showing images from {shown}"))
-                    .h(28.0)
-                    .px(10.0)
-                    .center()
-                    .radius(7.0)
-                    .focusable(true)
-                    .focus_ring(2.0, 1.0, i.accent)
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(text("Remove").font(ty::UI).color(i.muted).group_color(i.text).a11y_hidden())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::TrustSender(a.clone(), false), tx));
-                list_el = list_el.child(
-                    row()
-                        .key(format!("trusted-{sender}"))
-                        .role("listitem")
-                        .label(shown.clone())
-                        .w_full()
-                        .h(36.0)
-                        .px(16.0)
-                        .gap(12.0)
-                        .center_y()
-                        .justify_between()
-                        .child(text(shown).font(ty::CONTROL).color(i.text).truncate().shrink().a11y_hidden())
-                        .child(k.interactive(remove)),
-                );
-            }
-            trusted_list = trusted_list.child(list_el);
-            img_rows.push(trusted_list);
-        }
-    }
-
-    // Sender pictures card
-    use crate::mail::faces::ContactsAccess as A;
-    let access = match crate::mail::faces::contacts_access() {
-        A::Denied | A::Restricted if s.contact_pictures => {
-            "macOS doesn't allow reading Contacts. Enable it in System Settings › Privacy & Security › Contacts."
-        }
-        A::NotAsked if s.contact_pictures => "macOS will ask for permission once.",
-        _ => concat!("Use pictures you've set for people in Contacts, read only on ", mac!(), "."),
-    };
-    let contacts = card_row(
-        k,
-        "contact-pictures",
-        "From Contacts",
-        Some(access),
-        toggle_switch::<S>(k, "contact-pictures", "From Contacts", s.contact_pictures, |s, v, tx| {
-            s.send(Event::SetContactPictures(v), tx)
-        }),
-        false,
-    );
-    // Only a Mac has Contacts to read them from.
-    let mut pic_rows: Vec<El> = HAS_CONTACTS.then_some(contacts).into_iter().collect();
-    pic_rows.push(
-        card_row(
-            k,
-            "gravatar",
-            "From Gravatar",
-            Some("Asks Gravatar for a sender's picture, which tells it whose mail you read. Company logos and initials ask nobody."),
-            toggle_switch::<S>(k, "gravatar", "From Gravatar", s.gravatar, |s, v, tx| s.send(Event::SetGravatar(v), tx)),
-            false,
-        ),
-    );
-
-    let mut out = col()
-        .key("images")
-        .w_full()
-        .gap(20.0)
-        .child(group_card(k, "privacy-images", Some("images-heading"), Some("Images"), img_rows))
-        .child(group_card(k, "pictures", Some("pictures-heading"), Some("Sender pictures"), pic_rows));
-    if let Some(blocked) = crate::parts::quiet::blocked::<S>(k, mail) {
-        out = out.child(card_box(k, "privacy-blocked", None, blocked));
-    }
-    out
-}
-
-fn advanced_section<S: Host>(
-    k: &Kit,
-    mail: &Mail,
-    accounts: &Accounts,
-    remote: &crate::remote::Remote,
-    agents: &crate::agents::Agents,
-    content_w: f32,
-) -> El {
-    let native = !cfg!(target_arch = "wasm32");
-    let mut out = col().key("advanced").w_full().gap(20.0);
-    if native && remote.available {
-        out = out.child(card_box(k, "advanced-agents", None, crate::parts::agents::section::<S>(k, mail, agents)));
-    }
-    if let Some(servers) = crate::parts::remote::row_in_settings::<S>(k, remote) {
-        out = out.child(card_box(
-            k,
-            "advanced-servers",
-            Some(("servers-heading", crate::parts::remote::page_name())),
-            servers,
-        ));
-    }
-    if let Some(clients) = accounts::clients_block::<S>(k, mail, accounts, (content_w - 140.0).max(200.0)) {
-        out = out.child(card_box(k, "advanced-clients", None, clients));
-    }
-    out
-}
-
-fn has_advanced<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, remote: &crate::remote::Remote) -> bool {
-    remote.available
-        || crate::parts::remote::row_in_settings::<S>(k, remote).is_some()
-        || accounts::clients_block::<S>(k, mail, accounts, 320.0).is_some()
-}
-
-// ---------------------------------------------------------------------------------------------
-// Search index & results
-
-struct SearchEntry {
-    title: &'static str,
-    subtitle: &'static str,
-    keywords: &'static str,
-    section: Section,
-    target_key: &'static str,
-}
-
 /// Whether there are Contacts to take senders' pictures from.
 const HAS_CONTACTS: bool = cfg!(target_os = "macos");
-
-/// Whether this computer has the setting: some are a Mac's alone.
-fn is_here(entry: &SearchEntry) -> bool {
-    entry.target_key != "mail-links" || cfg!(target_os = "macos")
-}
-
-const SEARCH_INDEX: &[SearchEntry] = &[
-    // General
-    SearchEntry { title: "Notifications", subtitle: "Desktop alerts for incoming mail", keywords: "notify alerts sound push banner", section: Section::General, target_key: "notify" },
-    SearchEntry { title: "Quiet hours", subtitle: "No alerts in the hours you choose, except sign-in codes", keywords: "quiet hours do not disturb dnd mute silence night sleep schedule notifications", section: Section::General, target_key: "quiet-hours" },
-    SearchEntry { title: crate::words::BADGE_LABEL, subtitle: "How many are unread, on the app's icon", keywords: "badge counter icon unread dock taskbar", section: Section::General, target_key: "badge" },
-    SearchEntry { title: "Open at login", subtitle: "Launch automatically on startup", keywords: "startup autostart boot login start with windows mac", section: Section::General, target_key: "login" },
-    SearchEntry { title: "Email links", subtitle: "Default app for mailto links", keywords: "default mail app mailto browser", section: Section::General, target_key: "mail-links" },
-    SearchEntry { title: "Software updates", subtitle: "Check for new versions", keywords: "version update upgrade restart", section: Section::General, target_key: "updates" },
-    SearchEntry { title: "Report an issue", subtitle: "Send feedback or report a bug", keywords: "help bug feedback support github", section: Section::General, target_key: "report-issue" },
-    // Appearance
-    SearchEntry { title: "Mode", subtitle: "System, Light, or Dark appearance", keywords: "dark light system appearance mode", section: Section::Appearance, target_key: "mode" },
-    SearchEntry { title: "Theme", subtitle: "Built-in and custom color themes", keywords: "color palette opencode soft avec t3code t3 code custom theme folder", section: Section::Appearance, target_key: "theme" },
-    SearchEntry { title: "Accent", subtitle: "Highlight color for unread and focus", keywords: "color colour blue indigo teal green amber rose violet", section: Section::Appearance, target_key: "accent" },
-    SearchEntry { title: "Text size", subtitle: "Scale text and controls across the app", keywords: "font size zoom scale smaller larger", section: Section::Appearance, target_key: "text-size" },
-    SearchEntry { title: "Sidebar", subtitle: "Drawer overlay or docked sidebar layout", keywords: "drawer docked navigation layout panel", section: Section::Appearance, target_key: "sidebar-setting" },
-    SearchEntry { title: "Inbox view", subtitle: "Split view or always Zen reading layout", keywords: "split view zen mode reading layout conversation pane side by side", section: Section::Appearance, target_key: "view-layout-setting" },
-    SearchEntry { title: "Row layout", subtitle: "Auto on width, 2 lines, or 1 line", keywords: "1 line 2 line auto rows compact list density", section: Section::Appearance, target_key: "row-lines" },
-    SearchEntry { title: "Reduce motion", subtitle: "Minimize slide, fold, and fade transitions across the app", keywords: "animation motion reduce accessibility slide fold fade transition", section: Section::Appearance, target_key: "reduce-motion" },
-    // Accounts
-    SearchEntry { title: "Connected accounts", subtitle: "Manage Gmail, Outlook, iCloud, and IMAP accounts", keywords: "email account add remove delete sign in sync", section: Section::Accounts, target_key: "accounts-heading" },
-    SearchEntry { title: "Addresses & signatures", subtitle: "Send-as aliases and email signatures", keywords: "signature alias identity from default", section: Section::Accounts, target_key: "signatures" },
-    // AI
-    SearchEntry { title: "AI provider", subtitle: "Choose Gemini, Anthropic, OpenAI, OpenRouter, Ollama, or OpenCode", keywords: "ai llm gemini anthropic claude openai gpt openrouter ollama opencode provider", section: Section::Ai, target_key: "ai-provider" },
-    SearchEntry { title: "API key", subtitle: concat!("Kept in ", mac!(keychain)), keywords: "api key secret keychain credential test connection gemini anthropic claude openai openrouter", section: Section::Ai, target_key: "ai-key" },
-    SearchEntry { title: "AI models", subtitle: "The models that sort, answer and draft", keywords: "model for sorting questions and drafts fast capable reasoning thinking model flash pro sonnet haiku opus fable gpt llama triage chat show more", section: Section::Ai, target_key: "ai-models" },
-    SearchEntry { title: "Thinking when sorting and answering", subtitle: "How long the AI thinks first", keywords: "reasoning thinking effort auto off low medium high triage chat", section: Section::Ai, target_key: "ai-triage-reasoning" },
-    SearchEntry { title: "Sort new mail with AI", subtitle: "Automatic AI sorting, row summaries, and row actions", keywords: "auto triage sorting summaries actions home tabs", section: Section::Ai, target_key: "ai-auto-triage" },
-    SearchEntry { title: "Row summaries", subtitle: "One line from the AI in place of the subject", keywords: "ai summary line subject", section: Section::Ai, target_key: "ai-row-summaries" },
-    SearchEntry { title: "Row action buttons", subtitle: "Reply, Pay and the like on a row", keywords: "ai buttons actions", section: Section::Ai, target_key: "ai-row-actions" },
-    SearchEntry { title: "Inbox tabs", subtitle: "Needs you, Updates, New people, Waiting on and Sign-ins", keywords: "home sorting categories split", section: Section::Ai, target_key: "ai-home-sorting" },
-    SearchEntry { title: "Default email view", subtitle: "Open conversations in Smart, Summary, or Full mode", keywords: "read mode smart summary full reader ai", section: Section::Ai, target_key: "ai-read-mode" },
-    SearchEntry { title: "Daily limit", subtitle: "How much the AI has used today, and when it stops", keywords: "tokens budget limit usage cap meter", section: Section::Ai, target_key: "ai-usage-meter" },
-    SearchEntry { title: "Sort the rest", subtitle: "Sort what the AI hasn't sorted yet", keywords: "catch up untriaged pending failed triage ai inbox", section: Section::Ai, target_key: "ai-catchup" },
-    SearchEntry { title: "What to sort", subtitle: "The last 14, 30 or 90 days, or everything", keywords: "scope catchup days everything coverage triage ai", section: Section::Ai, target_key: "ai-catchup-scope" },
-    SearchEntry { title: "Sort all again", subtitle: "Sort the whole inbox again, with new summaries", keywords: "retriage resort reclassify refresh ai inbox all", section: Section::Ai, target_key: "ai-retriage" },
-    SearchEntry { title: "AI accounts", subtitle: "Which accounts the AI sorts", keywords: "account toggle disable enable per account ai triage", section: Section::Ai, target_key: "ai-accounts" },
-    SearchEntry { title: "About me & sorting rules", subtitle: "What the AI should know about you and your mail", keywords: "personal context about me prompt sorting instructions rules ai", section: Section::Ai, target_key: "ai-personal-context-heading" },
-    SearchEntry { title: "Learned rules", subtitle: "Where a sender's mail always goes", keywords: "learned rules sender always file routing delete remove ai", section: Section::Ai, target_key: "ai-learned-rules" },
-    SearchEntry { title: "OpenCode", subtitle: "Start or connect OpenCode, here or on another server", keywords: "ai llm model draft sort opencode server", section: Section::Ai, target_key: "opencode-row" },
-    // Inbox
-    SearchEntry { title: "Bundles", subtitle: "One list with newsletters and updates in bundles, no tabs", keywords: "inbox tabs categories group newsletters", section: Section::Inbox, target_key: "bundles" },
-    SearchEntry { title: "One row per sender", subtitle: "Updates, Newsletters and Other show each sender once", keywords: "fold senders group collapse", section: Section::Inbox, target_key: "fold-senders" },
-    SearchEntry { title: "Morning brief", subtitle: "Quiet summary of unread mail", keywords: "digest summary brief unread", section: Section::Inbox, target_key: "morning-brief" },
-    SearchEntry { title: "Done after copying a code", subtitle: "Marks a sign-in email done once its code is copied", keywords: "otp sign-in code 2fa verification copy archive", section: Section::Inbox, target_key: "codes-done" },
-    SearchEntry { title: "Expired sign-in codes & links", subtitle: "Mark expired sign-in codes and links done", keywords: "otp 2fa login code magic link expire archive clean", section: Section::Inbox, target_key: "auto-archive-signin" },
-    // Snippets
-    SearchEntry { title: "Snippets", subtitle: "Reusable text templates triggered with ;", keywords: "canned replies templates macros saved text", section: Section::Snippets, target_key: "snippets-heading" },
-    // Rules
-    SearchEntry { title: "Rules", subtitle: "Automatic actions on incoming mail", keywords: "filters automation autopilot cold sales outreach", section: Section::Rules, target_key: crate::mail::rules::SECTION },
-    // Keyboard
-    SearchEntry { title: "Shortcut preset", subtitle: "Superhuman or Gmail keybindings", keywords: "keymap hotkeys vim superhuman gmail", section: Section::Keyboard, target_key: "keymap-preset" },
-    SearchEntry { title: "Custom shortcuts", subtitle: "Override individual action keys", keywords: "pin watch archive remind read mute star delete keybind", section: Section::Keyboard, target_key: "keymap-overrides" },
-    // Privacy
-    SearchEntry { title: "Load images automatically", subtitle: "And whose are always shown", keywords: "remote images pictures trackers tracking pixels exceptions privacy", section: Section::Privacy, target_key: "auto-images" },
-    SearchEntry { title: "Sender pictures", subtitle: "Where senders' pictures come from", keywords: "avatars faces contacts gravatar bimi photos", section: Section::Privacy, target_key: "pictures-heading" },
-    SearchEntry { title: "Blocked senders", subtitle: "Manage addresses you've blocked", keywords: "block unblock mute spam quiet", section: Section::Privacy, target_key: "blocked-heading" },
-    // Advanced
-    SearchEntry { title: "Agents", subtitle: "Local AI agents, MCP setup, permissions, and hooks", keywords: "mcp claude code opencode hooks permissions", section: Section::Advanced, target_key: "agents-heading" },
-    SearchEntry { title: "Servers & remote access", subtitle: "Sync across Macs and browser access", keywords: "remote sync devices qr browser keep running background", section: Section::Advanced, target_key: "remote-open" },
-    SearchEntry { title: "OAuth clients", subtitle: "Custom Google and Microsoft client credentials", keywords: "google microsoft oauth client id secret", section: Section::Advanced, target_key: "clients-heading" },
-];
-
-fn search_matches(query: &str, visible: &[Section]) -> Vec<&'static SearchEntry> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens.is_empty() {
-        return Vec::new();
-    }
-    SEARCH_INDEX
-        .iter()
-        .filter(|entry| visible.contains(&entry.section) && is_here(entry))
-        .filter(|entry| {
-            let hay = format!(
-                "{} {} {} {}",
-                entry.title.to_lowercase(),
-                entry.subtitle.to_lowercase(),
-                entry.keywords.to_lowercase(),
-                entry.section.title().to_lowercase()
-            );
-            tokens.iter().all(|tok| hay.contains(tok))
-        })
-        .collect()
-}
-
-fn jump_to_result<S: Host>(s: &mut S, entry: &'static SearchEntry, tx: &mut Tx) {
-    s.set_settings_section(entry.section);
-    mark_section(Some(entry.target_key.to_owned()));
-    if entry.target_key == "signatures" {
-        s.send(Event::OpenSettingsAt("signatures"), tx);
-    } else {
-        tx.scroll_into_view(entry.target_key);
-    }
-}
-
-fn search_results_view<S: Host>(k: &Kit, query: &str, matches: &[&'static SearchEntry]) -> El {
-    let i = theme::ink(k.dark);
-    if matches.is_empty() {
-        return col()
-            .key("settings-search-empty")
-            .role("status")
-            .w_full()
-            .py(56.0)
-            .center()
-            .gap(6.0)
-            .child(text(format!("No settings match “{}”", query.trim())).font(ty::CONTROL).color(i.text))
-            .child(text("Try another keyword like theme, notifications, shortcuts, or accounts.").font(ty::META).color(i.muted));
-    }
-
-    // Group matching results by section while preserving section order.
-    let mut out = col().key("settings-search-results").w_full().gap(18.0);
-    for &sec in &Section::ALL {
-        let sec_hits: Vec<&'static SearchEntry> = matches.iter().copied().filter(|e| e.section == sec).collect();
-        if sec_hits.is_empty() {
-            continue;
-        }
-        let rows: Vec<El> = sec_hits
-            .into_iter()
-            .map(|entry| {
-                let r = row()
-                    .key(format!("search-hit-{}", entry.target_key))
-                    .role("button")
-                    .label(format!("{}, {}", entry.title, entry.section.title()))
-                    .w_full()
-                    .min_h(52.0)
-                    .px(16.0)
-                    .py(10.0)
-                    .gap(12.0)
-                    .center_y()
-                    .justify_between()
-                    .focusable(true)
-                    .focus_ring(2.0, 0.0, i.accent)
-                    .hover(i.hover)
-                    .press(i.pressed)
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(text(entry.title).font(ty::CONTROL).color(i.text).a11y_hidden())
-                            .child(text(entry.subtitle).font(ty::META).color(i.muted).truncate().a11y_hidden()),
-                    )
-                    .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(i.faint).a11y_hidden())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| jump_to_result(s, entry, tx))
-                    .on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
-                        if ev.key == rune::Key::Enter && !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift {
-                            jump_to_result(s, entry, tx);
-                            return true;
-                        }
-                        false
-                    });
-                k.interactive(r)
-            })
-            .collect();
-        out = out.child(group_card(
-            k,
-            &format!("search-group-{}", sec.key()),
-            None,
-            Some(sec.title()),
-            rows,
-        ));
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------------------------
-// Full two-pane Settings modal
-
-fn sidebar_search<S: Host>(k: &Kit, search: &TextEdit, first_hit: Option<&'static SearchEntry>) -> El {
-    let i = theme::ink(k.dark);
-    let empty = search.text.is_empty();
-    let input = rune::text_input(search, ty::UI)
-        .key(SEARCH_KEY)
-        .single_line()
-        .grow(1.0)
-        .min_w(0.0)
-        .color(i.text)
-        .placeholder("Search", i.faint)
-        .caret(i.text, k.selection())
-        .label("Search settings")
-        .on_edit(|s: &mut S| s.settings_search_edit())
-        .on_input_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
-            rune::Key::Escape => {
-                if !s.settings_search().text.is_empty() {
-                    *s.settings_search_edit() = TextEdit::new("");
-                    s.settings_search_edit().focused = true;
-                    return true;
-                }
-                false
-            }
-            rune::Key::Enter => {
-                if let Some(hit) = first_hit {
-                    jump_to_result(s, hit, tx);
-                    return true;
-                }
-                false
-            }
-            _ => false,
-        });
-
-    let trailing = if empty {
-        (!theme::frame::touch()).then(|| keycap::chip(k, "/"))
-    } else {
-        let clear = row()
-            .key("settings-search-clear")
-            .role("button")
-            .label("Clear search")
-            .size(22.0, 22.0)
-            .center()
-            .radius(6.0)
-            .focusable(true)
-            .focus_ring(2.0, 0.0, i.accent)
-            .hover(i.hover)
-            .cursor(rune::Cursor::Pointer)
-            .child(icon(&icons::CLOSE, 11.0).color(i.muted).a11y_hidden())
-            .on_press_tx(|s: &mut S, tx: &mut Tx| {
-                *s.settings_search_edit() = TextEdit::new("");
-                tx.focus(SEARCH_KEY, true);
-            });
-        Some(k.interactive(clear))
-    };
-
-    let well = row()
-        .key("settings-search-well")
-        .w_full()
-        .h(34.0)
-        .pl(10.0)
-        .pr(6.0)
-        .gap(8.0)
-        .center_y()
-        .radius(theme::craft::WELL)
-        .child(icon(&glyphs::SEARCH, 14.0).color(i.muted).a11y_hidden())
-        .child(input)
-        .children(trailing);
-    theme::craft::well(well, k.dark)
-}
-
-fn nav_item<S: AiSettingsHost>(k: &Kit, section: Section, active: bool) -> El {
-    let i = theme::ink(k.dark);
-    let mut r = row()
-        .key(section.key())
-        .role("button")
-        .label(section.title())
-        .checked(active)
-        .w_full()
-        .h(34.0)
-        .px(10.0)
-        .gap(10.0)
-        .center_y()
-        .radius(8.0)
-        .focusable(true)
-        .focus_ring(2.0, 0.0, i.accent)
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-        .cursor(rune::Cursor::Pointer)
-        .child(
-            icon(section.glyph(), 15.5)
-                .color(if active { i.text } else { i.muted })
-                .group_color(i.text)
-                .a11y_hidden(),
-        )
-        .child(
-            text(section.title())
-                .font(if active { ty::NAV_CURRENT } else { ty::NAV })
-                .color(if active { i.text } else { i.muted })
-                .group_color(i.text)
-                .truncate()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .a11y_hidden(),
-        )
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            mark_section(None);
-            s.set_settings_section(section);
-            if section == Section::Ai {
-                let provider = s.mail().ai.config.as_ref().map_or(AiProviderId::default(), |c| c.provider);
-                s.ai_ask(AiReq::ConfigGet, tx);
-                s.ai_ask(AiReq::Status, tx);
-                s.ai_ask(AiReq::ListRules, tx);
-                s.ai_ask(AiReq::FetchModels { provider, force_refresh: false }, tx);
-            }
-        });
-    if active {
-        r = if k.dark {
-            theme::craft::lift(r, true, i.selected)
-        } else {
-            r.fill(i.page).border(1.0, i.rule)
-        };
-    } else {
-        r = r.hover(i.hover).press(i.pressed);
-    }
-    r
-}
 
 fn modal_close_button<S: Host>(k: &Kit) -> El {
     let i = theme::ink(k.dark);
@@ -4148,407 +2602,8 @@ fn modal_close_button<S: Host>(k: &Kit) -> El {
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(icon(&icons::CLOSE, 15.0).color(i.muted).group_color(i.text).a11y_hidden())
-        .on_press(|s: &mut S| close_sheet(s));
+        .on_press(|s: &mut S| pages::close(s));
     k.interactive(b)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn full_settings_modal<S: AiSettingsHost>(
-    k: &Kit,
-    mail: &Mail,
-    accounts: &Accounts,
-    mac: &MacState,
-    composer: &crate::compose::Composer,
-    remote: &crate::remote::Remote,
-    servers: &crate::servers::Servers,
-    section: Section,
-    search: &TextEdit,
-    width: f32,
-    height: f32,
-    layer: &mut Vec<El>,
-    agents: &crate::agents::Agents,
-) {
-    let i = theme::ink(k.dark);
-    let safe = theme::frame::safe();
-    let geo = modal_geometry(width, height, safe[0], safe[2]);
-    let ModalGeometry {
-        modal_w,
-        modal_h,
-        pad_x,
-        pad_y,
-        two_pane,
-        sidebar_w,
-        content_pad_x,
-        content_w,
-    } = geo;
-
-    let show_inbox = mail.view().spec.id == PresetId::Column;
-    let show_advanced = has_advanced::<S>(k, mail, accounts, remote);
-    let visible_sections: Vec<Section> = Section::ALL
-        .into_iter()
-        .filter(|&s| match s {
-            Section::Inbox => show_inbox,
-            Section::Advanced => show_advanced,
-            _ => true,
-        })
-        .collect();
-    let active_section = if visible_sections.contains(&section) {
-        section
-    } else {
-        Section::General
-    };
-
-    let query = search.text.trim();
-    let searching = !query.is_empty();
-    let hits = if searching {
-        search_matches(query, &visible_sections)
-    } else {
-        Vec::new()
-    };
-    let first_hit = hits.first().copied();
-
-    // Determine whether a drill-in sub-page is active inside the right pane.
-    let subpage: Option<(Section, String, El)> = if searching {
-        None
-    } else if remote.page {
-        if let Some(j) = &servers.joining {
-            Some((
-                Section::Advanced,
-                crate::parts::servers::joining_title(j),
-                card_box(k, "subpage-joining", None, crate::parts::servers::joining::<S>(k, mail, servers, j)),
-            ))
-        } else {
-            Some((
-                Section::Advanced,
-                crate::parts::remote::page_name().to_owned(),
-                card_box(k, "subpage-remote", None, crate::parts::remote::page::<S>(k, mail, remote, servers, mac)),
-            ))
-        }
-    } else if let Some(id) = &accounts.detail
-        && let Some(detail_body) = accounts::detail::<S>(k, mail, accounts, composer, id)
-    {
-        let a = mail.directory().account(id);
-        let name = a
-            .and_then(|a| a.info.address.clone())
-            .or_else(|| a.map(|a| a.info.name.clone()))
-            .unwrap_or_default();
-        Some((Section::Accounts, name, card_box(k, "subpage-account", None, detail_body)))
-    } else {
-        None
-    };
-    // The list marks the section a page inside it belongs to, however it was opened.
-    let lit = subpage.as_ref().map_or(active_section, |(sec, _, _)| *sec);
-
-    // Header bar for the right pane.
-    let header_title_style = TextStyle::new(20.0, 620.0).lh(26.0).tracking(-0.3);
-    let header_left = if searching {
-        let count_label = match hits.len() {
-            0 => "No results".to_owned(),
-            1 => "1 result".to_owned(),
-            n => format!("{n} results"),
-        };
-        row()
-            .gap(10.0)
-            .center_y()
-            .child(text("Search").key("title").font(header_title_style).color(i.text).role("heading"))
-            .child(text(count_label).role("status").font(ty::META).color(i.muted))
-    } else if let Some((parent, ref sub_title, _)) = subpage {
-        let back = row()
-            .key("settings-back")
-            .role("button")
-            .label("Back")
-            .help(format!("Back to {}", parent.title()))
-            .size(28.0, 28.0)
-            .ml(-6.0)
-            .center()
-            .radius(8.0)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover(i.hover)
-            .press(i.pressed)
-            .hover_group()
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(icon(&icons::BACK, 15.0).color(i.muted).group_color(i.text).a11y_hidden())
-            .on_press(|s: &mut S| {
-                s.remote_back();
-            });
-        row()
-            .gap(8.0)
-            .center_y()
-            .min_w(0.0)
-            .shrink()
-            .child(k.interactive(back))
-            .child(text(parent.title()).font(ty::CONTROL).color(i.muted).a11y_hidden())
-            .child(text("/").font(ty::CONTROL).color(i.faint).a11y_hidden())
-            .child(
-                text(sub_title.clone())
-                    .key("title")
-                    .font(weight(ty::CONTROL, 600.0))
-                    .color(i.text)
-                    .truncate()
-                    .shrink()
-                    .min_w(0.0)
-                    .role("heading"),
-            )
-    } else {
-        row().center_y().child(
-            text(active_section.title())
-                .key("title")
-                .font(header_title_style)
-                .color(i.text)
-                .role("heading"),
-        )
-    };
-
-    let right_header = row()
-        .key("header")
-        .w_full()
-        .h(58.0)
-        .pl(content_pad_x)
-        .pr(16.0)
-        .gap(12.0)
-        .center_y()
-        .justify_between()
-        .child(header_left)
-        .child(modal_close_button::<S>(k));
-
-    // Right pane scrollable content.
-    let body_inner = if searching {
-        search_results_view::<S>(k, query, &hits)
-    } else if let Some((_, _, sub_body)) = subpage {
-        sub_body
-    } else {
-        match active_section {
-            Section::General => general_section::<S>(k, mail, mac, remote, content_w),
-            Section::Appearance => appearance_section::<S>(k, mail, content_w),
-            Section::Accounts => accounts_section::<S>(k, mail, accounts),
-            Section::Ai => ai_section::<S>(k, mail, content_w),
-            Section::Inbox => inbox_section::<S>(k, mail, content_w),
-            Section::Snippets => snippets_section::<S>(k, mail, composer),
-            Section::Rules => rules_section::<S>(k, mail),
-            Section::Keyboard => keyboard_section::<S>(k, content_w),
-            Section::Privacy => privacy_section::<S>(k, mail, composer),
-            Section::Advanced => advanced_section::<S>(k, mail, accounts, remote, agents, content_w),
-        }
-    };
-
-    let body = col()
-        .key("settings-body")
-        .w_full()
-        .px(content_pad_x)
-        .pt(4.0)
-        .pb(32.0)
-        .child(body_inner);
-
-    let scroll = col()
-        .key("settings-scroll")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(rune::ScrollSpec { stick_bottom: false })
-        .scroll_edge_fade(20.0)
-        .scroll_margin(36.0)
-        .focusable(true)
-        .tab_index(-1)
-        .autofocus()
-        .no_focus_ring()
-        .child(body.transition(rune::Transition::none()));
-
-    let right_pane = col()
-        .key("settings-content")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .fill(i.page)
-        .child(right_header.transition(rune::Transition::none()).instant_changes())
-        .child(k.scroll_bar(scroll.transition(rune::Transition::none()).instant_changes()));
-
-    let panel_body = if two_pane {
-        let mut nav = col()
-            .key("settings-nav")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .px(10.0)
-            .pb(12.0)
-            .gap(2.0)
-            .scroll(rune::ScrollSpec { stick_bottom: false });
-        for &sec in &visible_sections {
-            nav = nav.child(nav_item::<S>(k, sec, !searching && lit == sec));
-        }
-
-        let update_ready = mac.update == crate::native::Update::Ready;
-        let sidebar_foot = update_ready.then(|| {
-            let b = row()
-                .key("settings-sidebar-update")
-                .role("button")
-                .label(crate::words::RESTART_TO_UPDATE)
-                .w_full()
-                .h(32.0)
-                .px(10.0)
-                .gap(8.0)
-                .center_y()
-                .radius(8.0)
-                .craft_key(k.dark)
-                .focusable(true)
-                .focus_ring(2.0, 1.0, i.accent)
-                .cursor(rune::Cursor::Pointer)
-                .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent).a11y_hidden())
-                .child(text(crate::words::RESTART_TO_UPDATE).font(ty::UI_MEDIUM).color(i.text).truncate().a11y_hidden())
-                .on_press_tx(|s: &mut S, tx: &mut Tx| s.set_mac(MacChange::Update, tx));
-            row().w_full().px(10.0).pb(12.0).child(k.interactive(b))
-        });
-
-        let sidebar = col()
-            .key("settings-sidebar")
-            .w(sidebar_w)
-            .min_w(sidebar_w)
-            .h_full()
-            .fill(sidebar_fill(k.dark))
-            .child(
-                row()
-                    .w_full()
-                    .px(12.0)
-                    .pt(14.0)
-                    .pb(10.0)
-                    .child(sidebar_search::<S>(k, search, first_hit)),
-            )
-            .child(nav)
-            .children(sidebar_foot);
-
-        row()
-            .w_full()
-            .h_full()
-            .child(sidebar)
-            .child(el().w(1.0).h_full().fill(i.rule).a11y_hidden())
-            .child(right_pane)
-    } else {
-        // Compact narrow layout: search + horizontal section pills above the right pane.
-        let mut pills = row().key("settings-nav-compact").w_full().gap(4.0).flex_wrap();
-        for &sec in &visible_sections {
-            let on = !searching && lit == sec;
-            let mut p = row()
-                .key(sec.key())
-                .role("button")
-                .label(sec.title())
-                .checked(on)
-                .h(28.0)
-                .px(10.0)
-                .gap(6.0)
-                .center_y()
-                .radius(7.0)
-                .focusable(true)
-                .focus_ring(2.0, 0.0, i.accent)
-                .cursor(rune::Cursor::Pointer)
-                .child(icon(sec.glyph(), 13.5).color(if on { i.text } else { i.muted }).a11y_hidden())
-                .child(
-                    text(sec.title())
-                        .font(if on { ty::UI_MEDIUM } else { ty::UI })
-                        .color(if on { i.text } else { i.muted })
-                        .a11y_hidden(),
-                )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    mark_section(None);
-                    s.set_settings_section(sec);
-                    if sec == Section::Ai {
-                        let provider = s.mail().ai.config.as_ref().map_or(AiProviderId::default(), |c| c.provider);
-                        s.ai_ask(AiReq::ConfigGet, tx);
-                        s.ai_ask(AiReq::Status, tx);
-                        s.ai_ask(AiReq::ListRules, tx);
-                        s.ai_ask(AiReq::FetchModels { provider, force_refresh: false }, tx);
-                    }
-                });
-            p = if on { p.fill(i.selected) } else { p.hover(i.hover) };
-            pills = pills.child(p);
-        }
-        let compact_bar = col()
-            .w_full()
-            .px(16.0)
-            .pt(12.0)
-            .pb(10.0)
-            .gap(10.0)
-            .fill(sidebar_fill(k.dark))
-            .child(sidebar_search::<S>(k, search, first_hit))
-            .child(pills);
-        col()
-            .w_full()
-            .h_full()
-            .child(compact_bar)
-            .child(el().w_full().h(1.0).fill(i.rule).a11y_hidden())
-            .child(right_pane)
-    };
-
-    let clipped_body = col()
-        .w_full()
-        .h_full()
-        .radius(theme::depth::SHEET - 1.0)
-        .clip_rounded(theme::depth::SHEET - 1.0)
-        .child(panel_body);
-
-    let panel = col()
-        .key("settings-dialog")
-        .role("dialog")
-        .label("Settings")
-        .w(modal_w)
-        .h(modal_h)
-        .padding(1.0)
-        .radius(theme::depth::SHEET)
-        .fill(i.page)
-        .border(1.0, i.edge)
-        .transition(rune::Transition::none())
-        .modal(true, close_sheet::<S>)
-        .modal_click_outside(true)
-        .on_key(|_s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
-            let plain = !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl);
-            if plain
-                && matches!(&ev.key, rune::Key::Text(t) if t == "/")
-                && !tx.focused().is_some_and(|f| {
-                    f.ends_with(SEARCH_KEY)
-                        || f.starts_with("ai-")
-                        || f.starts_with("snippet-")
-                        || f.starts_with("signature-")
-                        || f.starts_with("opencode-")
-                        || f == "rename-field"
-                })
-            {
-                tx.focus(SEARCH_KEY, true);
-                return true;
-            }
-            false
-        })
-        .child(clipped_body);
-
-    let panel = k.elevate(panel, &k.elevation.overlay);
-    let scrim = if k.dark {
-        rune::oklcha(0.0, 0.0, 0.0, 0.50)
-    } else {
-        rune::oklcha(0.18, 0.01, 265.0, 0.20)
-    };
-    layer.push(
-        el()
-            .key("settings-scrim")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(scrim)
-            .backdrop_blur(3.0)
-            .token_motion(k.motion.overlay)
-            .a11y_hidden(),
-    );
-    layer.push(
-        col()
-            .key("settings-layer")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .px(pad_x)
-            .pt(safe[0] + pad_y)
-            .pb(safe[2] + pad_y)
-            .center()
-            .transition(rune::Transition::none())
-            .child(panel),
-    );
 }
 
 /// Mounts the Settings modal (or the Add Account / Rule editor sheet) in `layer` while open.
@@ -4573,9 +2628,7 @@ pub fn settings_dialog<S: AiSettingsHost>(
     }
     match mail.overlay() {
         Overlay::Settings => {
-            full_settings_modal::<S>(
-                k, mail, accounts, mac, composer, remote, servers, section, search, width, height, layer, agents,
-            );
+            pages::sheet::<S>(k, mail, accounts, mac, composer, remote, servers, section, search, width, height, layer, agents);
         }
         Overlay::AddAccount { .. } => {
             let tint = accounts
@@ -4784,6 +2837,7 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
                 .label(format!("Signature for {address}"))
                 .spellcheck(settings.spellcheck)
                 .on_edit(move |s: &mut S| s.signature_edit(&k1))
+                .on_input_key(field_escape::<S>)
                 .on_input_change(move |s: &mut S, tx: &mut Tx| s.signature_changed(&k2, tx))
                 .on_submit(move |s: &mut S, tx: &mut Tx| {
                     s.signature_edit(&k4).insert("\n");
@@ -5029,549 +3083,9 @@ fn mail_links<S: Host>(k: &Kit, links: &inbox_mac::MailLinks) -> Option<El> {
     Some(r)
 }
 
-/// Settings › Appearance › Sidebar: two visual layout cards (Drawer vs Docked).
-fn sidebar_setting<S: Host>(k: &Kit, docked: bool, content_w: f32) -> El {
-    let i = theme::ink(k.dark);
-    let gap = 10.0;
-    let inner_w = (content_w - 32.0).max(200.0);
-    let w = if theme::frame::phone() { inner_w } else { ((inner_w - gap) / 2.0).floor() };
-    let options = [
-        (false, "Drawer", "Slides over your mail from ☰"),
-        (true, "Docked", "Beside your mail, with search and tabs"),
-    ];
-    let mut cards = row()
-        .key("sidebar-choices")
-        .w_full()
-        .gap(gap)
-        .role("radiogroup")
-        .label("Sidebar")
-        .focus_group();
-    for (at, (value, name, about)) in options.into_iter().enumerate() {
-        let on = docked == value;
-        let (font, color) = chosen_style(on);
-        let picture = if value { docked_picture(k, w - 16.0) } else { drawer_picture(k, w - 16.0) };
-        let mut c = col()
-            .key(format!("sidebar-{name}"))
-            .role("radio")
-            .label(format!("{name}: {about}"))
-            .checked(on)
-            .position_in_set(at + 1, 2)
-            .w(w)
-            .padding(8.0)
-            .gap(8.0)
-            .radius(10.0)
-            .border(1.0, i.rule)
-            .focusable(true)
-            .focus_selected(on)
-            .focus_ring(2.0, 0.0, i.accent)
-            .hover(i.hover)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(picture)
-            .child(
-                col()
-                    .px(2.0)
-                    .gap(2.0)
-                    .child(text(name).font(font).color(color).a11y_hidden())
-                    .child(text(about).font(ty::META).color(i.muted).wrap().w_full().a11y_hidden()),
-            )
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::SetSidebarDocked(value), tx));
-        if on {
-            c = c.fill(i.chosen).border(1.5, i.accent);
-        }
-        cards = cards.child(k.interactive(c));
-    }
-    col()
-        .key("sidebar-setting")
-        .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(10.0)
-        .child(text("Sidebar").font(ty::CONTROL).color(i.text).a11y_hidden())
-        .child(cards)
-}
-
-fn mini_window(k: &Kit, w: f32) -> El {
-    let i = theme::ink(k.dark);
-    el()
-        .w(w)
-        .h((w * 0.56).round())
-        .radius(7.0)
-        .fill(i.canvas)
-        .border(1.0, i.edge)
-        .clip_rounded(7.0)
-        .a11y_hidden()
-}
-
-fn mini_line(k: &Kit, x: f32, y: f32, w: f32, strong: bool) -> El {
-    let i = theme::ink(k.dark);
-    el().absolute(x, y).w(w).h(3.0).radius(1.5).fill(if strong { i.muted } else { i.rule })
-}
-
-fn mini_lights(k: &Kit) -> Vec<El> {
-    let _ = k;
-    ["#FF5F57", "#FEBC2E", "#28C840"]
-        .into_iter()
-        .filter_map(rune::color::hex)
-        .enumerate()
-        .map(|(n, c)| el().absolute(6.0 + n as f32 * 6.0, 6.0).size(4.0, 4.0).radius(2.0).fill(c))
-        .collect()
-}
-
-fn drawer_picture(k: &Kit, w: f32) -> El {
-    let i = theme::ink(k.dark);
-    let h = (w * 0.56).round();
-    let tray = el().absolute(5.0, 17.0).w(w - 10.0).h(h - 22.0).radius(5.0).fill(i.page).border(1.0, i.tray_edge);
-    let mut rows = Vec::new();
-    for n in 0..5 {
-        let y = 26.0 + n as f32 * 11.0;
-        rows.push(mini_line(k, w * 0.36, y, w * 0.22, true));
-        rows.push(mini_line(k, w * 0.36, y + 4.5, w * 0.48, false));
-    }
-    let band = vec![
-        el().absolute(26.0, 6.0).w(7.0).h(1.5).fill(i.muted),
-        el().absolute(26.0, 9.0).w(7.0).h(1.5).fill(i.muted),
-        el().absolute(26.0, 12.0).w(7.0).h(1.5).fill(i.muted),
-        el().absolute(w / 2.0 - 18.0, 5.0).w(36.0).h(8.0).radius(4.0).fill(i.well),
-        el().absolute(w / 2.0 - 17.0, 6.0).w(12.0).h(6.0).radius(3.0).fill(i.raised),
-        el().absolute(w - 34.0, 5.0).w(28.0).h(8.0).radius(4.0).fill(i.well),
-    ];
-    let sheet = el()
-        .absolute(7.0, 19.0)
-        .w(w * 0.3)
-        .h(h - 26.0)
-        .radius(5.0)
-        .fill(i.raised)
-        .border(1.0, i.edge)
-        .shadow(2.0, 8.0, Color::BLACK.alpha(0.18));
-    let sheet_rows: Vec<El> = (0..5)
-        .map(|n| mini_line(k, 13.0, 27.0 + n as f32 * 8.0, w * 0.16 - if n % 2 == 1 { 6.0 } else { 0.0 }, n == 0))
-        .collect();
-    mini_window(k, w)
-        .children(mini_lights(k))
-        .children(band)
-        .child(tray)
-        .children(rows)
-        .child(sheet)
-        .children(sheet_rows)
-}
-
-fn docked_picture(k: &Kit, w: f32) -> El {
-    let i = theme::ink(k.dark);
-    let h = (w * 0.56).round();
-    let side = (w * 0.3).round();
-    let tray = el().absolute(side, 5.0).w(w - side - 5.0).h(h - 10.0).radius(5.0).fill(i.page).border(1.0, i.tray_edge);
-    let mut rows = Vec::new();
-    for n in 0..6 {
-        let y = 12.0 + n as f32 * 11.0;
-        rows.push(mini_line(k, side + 8.0, y, w * 0.2, true));
-        rows.push(mini_line(k, side + 8.0, y + 4.5, w * 0.42, false));
-    }
-    let mut nav = vec![
-        el().absolute(6.0, 16.0).w(side - 12.0).h(8.0).radius(4.0).fill(i.well),
-        mini_line(k, 8.0, 30.0, side * 0.42, true),
-        el().absolute(9.5, 35.0).w(1.0).h(17.0).fill(i.rule),
-        el().absolute(12.0, 35.0).w(side - 18.0).h(6.0).radius(3.0).fill(i.hover),
-    ];
-    for (n, wd) in [0.34, 0.24, 0.28].iter().enumerate() {
-        nav.push(mini_line(k, 15.0, 36.5 + n as f32 * 6.0, side * wd, n == 0));
-    }
-    for n in 0..3 {
-        nav.push(mini_line(k, 8.0, 58.0 + n as f32 * 8.0, side * (0.4 - n as f32 * 0.05), false));
-    }
-    mini_window(k, w)
-        .children(mini_lights(k))
-        .children(nav)
-        .child(tray)
-        .children(rows)
-}
-
-/// Settings › Appearance › Inbox view: two visual layout cards (Split vs Always Zen).
-fn view_layout_setting<S: Host>(k: &Kit, layout: ViewLayout, content_w: f32) -> El {
-    let i = theme::ink(k.dark);
-    let gap = 10.0;
-    let inner_w = (content_w - 32.0).max(200.0);
-    let w = if theme::frame::phone() { inner_w } else { ((inner_w - gap) / 2.0).floor() };
-    let options = [
-        (ViewLayout::Split, "Split", "List & email side by side · auto Zen when narrow"),
-        (ViewLayout::Zen, "Always Zen", "Full-width list and conversation, never splits"),
-    ];
-    let mut cards = row()
-        .key("view-layout-choices")
-        .w_full()
-        .gap(gap)
-        .role("radiogroup")
-        .label("Inbox view")
-        .focus_group();
-    for (at, (value, name, about)) in options.into_iter().enumerate() {
-        let on = layout == value;
-        let (font, color) = chosen_style(on);
-        let picture = match value {
-            ViewLayout::Split => split_picture(k, w - 16.0),
-            ViewLayout::Zen => zen_picture(k, w - 16.0),
-        };
-        let mut c = col()
-            .key(format!("view-layout-{}", value.name()))
-            .role("radio")
-            .label(format!("{name}: {about}"))
-            .checked(on)
-            .position_in_set(at + 1, 2)
-            .w(w)
-            .padding(8.0)
-            .gap(8.0)
-            .radius(10.0)
-            .border(1.0, i.rule)
-            .focusable(true)
-            .focus_selected(on)
-            .focus_ring(2.0, 0.0, i.accent)
-            .hover(i.hover)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(picture)
-            .child(
-                col()
-                    .px(2.0)
-                    .gap(2.0)
-                    .child(text(name).font(font).color(color).a11y_hidden())
-                    .child(text(about).font(ty::META).color(i.muted).wrap().w_full().a11y_hidden()),
-            )
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::SetViewLayout(value), tx));
-        if on {
-            c = c.fill(i.chosen).border(1.5, i.accent);
-        }
-        cards = cards.child(k.interactive(c));
-    }
-    col()
-        .key("view-layout-setting")
-        .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(10.0)
-        .child(text("Inbox view").font(ty::CONTROL).color(i.text).a11y_hidden())
-        .child(cards)
-}
-
-pub(crate) fn split_picture(k: &Kit, w: f32) -> El {
-    let i = theme::ink(k.dark);
-    let h = (w * 0.56).round();
-    let band = vec![
-        el().absolute(w / 2.0 - 18.0, 5.0).w(36.0).h(8.0).radius(4.0).fill(i.well),
-        el().absolute(w / 2.0 - 17.0, 6.0).w(12.0).h(6.0).radius(3.0).fill(i.raised),
-        el().absolute(w - 34.0, 5.0).w(28.0).h(8.0).radius(4.0).fill(i.well),
-    ];
-    let inner_w = w - 10.0;
-    let pane_h = h - 22.0;
-    let list_w = (inner_w * 0.37).round();
-    let gap = 3.0;
-    let reader_x = 5.0 + list_w + gap;
-    let reader_w = (inner_w - list_w - gap).max(20.0);
-
-    let list_pane = el().absolute(5.0, 17.0).w(list_w).h(pane_h).radius(5.0).fill(i.page).border(1.0, i.tray_edge);
-    let reader_pane = el().absolute(reader_x, 17.0).w(reader_w).h(pane_h).radius(5.0).fill(i.page).border(1.0, i.tray_edge);
-
-    let mut list_rows = Vec::new();
-    for n in 0..5 {
-        let y = 23.0 + n as f32 * 11.5;
-        if n == 1 {
-            list_rows.push(el().absolute(8.0, y - 2.0).w(list_w - 6.0).h(10.0).radius(3.0).fill(i.chosen));
-            list_rows.push(el().absolute(8.0, y - 1.0).w(1.5).h(8.0).radius(1.0).fill(i.accent));
-        }
-        list_rows.push(mini_line(k, 12.0, y, (list_w - 18.0) * if n % 2 == 0 { 0.56 } else { 0.68 }, n == 1));
-        list_rows.push(mini_line(k, 12.0, y + 4.0, (list_w - 18.0) * 0.88, false));
-    }
-
-    let rx = reader_x + 8.0;
-    let rw = (reader_w - 16.0).max(16.0);
-    let reader_content = vec![
-        el().absolute(rx, 24.0).size(8.0, 8.0).radius(4.0).fill(i.well).border(1.0, i.edge),
-        mini_line(k, rx + 11.0, 24.5, rw * 0.55, true),
-        mini_line(k, rx + 11.0, 29.0, rw * 0.34, false),
-        el().absolute(rx, 37.0).w(rw).h(1.0).fill(i.rule),
-        mini_line(k, rx, 42.5, rw * 0.92, false),
-        mini_line(k, rx, 48.0, rw * 0.84, false),
-        mini_line(k, rx, 53.5, rw * 0.9, false),
-        mini_line(k, rx, 59.0, rw * 0.62, false),
-        mini_line(k, rx, 67.0, rw * 0.86, false),
-        mini_line(k, rx, 72.5, rw * 0.54, false),
-    ];
-
-    mini_window(k, w)
-        .children(mini_lights(k))
-        .children(band)
-        .child(list_pane)
-        .child(reader_pane)
-        .children(list_rows)
-        .children(reader_content)
-}
-
-pub(crate) fn zen_picture(k: &Kit, w: f32) -> El {
-    let i = theme::ink(k.dark);
-    let h = (w * 0.56).round();
-    let band = vec![
-        el().absolute(w / 2.0 - 18.0, 5.0).w(36.0).h(8.0).radius(4.0).fill(i.well),
-        el().absolute(w / 2.0 - 17.0, 6.0).w(12.0).h(6.0).radius(3.0).fill(i.raised),
-        el().absolute(w - 34.0, 5.0).w(28.0).h(8.0).radius(4.0).fill(i.well),
-    ];
-    let tray = el().absolute(5.0, 17.0).w(w - 10.0).h(h - 22.0).radius(5.0).fill(i.page).border(1.0, i.tray_edge);
-
-    // Centered single-column Zen reading view (full-width canvas, no list beside it).
-    let col_w = ((w - 10.0) * 0.58).round();
-    let cx = ((w - col_w) / 2.0).round();
-    let content = vec![
-        mini_line(k, cx, 24.5, col_w * 0.62, true),
-        el().absolute(cx, 31.5).size(7.0, 7.0).radius(3.5).fill(i.well).border(1.0, i.edge),
-        mini_line(k, cx + 10.0, 33.5, col_w * 0.36, false),
-        el().absolute(cx, 42.0).w(col_w).h(1.0).fill(i.rule),
-        mini_line(k, cx, 47.5, col_w * 0.96, false),
-        mini_line(k, cx, 53.0, col_w * 0.9, false),
-        mini_line(k, cx, 58.5, col_w * 0.94, false),
-        mini_line(k, cx, 64.0, col_w * 0.68, false),
-        mini_line(k, cx, 72.0, col_w * 0.88, false),
-    ];
-
-    mini_window(k, w)
-        .children(mini_lights(k))
-        .children(band)
-        .child(tray)
-        .children(content)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn section_routing_maps_all_known_keys() {
-        assert_eq!(section_for_key("mac-heading"), Section::General);
-        assert_eq!(section_for_key("quiet-hours"), Section::General);
-        assert_eq!(section_for_key("appearance-heading"), Section::Appearance);
-        assert_eq!(section_for_key("accounts-heading"), Section::Accounts);
-        assert_eq!(section_for_key("signatures"), Section::Accounts);
-        assert_eq!(section_for_key("inbox-heading"), Section::Inbox);
-        assert_eq!(section_for_key("codes-done"), Section::Inbox);
-        assert_eq!(section_for_key("snippets-heading"), Section::Snippets);
-        assert_eq!(section_for_key(crate::mail::rules::SECTION), Section::Rules);
-        assert_eq!(section_for_key("keyboard-heading"), Section::Keyboard);
-        assert_eq!(section_for_key("images"), Section::Privacy);
-        assert_eq!(section_for_key("ai-heading"), Section::Ai);
-        assert_eq!(section_for_key("ai-provider"), Section::Ai);
-        assert_eq!(section_for_key("opencode-row"), Section::Ai);
-        assert_eq!(section_for_key("agents-heading"), Section::Advanced);
-    }
-
-    #[test]
-    fn search_matches_across_sections_and_respects_visibility() {
-        let all = Section::ALL.to_vec();
-        let hits = search_matches("dark mode", &all);
-        assert!(hits.iter().any(|e| e.target_key == "mode"));
-
-        let ai_hits = search_matches("gemini api key", &all);
-        assert!(ai_hits.iter().any(|e| e.section == Section::Ai));
-        // What a page calls a setting finds it.
-        for title in ["one row per sender", "model for sorting", "model for questions and drafts", "row summaries", "row action buttons", "inbox tabs", "thinking when sorting", "tracking", "delete account", "start with windows", "taskbar", "mark expired"] {
-            assert!(!search_matches(title, &all).is_empty(), "{title}");
-        }
-        assert_eq!(search_matches("mailto", &all).is_empty(), !cfg!(target_os = "macos"));
-        let key_hits = search_matches("keychain", &all);
-        assert!(key_hits.iter().any(|e| e.target_key == "ai-key"));
-
-        let no_inbox: Vec<Section> = Section::ALL.into_iter().filter(|&s| s != Section::Inbox).collect();
-        assert!(search_matches("bundles", &no_inbox).is_empty());
-        assert!(!search_matches("bundles", &all).is_empty());
-
-        let reasoning_hits = search_matches("reasoning thinking", &all);
-        assert!(reasoning_hits.iter().any(|e| e.target_key == "ai-triage-reasoning"));
-
-        let motion_hits = search_matches("reduce motion", &all);
-        assert!(motion_hits.iter().any(|e| e.target_key == "reduce-motion" && e.section == Section::Appearance));
-        assert_eq!(section_for_key("reduce-motion"), Section::Appearance);
-
-        let view_hits = search_matches("split view", &all);
-        assert!(view_hits.iter().any(|e| e.target_key == "view-layout-setting" && e.section == Section::Appearance));
-        let zen_hits = search_matches("zen mode", &all);
-        assert!(zen_hits.iter().any(|e| e.target_key == "view-layout-setting" && e.section == Section::Appearance));
-        assert_eq!(section_for_key("view-layout-setting"), Section::Appearance);
-
-        let row_hits = search_matches("row layout", &all);
-        assert!(row_hits.iter().any(|e| e.target_key == "row-lines" && e.section == Section::Appearance));
-        let line_hits = search_matches("1 line", &all);
-        assert!(line_hits.iter().any(|e| e.target_key == "row-lines" && e.section == Section::Appearance));
-        assert_eq!(section_for_key("row-lines"), Section::Appearance);
-
-        let quiet_hits = search_matches("quiet hours", &all);
-        assert!(quiet_hits.iter().any(|e| e.target_key == "quiet-hours" && e.section == Section::General));
-        let dnd_hits = search_matches("do not disturb", &all);
-        assert!(dnd_hits.iter().any(|e| e.target_key == "quiet-hours" && e.section == Section::General));
-    }
-
-    #[test]
-    fn view_layout_cards_render_and_dispatch_set_view_layout() {
-        struct SettingsHost {
-            mail: Mail,
-            dispatched: Vec<Event>,
-        }
-        impl Host for SettingsHost {
-            fn mail(&self) -> &Mail { &self.mail }
-            fn send(&mut self, event: Event, _tx: &mut Tx) {
-                self.dispatched.push(event.clone());
-                let _ = self.mail.step(event, 0.0);
-            }
-            fn send_quiet(&mut self, event: Event) {
-                self.dispatched.push(event.clone());
-                let _ = self.mail.step(event, 0.0);
-            }
-            fn reply_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn thread_find(&self) -> &rune::TextEdit { unreachable!() }
-            fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
-            fn accounts(&self) -> &crate::accounts::Accounts { unreachable!() }
-            fn mac(&self) -> crate::native::MacState { unreachable!() }
-            fn send_when_read(&mut self, _: inbox_api::Key, _: Event, _: &mut Tx) {}
-            fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
-            fn remote_act(&mut self, _: crate::remote::Act, _: &mut Tx) {}
-            fn remote_back(&mut self) -> bool { false }
-            fn servers_act(&mut self, _: crate::servers::Act, _: &mut Tx) {}
-            fn invite_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn mac_name_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn form_edit(&mut self, _: crate::accounts::Field) -> &mut rune::TextEdit { unreachable!() }
-            fn rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn client_rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn account(&mut self, _: crate::accounts::Action, _: &mut Tx) {}
-            fn html(&self) -> &crate::html::Html { unreachable!() }
-            fn html_mut(&mut self) -> &mut crate::html::Html { unreachable!() }
-            fn html_event(&mut self, _: inbox_html_rune::HtmlViewEvent, _: &mut Tx) {}
-            fn composer(&self) -> &crate::compose::Composer { unreachable!() }
-            fn compose_mut(&mut self) -> &mut crate::compose::Composer { unreachable!() }
-            fn compose_edit(&mut self, _: crate::compose::Field) -> &mut rune::TextEdit { unreachable!() }
-            fn compose_edited(&mut self, _: crate::compose::Field, _: &mut Tx) {}
-            fn compose_enter(&mut self, _: crate::compose::Field) {}
-            fn compose_suggest(&mut self, _: crate::compose::Field, _: i32) -> bool { false }
-            fn compose_accept(&mut self, _: crate::compose::Field) -> bool { false }
-            fn compose_hide_people(&mut self) {}
-            fn compose_pick(&mut self, _: crate::compose::Field, _: String) {}
-            fn compose_remove(&mut self, _: crate::compose::Field, _: usize) {}
-            fn compose_toggle(&mut self, _: bool) {}
-            fn compose_show_bcc(&mut self) {}
-            fn compose_keep_this(&mut self) {}
-            fn compose_open_other(&mut self, _: &mut Tx) {}
-            fn compose_paste(&mut self, _: crate::compose::Field, _: &str) {}
-            fn compose_line(&mut self, _: &str) {}
-            fn compose_attach(&mut self, _: &[std::path::PathBuf], _: &mut Tx) {}
-            fn compose_attach_picture(&mut self, _: &[u8], _: &mut Tx) {}
-            fn compose_unattach(&mut self, _: usize, _: &mut Tx) {}
-            fn compose_all_files(&mut self) {}
-            fn opener_blocks(&mut self, _: &rune::KeyEvent, _: &Tx) -> bool { false }
-            fn cancel_remove(&mut self) -> bool { false }
-            fn signature_edit(&mut self, _: &str) -> &mut rune::TextEdit { unreachable!() }
-            fn signature_changed(&mut self, _: &str, _: &mut Tx) {}
-            fn signature_open(&mut self, _: Option<String>, _: &mut Tx) {}
-            fn set_default_from(&mut self, _: &str, _: &str, _: &mut Tx) {}
-            fn opencode_edit(&mut self) -> &mut crate::mail::OpenCodeState { unreachable!() }
-            fn compose_moving(&mut self, _: f64) {}
-            fn compose_from_open(&mut self) {}
-            fn compose_from_typed(&mut self, _: &str) -> String { String::new() }
-            fn compose_later_open(&mut self, _: bool) {}
-            fn compose_later(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn compose_later_unread(&mut self) {}
-            fn compose_from(&mut self, _: String, _: String) {}
-            fn writer_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn snippet_edit(&mut self, _: bool) -> &mut rune::TextEdit { unreachable!() }
-            fn rule_edit(&mut self, _: crate::mail::rules::Field) -> &mut rune::TextEdit { unreachable!() }
-            fn agents_act(&mut self, _: crate::agents::Act, _: &mut Tx) {}
-            fn settings_section(&self) -> Section { Section::Appearance }
-            fn set_settings_section(&mut self, _: Section) {}
-            fn settings_search(&self) -> &rune::TextEdit { unreachable!() }
-            fn settings_search_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-        }
-
-        fn build_appearance(s: &SettingsHost, cx: &mut rune::Cx<SettingsHost>) -> El {
-            let settings = s.mail.settings();
-            let look = theme::begin(cx, false, &settings.theme, settings.accent, s.mail.clock());
-            let k = theme::kit(look);
-            appearance_section::<SettingsHost>(&k, &s.mail, 640.0)
-        }
-
-        let mail = Mail::new(
-            inbox_core::Settings::default(),
-            inbox_core::time::LocalClock::new(1_700_000_000_000, 0),
-            &std::collections::HashMap::new(),
-        );
-        let mut rt = rune::Runtime::new(
-            SettingsHost { mail, dispatched: Vec::new() },
-            build_appearance,
-            (720.0, 1200.0),
-            rune::Env::new(false, 1.0),
-        );
-        rt.frame(0.0);
-
-        let click_key = |rt: &mut rune::Runtime<SettingsHost>, key: &str| {
-            let el = rt
-                .elements()
-                .into_iter()
-                .find(|e| e.key.as_deref() == Some(key))
-                .unwrap_or_else(|| panic!("expected element with key `{key}` to render"));
-            let cx = el.rect[0] + el.rect[2] * 0.5;
-            let cy = el.rect[1] + el.rect[3] * 0.5;
-            rt.pointer_move(cx, cy);
-            rt.pointer_down(cx, cy);
-            rt.pointer_up(cx, cy);
-            rt.frame(0.0);
-        };
-
-        assert!(
-            rt.elements().iter().any(|e| e.key.as_deref() == Some("view-layout-Split")),
-            "Split layout card should render in Appearance"
-        );
-        assert!(
-            rt.elements().iter().any(|e| e.key.as_deref() == Some("view-layout-Zen")),
-            "Always Zen layout card should render in Appearance"
-        );
-
-        click_key(&mut rt, "view-layout-Zen");
-        assert_eq!(rt.state.mail.settings().view_layout, ViewLayout::Zen);
-        assert!(matches!(rt.state.dispatched.last(), Some(Event::SetViewLayout(ViewLayout::Zen))));
-
-        click_key(&mut rt, "view-layout-Split");
-        assert_eq!(rt.state.mail.settings().view_layout, ViewLayout::Split);
-        assert!(matches!(rt.state.dispatched.last(), Some(Event::SetViewLayout(ViewLayout::Split))));
-
-        // Row layout segmented control: renders Auto / 2 lines / 1 line and dispatches SetRowLines.
-        let click_radio = |rt: &mut rune::Runtime<SettingsHost>, label: &str| {
-            let el = rt
-                .elements()
-                .into_iter()
-                .find(|e| e.role == "radio" && e.label.as_deref() == Some(label))
-                .unwrap_or_else(|| panic!("expected radio `{label}` to render"));
-            let cx = el.rect[0] + el.rect[2] * 0.5;
-            let cy = el.rect[1] + el.rect[3] * 0.5;
-            rt.pointer_move(cx, cy);
-            rt.pointer_down(cx, cy);
-            rt.pointer_up(cx, cy);
-            rt.frame(0.0);
-        };
-
-        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("row-lines")), "Row layout row should render in Appearance");
-        for label in ["Auto", "2 lines", "1 line"] {
-            assert!(
-                rt.elements().iter().any(|e| e.role == "radio" && e.label.as_deref() == Some(label)),
-                "Row layout option `{label}` should render"
-            );
-        }
-        assert_eq!(rt.state.mail.settings().row_lines, RowLines::TwoLine);
-
-        click_radio(&mut rt, "Auto");
-        assert_eq!(rt.state.mail.settings().row_lines, RowLines::Auto);
-        assert!(matches!(rt.state.dispatched.last(), Some(Event::SetRowLines(RowLines::Auto))));
-
-        click_radio(&mut rt, "1 line");
-        assert_eq!(rt.state.mail.settings().row_lines, RowLines::OneLine);
-        assert!(matches!(rt.state.dispatched.last(), Some(Event::SetRowLines(RowLines::OneLine))));
-
-        click_radio(&mut rt, "2 lines");
-        assert_eq!(rt.state.mail.settings().row_lines, RowLines::TwoLine);
-        assert!(matches!(rt.state.dispatched.last(), Some(Event::SetRowLines(RowLines::TwoLine))));
-    }
 
     #[test]
     fn model_picker_curates_latest_per_family_and_offers_show_more() {
@@ -5643,222 +3157,4 @@ mod tests {
         assert!(expanded_ids.contains(&"claude-3-5-haiku-20241022"));
     }
 
-    #[test]
-    fn modal_geometry_scales_reactively_across_window_sizes() {
-        let safe_top = 28.0;
-        let compact = modal_geometry(800.0, 600.0, safe_top, 0.0);
-        let standard = modal_geometry(1216.0, 808.0, safe_top, 0.0);
-        let large = modal_geometry(1920.0, 1200.0, safe_top, 0.0);
-
-        // Modal dimensions grow smoothly from compact -> standard -> large within ergonomic bounds.
-        assert!(compact.modal_w < standard.modal_w);
-        assert!(standard.modal_w < large.modal_w);
-        assert!(compact.modal_h < standard.modal_h);
-        assert!(standard.modal_h < large.modal_h);
-
-        // Ergonomic bounds & two-pane activation on desktop sizes.
-        assert!(compact.two_pane);
-        assert!(standard.two_pane);
-        assert!(large.two_pane);
-        assert!(compact.modal_w >= TWO_PANE_MIN_W && compact.modal_w <= MODAL_MAX_W);
-        assert_eq!(large.modal_w, MODAL_MAX_W);
-        assert_eq!(large.modal_h, MODAL_MAX_H);
-
-        // Outer margins breathe with window size instead of staying rigidly constant.
-        let compact_margin_x = (800.0 - compact.modal_w) * 0.5;
-        let standard_margin_x = (1216.0 - standard.modal_w) * 0.5;
-        let large_margin_x = (1920.0 - large.modal_w) * 0.5;
-        assert!(compact_margin_x >= compact.pad_x);
-        assert!(compact_margin_x < standard_margin_x);
-        assert!(standard_margin_x < large_margin_x);
-
-        let compact_margin_y = ((600.0 - safe_top) - compact.modal_h) * 0.5;
-        let standard_margin_y = ((808.0 - safe_top) - standard.modal_h) * 0.5;
-        let large_margin_y = ((1200.0 - safe_top) - large.modal_h) * 0.5;
-        assert!(compact_margin_y >= compact.pad_y);
-        assert!(compact_margin_y < standard_margin_y);
-        assert!(standard_margin_y < large_margin_y);
-
-        // Internal pane geometry scales cleanly with modal width.
-        assert!(compact.sidebar_w < standard.sidebar_w);
-        assert!(standard.sidebar_w < large.sidebar_w);
-        assert!(compact.content_w < standard.content_w);
-        assert!(standard.content_w < large.content_w);
-    }
-
-    #[test]
-    fn modal_geometry_never_overflows_narrow_or_tiny_windows() {
-        for (w, h) in [(320.0, 400.0), (500.0, 520.0), (680.0, 580.0), (900.0, 640.0)] {
-            let safe_top = 28.0;
-            let geo = modal_geometry(w, h, safe_top, 0.0);
-            assert!(geo.modal_w <= w - geo.pad_x * 2.0 + 0.01, "width overflow at {w}x{h}");
-            assert!(
-                geo.modal_h <= (h - safe_top) - geo.pad_y * 2.0 + 0.01,
-                "height overflow at {w}x{h}"
-            );
-            assert!(geo.modal_w > 0.0 && geo.modal_h > 0.0);
-        }
-        // Narrow window collapses to single-pane compact layout.
-        let narrow = modal_geometry(560.0, 560.0, 28.0, 0.0);
-        assert!(!narrow.two_pane);
-        assert_eq!(narrow.sidebar_w, 0.0);
-    }
-
-    #[test]
-    #[allow(clippy::expect_used, clippy::unwrap_used)]
-    fn quiet_hours_controls_render_toggle_and_dispatch_schedule_changes() {
-        struct GeneralHost {
-            mail: Mail,
-            mac: MacState,
-            remote: crate::remote::Remote,
-            dispatched: Vec<Event>,
-        }
-        impl Host for GeneralHost {
-            fn mail(&self) -> &Mail { &self.mail }
-            fn send(&mut self, event: Event, _tx: &mut Tx) {
-                self.dispatched.push(event.clone());
-                let _ = self.mail.step(event, 0.0);
-            }
-            fn send_quiet(&mut self, event: Event) {
-                self.dispatched.push(event.clone());
-                let _ = self.mail.step(event, 0.0);
-            }
-            fn reply_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn thread_find(&self) -> &rune::TextEdit { unreachable!() }
-            fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
-            fn accounts(&self) -> &crate::accounts::Accounts { unreachable!() }
-            fn mac(&self) -> crate::native::MacState { self.mac.clone() }
-            fn send_when_read(&mut self, _: inbox_api::Key, _: Event, _: &mut Tx) {}
-            fn set_mac(&mut self, _: crate::native::MacChange, _: &mut Tx) {}
-            fn remote_act(&mut self, _: crate::remote::Act, _: &mut Tx) {}
-            fn remote_back(&mut self) -> bool { false }
-            fn servers_act(&mut self, _: crate::servers::Act, _: &mut Tx) {}
-            fn invite_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn mac_name_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn form_edit(&mut self, _: crate::accounts::Field) -> &mut rune::TextEdit { unreachable!() }
-            fn rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn client_rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn account(&mut self, _: crate::accounts::Action, _: &mut Tx) {}
-            fn html(&self) -> &crate::html::Html { unreachable!() }
-            fn html_mut(&mut self) -> &mut crate::html::Html { unreachable!() }
-            fn html_event(&mut self, _: inbox_html_rune::HtmlViewEvent, _: &mut Tx) {}
-            fn composer(&self) -> &crate::compose::Composer { unreachable!() }
-            fn compose_mut(&mut self) -> &mut crate::compose::Composer { unreachable!() }
-            fn compose_edit(&mut self, _: crate::compose::Field) -> &mut rune::TextEdit { unreachable!() }
-            fn compose_edited(&mut self, _: crate::compose::Field, _: &mut Tx) {}
-            fn compose_enter(&mut self, _: crate::compose::Field) {}
-            fn compose_suggest(&mut self, _: crate::compose::Field, _: i32) -> bool { false }
-            fn compose_accept(&mut self, _: crate::compose::Field) -> bool { false }
-            fn compose_hide_people(&mut self) {}
-            fn compose_pick(&mut self, _: crate::compose::Field, _: String) {}
-            fn compose_remove(&mut self, _: crate::compose::Field, _: usize) {}
-            fn compose_toggle(&mut self, _: bool) {}
-            fn compose_show_bcc(&mut self) {}
-            fn compose_keep_this(&mut self) {}
-            fn compose_open_other(&mut self, _: &mut Tx) {}
-            fn compose_paste(&mut self, _: crate::compose::Field, _: &str) {}
-            fn compose_line(&mut self, _: &str) {}
-            fn compose_attach(&mut self, _: &[std::path::PathBuf], _: &mut Tx) {}
-            fn compose_attach_picture(&mut self, _: &[u8], _: &mut Tx) {}
-            fn compose_unattach(&mut self, _: usize, _: &mut Tx) {}
-            fn compose_all_files(&mut self) {}
-            fn opener_blocks(&mut self, _: &rune::KeyEvent, _: &Tx) -> bool { false }
-            fn cancel_remove(&mut self) -> bool { false }
-            fn signature_edit(&mut self, _: &str) -> &mut rune::TextEdit { unreachable!() }
-            fn signature_changed(&mut self, _: &str, _: &mut Tx) {}
-            fn signature_open(&mut self, _: Option<String>, _: &mut Tx) {}
-            fn set_default_from(&mut self, _: &str, _: &str, _: &mut Tx) {}
-            fn opencode_edit(&mut self) -> &mut crate::mail::OpenCodeState { unreachable!() }
-            fn compose_moving(&mut self, _: f64) {}
-            fn compose_from_open(&mut self) {}
-            fn compose_from_typed(&mut self, _: &str) -> String { String::new() }
-            fn compose_later_open(&mut self, _: bool) {}
-            fn compose_later(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn compose_later_unread(&mut self) {}
-            fn compose_from(&mut self, _: String, _: String) {}
-            fn writer_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-            fn snippet_edit(&mut self, _: bool) -> &mut rune::TextEdit { unreachable!() }
-            fn rule_edit(&mut self, _: crate::mail::rules::Field) -> &mut rune::TextEdit { unreachable!() }
-            fn agents_act(&mut self, _: crate::agents::Act, _: &mut Tx) {}
-            fn settings_section(&self) -> Section { Section::General }
-            fn set_settings_section(&mut self, _: Section) {}
-            fn settings_search(&self) -> &rune::TextEdit { unreachable!() }
-            fn settings_search_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
-        }
-
-        fn build_general(s: &GeneralHost, cx: &mut rune::Cx<GeneralHost>) -> El {
-            let settings = s.mail.settings();
-            let look = theme::begin(cx, false, &settings.theme, settings.accent, s.mail.clock());
-            let k = theme::kit(look);
-            general_section::<GeneralHost>(&k, &s.mail, &s.mac, &s.remote, 640.0)
-        }
-
-        let mail = Mail::new(
-            inbox_core::Settings::default(),
-            inbox_core::time::LocalClock::new(1_700_000_000_000, 0),
-            &std::collections::HashMap::new(),
-        );
-        let mac = MacState {
-            prefs: crate::native::Prefs::default(),
-            permission: inbox_mac::Permission::Allowed,
-            login: inbox_mac::LoginItem::Off,
-            login_error: None,
-            mail_links: inbox_mac::MailLinks::Unknown,
-            update: crate::native::Update::Off,
-        };
-        let mut rt = rune::Runtime::new(
-            GeneralHost { mail, mac, remote: crate::remote::Remote::default(), dispatched: Vec::new() },
-            build_general,
-            (720.0, 900.0),
-            rune::Env::new(false, 1.0),
-        );
-        rt.frame(0.0);
-
-        // Off by default: toggle renders, schedule rows are hidden.
-        assert!(!rt.state.mail.settings().quiet_hours.enabled);
-        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("quiet-hours-switch")));
-        assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("quiet-hours-start")));
-
-        // Clicking the switch enables Quiet hours and reveals Hours + Days controls.
-        let sw = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("quiet-hours-switch"))
-            .expect("quiet-hours-switch");
-        let (cx, cy) = (sw.rect[0] + sw.rect[2] * 0.5, sw.rect[1] + sw.rect[3] * 0.5);
-        rt.pointer_move(cx, cy);
-        rt.pointer_down(cx, cy);
-        rt.pointer_up(cx, cy);
-        rt.frame(0.0);
-
-        assert!(rt.state.mail.settings().quiet_hours.enabled);
-        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("quiet-hours-start")));
-        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("quiet-hours-end")));
-
-        // The new rows fade in where they stand; until then there's nothing drawn to click, and at
-        // `frame(0.0)` no time passes for them to.
-        for _ in 0..60 {
-            rt.frame(1.0 / 60.0);
-        }
-
-        // Clicking Weekdays updates QuietHours.days via Event::SetQuietHours.
-        let wd = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.role == "radio" && e.label.as_deref() == Some("Weekdays"))
-            .expect("Weekdays radio");
-        let (wx, wy) = (wd.rect[0] + wd.rect[2] * 0.5, wd.rect[1] + wd.rect[3] * 0.5);
-        rt.pointer_move(wx, wy);
-        rt.pointer_down(wx, wy);
-        rt.pointer_up(wx, wy);
-        rt.frame(0.0);
-
-        assert_eq!(rt.state.mail.settings().quiet_hours.days, QuietDays::Weekdays);
-        assert!(matches!(
-            rt.state.dispatched.last(),
-            Some(Event::SetQuietHours(q)) if q.enabled && q.days == QuietDays::Weekdays
-        ));
-    }
 }

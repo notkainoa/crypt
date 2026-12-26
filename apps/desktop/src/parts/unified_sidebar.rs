@@ -2146,7 +2146,7 @@ fn streaming_turn_view<S: UnifiedHost>(k: &Kit, mail: &Mail, state: &UnifiedSide
     if let Some((code, message)) = &state.streaming_error {
         let not_configured = code == "notConfigured";
         let err_text = if not_configured {
-            "Connect an AI provider in Settings › AI to ask about your mail.".to_owned()
+            "Connect an AI provider in Settings › Sorting and AI to ask about your mail.".to_owned()
         } else if message.is_empty() {
             "Couldn't complete the answer.".to_owned()
         } else {

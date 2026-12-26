@@ -644,9 +644,11 @@ fn foot<S: Host>(k: &Kit, mail: &Mail, s: &m::Sheet) -> El {
 }
 
 const RULES_DO: &str = "Rules act on new mail as it arrives. Anything a rule does can be undone here.";
+const NO_RULES: &str = "None of your own yet. Make one here, or move a mail and press “Always put …’s mail in …”.";
 
-/// Settings › Rules.
-pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
+/// Settings › Your own rules: the ones written, and with them `learned`, where a sender's mail always
+/// goes. They are kept in two places; to the person they are one list.
+pub fn section<S: Host>(k: &Kit, mail: &Mail, learned: Vec<El>) -> El {
     let i = theme::ink(k.dark);
     let rules = mail.rules();
     let mut c = col().key("rules-section").w_full().gap(2.0).child(
@@ -774,7 +776,10 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
                 )),
         );
     }
-    c = c.child(list);
+    if learned.is_empty() && kept.rules.iter().all(|r| r.id == r::COLD_SALES_TEMPLATE_ID) {
+        list = list.child(text(NO_RULES).key("rules-none").font(ty::META).color(i.muted).wrap().w_full().px(12.0).py(8.0));
+    }
+    c = c.child(list.children(learned));
     if kept.runs.is_empty() {
         return c;
     }

@@ -13,6 +13,7 @@
 //! Files: this one (state, the clock, what's pressed), `sim.rs` (what moves), `play.rs` (the
 //! practice inbox), `view.rs` (what's drawn), `scenes.rs` (stills and rehearsals).
 
+mod layouts;
 mod open;
 mod play;
 pub mod scenes;

@@ -12,6 +12,10 @@ pub(crate) enum Said {
     NoBrowser,
     Failed,
     Away,
+    /// The AI was turned off before anything was asked, or while the agent was at it: then the list may
+    /// have heard already.
+    Off,
+    Stopped,
 }
 
 /// The user every call is made as.
@@ -280,7 +284,7 @@ pub(super) async fn unsubscribe(
         Ok(id) => id,
         Err(outcome) => return outcome,
     };
-    let mut answer = Said::Failed;
+    let mut answer = if connected() { Said::Failed } else { Said::Off };
     if connected() && server.ask(&id, &prompt(url, address)).await {
         let stopped = async {
             while connected() {
@@ -291,7 +295,10 @@ pub(super) async fn unsubscribe(
             idle = server.idle(&id) => idle,
             () = stopped => false,
         };
-        if idle {
+        if !connected() {
+            answer = Said::Stopped;
+            server.interrupt(&id).await;
+        } else if idle {
             answer = server.reply(&id).await.map_or(Said::Failed, |text| said(&text));
         } else {
             server.interrupt(&id).await;

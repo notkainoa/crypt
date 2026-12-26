@@ -178,7 +178,7 @@ pub enum ProviderError {
     #[error("Malformed provider response: {0}")]
     Malformed(String),
     /// This computer's OpenCode isn't there, or what has its port isn't it.
-    #[error("OpenCode isn't running. Start it in Settings › AI.")]
+    #[error("OpenCode isn't running. Start it in Settings › Sorting and AI.")]
     OpenCodeAway,
     #[error("Cancelled")]
     Cancelled,
@@ -690,7 +690,7 @@ fn classify_reqwest_error_with_key(
             redact_secrets(base_url, active_key)
         )
     } else if provider == AiProviderId::OpenCode && (refused || clean.is_connect()) {
-        "OpenCode isn't running. Start it in Settings › AI.".to_owned()
+        "OpenCode isn't running. Start it in Settings › Sorting and AI.".to_owned()
     } else if clean.is_timeout() {
         format!("Request to {} timed out. Try again.", provider.label())
     } else if clean.is_connect() || refused || dns {
@@ -763,7 +763,7 @@ pub(crate) fn classify_http_error(
     let lower = snippet.to_ascii_lowercase();
     match status.as_u16() {
         401 => ProviderError::Auth(format!(
-            "Invalid API key for {}. Check your key in Settings → AI.",
+            "Invalid API key for {}. Check your key in Settings › Sorting and AI.",
             provider.label()
         )),
         403 => ProviderError::Auth(format!(
@@ -1737,7 +1737,7 @@ fn opencode_refused(status: reqwest::StatusCode, bytes: &[u8], password: &str) -
     let words = redact_secrets(said.message.trim(), Some(password));
     let or = |other: &str| if words.is_empty() { other.to_owned() } else { words.clone() };
     match (status.as_u16(), said.reason.as_str()) {
-        (401 | 403, _) => ProviderError::Auth("OpenCode didn't accept the connection. Connect again in Settings › AI.".into()),
+        (401 | 403, _) => ProviderError::Auth("OpenCode didn't accept the connection. Connect again in Settings › Sorting and AI.".into()),
         (404, _) => ProviderError::ModelGone(AiProviderId::OpenCode.label()),
         (_, "authentication") => ProviderError::Auth(format!("Sign in to this model's provider in OpenCode. {words}").trim().to_owned()),
         (429, _) | (_, "rate_limit" | "overloaded") => ProviderError::RateLimited {

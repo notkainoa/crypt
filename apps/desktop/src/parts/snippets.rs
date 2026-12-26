@@ -172,6 +172,7 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> El {
                 .caret(i.text, k.selection())
                 .label(w::SNIPPET_NAME)
                 .on_edit(|s: &mut S| s.snippet_edit(false))
+                .on_input_key(super::settings::field_escape::<S>)
                 .on_input_change(|s: &mut S, tx: &mut Tx| s.send(Event::Snippet(Act::Edited), tx));
             let text_field = rune::text_input(&c.snippets.text, ty::ROW)
                 .key("snippet-text")
@@ -183,6 +184,7 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> El {
                 .label(w::SNIPPET_TEXT)
                 .spellcheck(mail.settings().spellcheck)
                 .on_edit(|s: &mut S| s.snippet_edit(true))
+                .on_input_key(super::settings::field_escape::<S>)
                 .on_input_change(|s: &mut S, tx: &mut Tx| s.send(Event::Snippet(Act::Edited), tx))
                 .on_submit(|s: &mut S, tx: &mut Tx| {
                     s.snippet_edit(true).insert("\n");

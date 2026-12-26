@@ -44,6 +44,7 @@ fn alone(name: &str) -> bool {
         // Which jobs break, for the test that writes it.
         .env("INBOX_TEST_JOBS_BREAK", home.join("breaks"))
         .env_remove("SHELL")
+        .envs((name == "clearing_the_key_turns_sorting_off_whatever_else_there_is").then_some(("OPENROUTER_API_KEY", "sk-from-the-environment")))
         .envs((name == "a_script_that_needs_the_shells_path_starts").then_some(("SHELL", "/bin/bash")))
         .status()
         .expect("run");
@@ -472,7 +473,7 @@ fn no_ai_stops_the_agent_that_unsubscribes() {
         Event::Reply { id: got, result } if got == id => Some(result),
         _ => None,
     });
-    assert!(answer.is_err() && since.elapsed() < Duration::from_secs(5), "{answer:?} after {:?}", since.elapsed());
+    assert!(matches!(&answer, Err(Fault::Provider(why)) if why.reason == "unsubscribeStopped") && since.elapsed() < Duration::from_secs(5), "{answer:?} after {:?}", since.elapsed());
     assert!(went("/interrupt"), "the agent goes on: {:?}", it.paths.lock().expect("paths"));
 }
 
@@ -529,6 +530,106 @@ fn no_ai_refuses_a_connection() {
     // Chosen again, it connects as ever.
     assert!(!app.choose().off);
     assert!(app.opencode(CONNECT).on);
+}
+
+/// A model that only sorts in place of one that writes: what came since OpenCode was connected isn't new,
+/// and stays. So too by the command that names the sorting model.
+#[test]
+fn another_kind_of_model_begins_from_now() {
+    if !alone("another_kind_of_model_begins_from_now") {
+        return;
+    }
+    let it = StandIn::default().start();
+    register(&registration(), it.port, me());
+    let sorts_only = "opencode/jev-1.13-free";
+    let pick: [Command; 2] = [
+        Command::AiConfigSet(AiConfigPatch { triage_model: Some(sorts_only.into()), ..AiConfigPatch::default() }),
+        Command::SetOpenCodeModel { provider: "opencode".into(), id: "jev-1.13-free".into() },
+    ];
+    let decided = |it: &StandIn| it.asked().iter().filter(|(path, _)| path.ends_with("/generate/decisions")).count();
+    for (n, pick) in pick.into_iter().enumerate() {
+        let mut app = App::open();
+        app.choose();
+        assert!(app.opencode(CONNECT).on);
+        app.ask(Command::AiFetchModels { provider: AiProviderId::OpenCode, force_refresh: true });
+        app.set(AiConfigPatch { triage_model: Some("mine/plain-1".into()), auto_triage: Some(true), ..AiConfigPatch::default() });
+        drop(app);
+        deliver_some(2 * n + 1);
+        let mut app = App::open();
+        std::thread::sleep(Duration::from_millis(800));
+        let before = decided(&it);
+        app.ask(pick);
+        std::thread::sleep(Duration::from_millis(2000));
+        assert_eq!(decided(&it), before, "{n}: mail from before the change went out");
+        drop(app);
+        deliver_some(2 * n + 2);
+        let app = App::open();
+        let end = Instant::now() + Duration::from_secs(8);
+        while decided(&it) == before && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(decided(&it), before + 1, "{n}: what comes from then on goes");
+        drop(app);
+    }
+}
+
+/// Clearing the key turns sorting off, also where the environment has another: the person sees that one
+/// first, and nothing goes out with it before they say so.
+#[test]
+fn clearing_the_key_turns_sorting_off_whatever_else_there_is() {
+    if !alone("clearing_the_key_turns_sorting_off_whatever_else_there_is") {
+        return;
+    }
+    let it = StandIn::default().start();
+    let mut app = App::open();
+    let key = || Command::AiKeySet { provider: AiProviderId::OpenRouter, key: "sk-typed".to_owned().into() };
+    app.ask(key());
+    app.set(AiConfigPatch { provider: Some(AiProviderId::OpenRouter), custom_base_url: Some(format!("http://127.0.0.1:{}", it.port)), auto_triage: Some(true), ..AiConfigPatch::default() });
+    assert!(app.config().auto_triage);
+    app.ask(Command::AiKeyClear { provider: AiProviderId::OpenRouter });
+    let now = app.config();
+    assert_eq!((now.key_source, now.auto_triage), (inbox_api::KeySource::Env, false));
+    let calls = it.calls.load(Ordering::SeqCst);
+    drop(app);
+    deliver();
+    let _app = App::open();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(it.calls.load(Ordering::SeqCst), calls);
+}
+
+/// A server on another computer is there again once OpenCode is chosen again: its address and password
+/// stay, as the others' keys do. Disconnecting it forgets both, as ever.
+#[test]
+fn no_ai_keeps_the_way_to_another_server() {
+    if !alone("no_ai_keeps_the_way_to_another_server") {
+        return;
+    }
+    let it = StandIn::default().start();
+    let mut app = App::open();
+    app.choose();
+    let there = format!("http://127.0.0.1:{}", it.port);
+    let connect = |password: Option<&str>| Command::ConnectOpenCode { address: Some(there.clone()), password: password.map(|p| p.to_owned().into()) };
+    assert!(app.opencode(connect(Some(PASSWORD))).on);
+    app.no_ai();
+    let seen = app.opencode(Command::OpenCodeStatus);
+    assert_eq!((seen.on, seen.address.as_deref()), (false, Some(there.as_str())));
+    app.choose();
+    assert!(app.opencode(connect(None)).on, "its password is still kept");
+    let seen = app.opencode(Command::DisconnectOpenCode);
+    assert_eq!((seen.on, seen.address), (false, None));
+    assert!(!app.opencode(connect(None)).on);
+    // Forgotten as well once another is connected, here this computer's own.
+    assert!(app.opencode(connect(Some(PASSWORD))).on);
+    register(&registration(), it.port, me());
+    assert!(app.opencode(CONNECT).on);
+    app.opencode(Command::DisconnectOpenCode);
+    assert!(!app.opencode(connect(None)).on);
+    // And not only forgotten: kept while it isn't connected, it can be let go from there.
+    assert!(app.opencode(connect(Some(PASSWORD))).on);
+    app.no_ai();
+    app.choose();
+    assert_eq!(app.opencode(Command::DisconnectOpenCode).address, None);
+    assert!(!app.opencode(connect(None)).on);
 }
 
 /// Both kept, as an earlier version leaves them when OpenCode is connected in it: "No AI" holds.
@@ -818,7 +919,13 @@ fn new_mail_waits_for_the_switch() {
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(it.asked(), [], "new mail went out with sorting by itself off");
 
+    // Turned on, by whoever and however: what came before stays, and what comes from then on goes.
     app.set(AiConfigPatch { auto_triage: Some(true), chat_model: Some("mine/plain-1".into()), ..AiConfigPatch::default() });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(it.asked(), [], "mail from before it was turned on went out");
+    drop(app);
+    deliver_some(2);
+    let mut app = App::open();
     let end = Instant::now() + Duration::from_secs(8);
     while it.asked().is_empty() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
@@ -859,6 +966,16 @@ fn turned_on_from_now_what_came_before_stays() {
     }
     let asked = it.asked();
     assert_eq!(asked.len(), 1, "{asked:?}");
+    drop(_app);
+    // Off for a while, and on again: what came meanwhile stays too.
+    let mut app = App::open();
+    app.set(AiConfigPatch { auto_triage: Some(false), ..AiConfigPatch::default() });
+    drop(app);
+    deliver_some(3);
+    let mut app = App::open();
+    app.set(AiConfigPatch { auto_triage: Some(true), from_now: true, ..AiConfigPatch::default() });
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(it.asked().len(), 1, "mail from while it was off went out");
 }
 
 /// What isn't asked for by a press waits for the switch, or stays within the day's limit.
@@ -1133,9 +1250,14 @@ fn what_still_waits_stops_with_the_switch() {
     app.set(AiConfigPatch { auto_triage: Some(false), ..AiConfigPatch::default() });
     std::thread::sleep(Duration::from_millis(1300));
     assert_eq!(it.asked().len(), 4, "went on with sorting off");
-    // On again, the rest is read; and Disconnect stops it as well.
+    // On again, what comes from then on is read, not the rest; and Disconnect stops it as well.
     it.asked.lock().expect("asked").clear();
     app.set(AiConfigPatch { auto_triage: Some(true), ..AiConfigPatch::default() });
+    std::thread::sleep(Duration::from_millis(1300));
+    assert_eq!(it.asked().len(), 0, "the rest went out after all");
+    drop(app);
+    deliver_some(16);
+    let mut app = App::open();
     first_wave();
     app.opencode(Command::DisconnectOpenCode);
     std::thread::sleep(Duration::from_millis(1300));

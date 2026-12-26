@@ -190,10 +190,10 @@ pub(super) fn untriaged_mark(k: &Kit, mail: &Mail, t: &Summary, compact: bool) -
         return None;
     }
     let (label, tip) = match state {
-        None => ("Not sorted", "The AI hasn't sorted this yet. Sort the rest in Settings › AI does it now."),
+        None => ("Not sorted", "The AI hasn't sorted this yet. Sort older mail again in Settings › Sorting and AI does it now."),
         Some(TriageState::Pending) => ("Waiting for AI", "The AI sorts this soon."),
         Some(TriageState::Stale) => ("Waiting for AI", "New mail came. The AI looks at it again soon."),
-        Some(TriageState::Failed) => ("Not sorted", "The AI couldn't sort this. Press Sort the rest in Settings › AI to try again."),
+        Some(TriageState::Failed) => ("Not sorted", "The AI couldn't sort this. Press Sort older mail again in Settings › Sorting and AI to try again."),
         Some(TriageState::Ready | TriageState::Seeded) => return None,
     };
     let i = theme::ink(k.dark);

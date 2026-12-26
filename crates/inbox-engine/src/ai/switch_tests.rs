@@ -95,8 +95,12 @@ impl Provider {
 
 struct Folder(PathBuf);
 impl Drop for Folder {
+    /// The engine closes its files a moment after it is told to stop, and Windows removes none that is open.
     fn drop(&mut self) {
-        let _gone = std::fs::remove_dir_all(&self.0);
+        let until = Instant::now() + Duration::from_secs(10);
+        while std::fs::remove_dir_all(&self.0).is_err() && self.0.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -161,7 +165,7 @@ impl App {
         App::with(name, address, 0, false, TriageCatchupScope::default())
     }
     fn with(name: &str, address: &str, days: i64, trash: bool, scope: TriageCatchupScope) -> App {
-        let folder = Folder(std::env::temp_dir().join(format!("aplos-ai-switch-{name}-{}", std::process::id())));
+        let folder = Folder(std::env::temp_dir().join(format!("aplos-ai-switch-{name}-{}", uuid::Uuid::new_v4())));
         seed(&folder.0, days, trash);
         let mut app = App::open(folder);
         app.key("sk-one");
@@ -465,6 +469,7 @@ fn a_first_key_doesnt_start_the_sorting() {
     app.key("sk-two");
     assert!(config(&mut app).auto_triage, "another key for the same work");
     app.ask(Command::AiKeyClear { provider: AiProviderId::OpenAi });
+    assert!(!config(&mut app).auto_triage, "with its last key gone it sorts nothing, nor once one turns up");
     app.settled();
     let before = provider.calls();
     app.set(AiConfigPatch { auto_triage: Some(true), ..AiConfigPatch::default() });

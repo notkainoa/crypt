@@ -225,7 +225,7 @@ impl Worker {
         // No AI is none at all: OpenCode, which can be connected beside another one or is being
         // connected right now, goes too, and what was asked a moment ago isn't waited for.
         if preview.off && (patch.off == Some(true) || !current.off) {
-            self.open_disconnect()?;
+            self.open_ends_with_no_ai()?;
             self.throw_away_what_was_asked();
         }
         let base_url_changed = patch.clear_custom_base_url
@@ -243,8 +243,14 @@ impl Worker {
             self.triage.model_cache.remove(&saved.provider);
         }
         self.triage.auth_paused = None;
-        if patch.from_now && saved.auto_triage {
-            self.open_from_now();
+        if saved.auto_triage && saved.provider == AiProviderId::OpenCode {
+            // Whoever asks: what an OpenCode model that only sorts gets is new mail, and new is what
+            // comes from the moment it begins, or gets more to read (turned on, one more account, or in
+            // place of a model that writes, which had what was here from the catch-up).
+            let one_more = patch.set_account_enabled.as_ref().is_some_and(|(_, on)| *on);
+            if patch.from_now || auto_triage_starts || one_more || self.open_only_sorts_now(&current.triage_model, &saved.triage_model) {
+                self.open_from_now();
+            }
         }
         if saved.provider != current.provider || saved.off != current.off {
             // Sorting again with another AI, or none, is no second press of the same.
@@ -354,10 +360,15 @@ impl Worker {
         if self.triage.auth_paused == Some(provider) {
             self.triage.auth_paused = None;
         }
-        // (A key from the environment may take its place.)
         if cfg.provider == provider {
             self.triage_from_anew();
-            self.aplos_asks_another(cfg.auto_triage);
+            // Sorting is off with it, also where one from the environment takes its place: the person sees
+            // that one now, and turns it on again if it is meant.
+            if cfg.auto_triage {
+                self.store.patch_ai_config(&AiConfigPatch { auto_triage: Some(false), ..AiConfigPatch::default() }, submission::now())?;
+            }
+            self.aplos_asks_another(false);
+            self.emit_triage_progress(true, None);
         }
         Ok(Answer::AiConfig(self.aplos_config_view()?))
     }

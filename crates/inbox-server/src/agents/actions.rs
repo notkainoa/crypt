@@ -32,7 +32,7 @@ const FILE: &str = "actions.json";
 const ACTIONS: usize = 30;
 const CONVERSATIONS: usize = 50;
 /// What an OpenCode action says when it can't run, and what a read that failed says.
-const CONNECT: &str = "Connect OpenCode in Settings › OpenCode first.";
+const CONNECT: &str = "Connect OpenCode in Settings › Sorting and AI first.";
 const UNREAD: &str = "Aplos Mail couldn't read that conversation.";
 /// What a copy answers, and what an actions.json that isn't one says.
 const COPIED: &str = "Copied as Markdown.";
@@ -272,7 +272,7 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
 /// are held to the same rules.
 async fn set_actions(served: &Served, agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
     if !agents.clients.allows(&caller.client, Tier::Manage) {
-        return Ok(refusal(format!("Changing the setup is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › Agents.", caller.name)));
+        return Ok(refusal(format!("Changing the setup is off for {} on this Mac. The person can allow it in Aplos Mail › Settings › More › AI tools that use your mail.", caller.name)));
     }
     if arguments.get("actions").is_none() {
         return Err(CallError::Invalid("actions is needed.".into()));
@@ -377,7 +377,7 @@ fn builtin() -> Vec<Action> {
     ]
 }
 
-/// Whether the person pressed Connect in Settings › OpenCode: an action that sends to OpenCode is
+/// Whether the person pressed Connect in Settings › AI: an action that sends to OpenCode is
 /// available only then, as a hook's is used only then.
 async fn connected(served: &Served) -> bool {
     matches!(ask(served, Command::OpenCodeStatus).await, Ok(Answer::OpenCode(status)) if status.on)

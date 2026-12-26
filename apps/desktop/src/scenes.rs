@@ -11,6 +11,23 @@ use crate::accounts::{Field, Kind, Status, Step};
 use crate::app::App;
 use crate::mail::{Event, Item};
 
+/// Settings with accounts of one's own, on the page that has `key`, or with `search` typed.
+fn settings_page(s: &mut App, key: &'static str, search: &str) {
+    preset(s, PresetId::Column);
+    s.mail.show_own();
+    s.remote.available = true;
+    s.step(if key == "settings-front" { Event::OpenSettings } else { Event::OpenSettingsAt(key) });
+    s.step(Event::DismissNotice);
+    crate::parts::settings::mark_section(None);
+    s.settings_search = TextEdit::new(search);
+}
+
+/// As it is once an AI is set up, sorting by itself or not. (The engine's answer is the demo's.)
+fn settings_ai(s: &mut App, key: &'static str, by_itself: bool) {
+    settings_page(s, key, "");
+    s.mail.ai.config = Some(inbox_api::AiConfigView { key_source: inbox_api::KeySource::Keychain, auto_triage: by_itself, daily_tokens_used: 18_400, ..inbox_api::AiConfigView::default() });
+}
+
 fn preset(s: &mut App, id: PresetId) {
     s.step(Event::SetPreset(id));
 }
@@ -123,7 +140,7 @@ fn scope(s: &mut App, id: &str) {
     s.step(Event::SetScope(MailScope::Mailbox(MailboxId::new(id))));
 }
 
-/// Settings › OpenCode's section in a state the engine might have answered: the sheet opened on
+/// Settings › AI's section in a state the engine might have answered: the sheet opened on
 /// it, whatever it asked the engine for has landed, and this is what it says.
 fn opencode(s: &mut App, status: inbox_api::OpenCode) {
     opencode_with(s, status, "anthropic/claude-sonnet-5-6");
@@ -730,7 +747,7 @@ pub const SCENES: &[Scene] = &[
         s.step(Event::OpenSettingsAt("ai-heading"));
         s.step(Event::DismissNotice);
     }),
-    // Settings › OpenCode, in each state it can be in.
+    // Settings › AI, in each state it can be in.
     ("settings-opencode", |s| {
         preset(s, PresetId::Column);
         opencode(s, opencode_status());
@@ -818,7 +835,7 @@ pub const SCENES: &[Scene] = &[
         preset(s, PresetId::Column);
         menu_with(s, "files");
     }),
-    // Knowing the mail: Settings › OpenCode open over the inbox, for a script to press Connect
+    // Knowing the mail: Settings › AI open over the inbox, for a script to press Connect
     // (this Mac's OpenCode as XDG_STATE_HOME has it: a stand-in in tests) and then ask.
     ("know-opencode", |s| {
         preset(s, PresetId::Column);
@@ -832,7 +849,7 @@ pub const SCENES: &[Scene] = &[
         s.scene_sort_with_opencode("standin/writes");
         s.write_scene("Saturday?", true);
     }),
-    // The same before Settings › OpenCode is connected: ⌘J says so, with Connect….
+    // The same before Settings › AI is connected: ⌘J says so, with Connect….
     ("write-reply-off", |s| {
         preset(s, PresetId::Column);
         s.write_scene("Saturday?", false);
@@ -990,7 +1007,7 @@ pub const SCENES: &[Scene] = &[
         s.agents = crate::agents::Agents::sample(vec![opencode]);
         s.agents.hooks = vec![
             hook("Beta to my script", run(RunState::Done, rfc3339(tonight), None)),
-            hook("Invoices to my session", run(RunState::Waiting, None, Some("Waits for Settings › OpenCode: Connect."))),
+            hook("Invoices to my session", run(RunState::Waiting, None, Some("Waits for Settings › Sorting and AI: Connect."))),
             hook("Everything to a command", run(RunState::Failed, rfc3339(failed), Some("It exited with 2."))),
         ];
         s.step(Event::OpenSettingsAt("agents-hooks-heading"));
@@ -1267,6 +1284,39 @@ pub const SCENES: &[Scene] = &[
         s.step(Event::OpenSettingsAt("quiet-hours"));
         s.step(Event::DismissNotice);
     }),
+    // Settings, page by page (parts/settings/pages.rs), and what its search finds.
+    ("settings-page-front", |s| settings_page(s, "settings-front", "")),
+    ("settings-page-accounts", |s| settings_page(s, "accounts-heading", "")),
+    ("settings-page-notifications", |s| settings_page(s, "mac-heading", "")),
+    ("settings-page-sorting", |s| settings_page(s, "ai-heading", "")),
+    ("settings-page-rules", |s| settings_page(s, "rules", "")),
+    ("settings-page-inbox-page", |s| settings_page(s, "inbox-heading", "")),
+    ("settings-page-writing", |s| settings_page(s, "settings-writing", "")),
+    ("settings-page-signatures-page", |s| settings_page(s, "signatures-page", "")),
+    ("settings-page-snippets", |s| settings_page(s, "snippets-heading", "")),
+    ("settings-page-look", |s| settings_page(s, "appearance-heading", "")),
+    ("settings-page-colors", |s| settings_page(s, "theme", "")),
+    ("settings-page-more", |s| settings_page(s, "advanced", "")),
+    ("settings-page-keys", |s| settings_page(s, "keyboard-heading", "")),
+    ("settings-page-pictures", |s| settings_page(s, "images", "")),
+    ("settings-page-blocked", |s| settings_page(s, "blocked-heading", "")),
+    ("settings-page-opening", |s| settings_page(s, "keep-running", "")),
+    ("settings-page-about", |s| settings_page(s, "updates", "")),
+    ("settings-page-clients", |s| settings_page(s, "clients-heading", "")),
+    ("settings-page-ai-sorts", |s| settings_ai(s, "ai-heading", true)),
+    ("settings-page-ai-asked", |s| settings_ai(s, "ai-heading", false)),
+    ("settings-page-ai-choose", |s| settings_ai(s, "ai-provider", false)),
+    ("settings-page-ai-other", |s| settings_ai(s, "ai-pick-other", false)),
+    ("settings-page-ai-more", |s| settings_ai(s, "ai-models", true)),
+    ("settings-page-ai-about", |s| settings_ai(s, "ai-personal-context-row", true)),
+    ("settings-page-ai-accounts", |s| settings_ai(s, "ai-accounts", true)),
+    ("settings-find-night", |s| settings_page(s, "settings-front", "stop buzzing me at night")),
+    ("settings-find-small", |s| settings_page(s, "settings-front", "text too small")),
+    ("settings-find-gone", |s| settings_page(s, "settings-front", "why is my mail disappearing")),
+    ("settings-find-claude", |s| settings_page(s, "settings-front", "use claude")),
+    ("settings-find-wrong", |s| settings_page(s, "settings-front", "emails going out from wrong address")),
+    ("settings-find-holiday", |s| settings_page(s, "settings-front", "vacation responder")),
+    ("settings-find-nonsense", |s| settings_page(s, "settings-front", "banana bread recipe")),
 ];
 
 /// A usual day's three: a bill, an approval and an invitation.

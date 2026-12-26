@@ -812,7 +812,7 @@ pub enum Event {
     SetSignature(String, inbox_core::Signature),
     /// Pictures from this sender show without asking (true), or ask again (false).
     TrustSender(String, bool),
-    /// Settings › OpenCode: the address and password rows shown, for a server that isn't this
+    /// Settings › AI: the address and password rows shown, for a server that isn't this
     /// Mac's.
     OpenCodeRemote,
     /// Connect, and sort new mail with one of its models: this Mac's own server, or the address
@@ -3043,7 +3043,7 @@ pub enum RepairNow {
     Refused,
 }
 
-/// Settings › OpenCode: the engine's last answer, and what the person typed for another
+/// Settings › AI: the engine's last answer, and what the person typed for another
 /// server (never the password kept: that one is the engine's).
 #[derive(Debug)]
 pub struct OpenCodeState {
@@ -3115,7 +3115,7 @@ pub struct Mail {
     image_senders: Option<Vec<String>>,
     /// Conversations currently watched by the user (always notify on new replies).
     watched_threads: std::collections::HashSet<Key>,
-    /// Settings › OpenCode's own state (`opencode`).
+    /// Settings › AI's own state (`opencode`).
     opencode: OpenCodeState,
     /// The reader's attachments: fetching, ready, saved, failed.
     files: files::Files,
@@ -5163,6 +5163,11 @@ impl Mail {
         self.dir.show_addresses(all);
         self.revs.dir += 1;
     }
+    /// A headless scene's (`Dir::show_own`).
+    pub fn show_own(&mut self) {
+        self.dir.show_own();
+        self.revs.dir += 1;
+    }
     /// A headless scene's (`Dir::show_offline`).
     pub fn show_offline(&mut self, synced_ms: i64) {
         self.dir.show_offline(synced_ms);
@@ -5860,7 +5865,7 @@ impl Mail {
     pub fn set_sorted_again_read(&mut self, at_ms: i64) {
         self.sorted_again_read = at_ms;
     }
-    /// OpenCode is connected on the server (Settings › OpenCode): its agent can unsubscribe.
+    /// OpenCode is connected on the server (Settings › AI): its agent can unsubscribe.
     pub fn agent_connected(&self) -> bool {
         self.opencode.status.as_ref().is_some_and(|s| s.on)
     }
@@ -6243,7 +6248,7 @@ impl Mail {
         self.image_senders = Some(senders);
         self.revs.reader += 1;
     }
-    /// Settings › OpenCode, and what the person typed there.
+    /// Settings › AI, and what the person typed there.
     pub fn opencode(&self) -> &OpenCodeState {
         &self.opencode
     }
@@ -6255,6 +6260,12 @@ impl Mail {
         self.opencode.busy = false;
         self.opencode.starting = false;
         self.ai.sorting_went_off |= status.sorting_off;
+        if !status.on && status.address.is_none() && self.opencode.status.as_ref().is_some_and(|s| s.address.is_some()) {
+            // Forgotten: its address isn't left standing in the field either.
+            self.opencode.remote = false;
+            self.opencode.address = rune::TextEdit::default();
+            self.opencode.password = rune::TextEdit::default();
+        }
         if status.on {
             // Connected: the typed address and password have done their work and go.
             self.opencode.remote = false;
@@ -13474,7 +13485,7 @@ impl Mail {
                     self.mark(key, unread, now, &mut fx);
                 }
             }
-            // Settings › OpenCode: the app asks the engine for these (App::send); the mail model
+            // Settings › AI: the app asks the engine for these (App::send); the mail model
             // has nothing of its own to do.
             Event::OpenCodeRemote | Event::OpenCodeConnect | Event::OpenCodeDisconnect | Event::OpenCodeStart | Event::OpenCodeLook | Event::OpenCodeGet => {}
             // Remind me if no reply: the app asks the engine (or keeps it with the message).

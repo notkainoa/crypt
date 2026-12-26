@@ -35,7 +35,7 @@ use std::time::Duration;
 
 /// Quiet footer appended in zero-key Demo mode.
 pub const DEMO_AI_FOOTER: &str =
-    "Demo AI · Add a Gemini/Anthropic/OpenAI key in Settings → AI for live models";
+    "Demo AI · Add a Gemini/Anthropic/OpenAI key in Settings › Sorting and AI for live models";
 
 /// Maximum sources included in one chat turn (`[1]..[8]`).
 const MAX_SOURCES: usize = 8;
@@ -315,7 +315,7 @@ pub async fn run_chat(mut params: ChatRunParams) -> ChatRunSettlement {
 
 /// The conversation asked about is in an account where the person switched the AI off.
 pub const ACCOUNT_OFF: &str = "accountOff";
-const ACCOUNT_OFF_SAID: &str = "AI is off for this account, so nothing was sent. You can turn it on in Settings › AI.";
+const ACCOUNT_OFF_SAID: &str = "AI is off for this account, so nothing was sent. You can turn it on in Settings › Sorting and AI.";
 
 /// The one conversation a question is about, when the box says it reads this one: then no other
 /// goes to a model. None when the question is about all mail, or asks for more of it in words.

@@ -430,7 +430,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Views",
             name: "get_reduce_motion",
-            description: "Whether slide, fold, and fade transitions are minimized across the app (Settings › Appearance › Reduce motion).",
+            description: "Whether slide, fold, and fade transitions are minimized across the app (Settings › Look › Less movement).",
             tier: Tier::Read,
             confirm: false,
             schema: object(json!({}), &[]),
@@ -439,7 +439,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Views",
             name: "set_reduce_motion",
-            description: "Turns app-wide Reduce motion on or off (Settings › Appearance › Reduce motion).",
+            description: "Turns app-wide Reduce motion on or off (Settings › Look › Less movement).",
             tier: Tier::Manage,
             confirm: false,
             schema: object(json!({"value": {"type": "boolean"}}), &["value"]),
@@ -457,7 +457,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Views",
             name: "set_view_layout",
-            description: "Sets how the window lays out the list and a conversation (Settings › Appearance › View).",
+            description: "Sets how the window lays out the list and a conversation (Settings › Look › Mail opens).",
             tier: Tier::Manage,
             confirm: false,
             schema: object(json!({"value": {"type": "string", "enum": ["zen", "split"], "description": "\"zen\": the list full width, a conversation in its place; \"split\": the list in a column, the conversation beside it."}}), &["value"]),
@@ -466,7 +466,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Views",
             name: "get_row_lines",
-            description: "How many lines each conversation row takes in mailbox lists (Settings › Appearance › Row layout): \"auto\" (1 line when wide, 2 lines in narrow panes), \"two-line\" (always 2 lines; the default), or \"one-line\" (always 1 line).",
+            description: "How many lines each conversation row takes in mailbox lists (Settings › Look › Lines for each mail): \"auto\" (1 line when wide, 2 lines in narrow panes), \"two-line\" (always 2 lines; the default), or \"one-line\" (always 1 line).",
             tier: Tier::Read,
             confirm: false,
             schema: object(json!({}), &[]),
@@ -475,7 +475,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Views",
             name: "set_row_lines",
-            description: "Sets how many lines each conversation row takes in mailbox lists (Settings › Appearance › Row layout).",
+            description: "Sets how many lines each conversation row takes in mailbox lists (Settings › Look › Lines for each mail).",
             tier: Tier::Manage,
             confirm: false,
             schema: object(json!({"value": {"type": "string", "enum": ["auto", "two-line", "one-line"], "description": "\"auto\": 1 line when wide and 2 lines in narrow panes; \"two-line\": always 2 lines; \"one-line\": always 1 line."}}), &["value"]),
