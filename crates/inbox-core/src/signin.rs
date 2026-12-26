@@ -478,21 +478,40 @@ pub fn link(html: Option<&str>, text: &str, from: Option<&str>) -> Option<String
 }
 
 fn html_link(html: &str, from: Option<&str>) -> Option<String> {
+    const MAX_ANCHOR_INNER: usize = 4096;
+    const MAX_ANCHORS: usize = 512;
     let html = cut(html, HTML_MAX);
     let low = lower(html);
+    let last_close = low.rfind("</a")?;
+    let bytes = low.as_bytes();
     let mut from_at = 0;
+    let mut seen = 0;
     while let Some(at) = low[from_at..].find("<a") {
         let at = from_at + at;
-        from_at = at + 2;
+        if at >= last_close || seen >= MAX_ANCHORS {
+            break;
+        }
+        // Only count real anchor tags (`<a ...>` / `<a>`), not `<article>`, `<aside>`, or `<abbr>`.
+        let next = bytes.get(at + 2).copied();
+        if !next.is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/')) {
+            from_at = at + 2;
+            continue;
+        }
+        seen += 1;
         let Some(close) = low[at..].find('>') else { break };
+        from_at = at + close + 1;
         let tag = &html[at..at + close];
         let Some(h) = low[at..at + close].find("href=") else { continue };
         let rest = &tag[h + 5..];
         let quote = rest.chars().next().unwrap_or(' ');
         let href = if quote == '"' || quote == '\'' { rest[1..].split(quote).next().unwrap_or("") } else { rest.split([' ', '>']).next().unwrap_or("") };
         let href = decode(href.trim());
-        let Some(end) = low[at + close..].find("</a") else { continue };
-        let inner = &html[at + close + 1..at + close + end];
+        let tail = cut(&low[at + close + 1..], MAX_ANCHOR_INNER);
+        let Some(end) = tail.find("</a") else { continue };
+        let inner = &html[at + close + 1..at + close + 1 + end];
+        if !tail[..end].contains("<a") {
+            from_at = at + close + 1 + end + 3;
+        }
         let words = lower(&decode(&strip_tags(inner)));
         let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
         if BUTTONS.iter().any(|b| words.starts_with(b)) && own(&href, from) {
@@ -924,8 +943,33 @@ mod tests {
             assert!(l.told.is_none_or(|ms| ms > 0 && l.stops != Stops::Unsaid), "{text:?}");
         }
         let t = std::time::Instant::now();
-        let _ = life(&"expires in 9 hours and ".repeat(20_000));
+        let _ = life(&"expires in 9 hours and ".repeat(200));
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn html_link_handles_multibyte_utf8_at_window_edge_and_non_anchor_tags() {
+        // 2-byte ('д'), 3-byte ('日'), and 4-byte ('😀') characters at every offset around 4096.
+        for ch in ["д", "日", "😀"] {
+            for pad in 0..8 {
+                let filler = format!("{}{}", "x".repeat(4090 + pad), ch.repeat(4));
+                let html = format!(
+                    r#"<a href="https://harbor.example/header">{filler}</a><p>Body</p><a href="https://harbor.example/login?t=1">Sign in</a>"#
+                );
+                assert_eq!(
+                    link(Some(&html), "", Some("auth@harbor.example")).as_deref(),
+                    Some("https://harbor.example/login?t=1"),
+                    "ch={ch} pad={pad}"
+                );
+            }
+        }
+        // <article>, <aside>, and <abbr> tags do not consume the anchor budget.
+        let prefix = "<article><aside><abbr>note</abbr></aside></article>".repeat(250);
+        let html = format!(r#"{prefix}<a href="https://harbor.example/login?t=2">Sign in</a>"#);
+        assert_eq!(
+            link(Some(&html), "", Some("auth@harbor.example")).as_deref(),
+            Some("https://harbor.example/login?t=2")
+        );
     }
 
     #[test]

@@ -165,17 +165,18 @@ pub(crate) fn drop_grounds(doc: &mut HtmlDocument, design: &[NodeId], white_as_p
         // reader's page when `white_as_page` is enabled.
         let _ = (&card_grounds, reference);
         let page_of_card = |p: &Painted| white_as_page && p.colour.is_some_and(page_like);
+        let mut gone_set: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
         for p in &painted {
-            if (p.page_element || around.contains(&p.id)) && !design.contains(&p.id) && page_of_card(p) {
+            if (p.page_element || around.contains(&p.id)) && !design.contains(&p.id) && page_of_card(p) && gone_set.insert(p.id) {
                 gone.push(p.id);
             }
         }
         // The same page carried on in boxes of its own beside the design (a full-width row above
         // its header, a strip below its footer): the same colour, as wide as the page, outside
         // the design.
-        let page_colours: Vec<[u8; 3]> = painted.iter().filter(|p| gone.contains(&p.id)).filter_map(|p| p.colour).collect();
+        let page_colours: std::collections::HashSet<[u8; 3]> = painted.iter().filter(|p| gone_set.contains(&p.id)).filter_map(|p| p.colour).collect();
         for p in &painted {
-            if !gone.contains(&p.id) && p.colour.is_some_and(|c| page_colours.contains(&c)) && !inside_design(p.id) && page_of_card(p) {
+            if !gone_set.contains(&p.id) && p.colour.is_some_and(|c| page_colours.contains(&c)) && !inside_design(p.id) && page_of_card(p) && gone_set.insert(p.id) {
                 gone.push(p.id);
             }
         }
@@ -184,31 +185,37 @@ pub(crate) fn drop_grounds(doc: &mut HtmlDocument, design: &[NodeId], white_as_p
         // with no card of its own), is that page carried on: left, it shows as a white patch.
         let painted_at: std::collections::HashMap<NodeId, Option<[u8; 3]>> = painted.iter().map(|p| (p.id, p.colour)).collect();
         let mut more = Vec::new();
+        let mut more_set: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
         for p in &painted {
             // White only: a grey band on a grey page is the design's when the page goes.
             let Some(c) = p.colour.filter(|c| c.iter().all(|&v| v >= 248)) else { continue };
-            if gone.contains(&p.id) || more.contains(&p.id) || design.contains(&p.id) || !inside_design(p.id) || !page_colours.iter().any(|k| k.iter().zip(c).all(|(x, y)| x.abs_diff(y) <= 2)) {
+            if gone_set.contains(&p.id) || more_set.contains(&p.id) || design.contains(&p.id) || !inside_design(p.id) || !page_colours.iter().any(|k| k.iter().zip(c).all(|(x, y)| x.abs_diff(y) <= 2)) {
                 continue;
             }
             let mut up = base.get_node(p.id).and_then(|n| n.parent);
             let mut on_gone = false;
             while let Some(a) = up {
                 if painted_at.contains_key(&a) {
-                    on_gone = gone.contains(&a) || more.contains(&a);
+                    on_gone = gone_set.contains(&a) || more_set.contains(&a);
                     break;
                 }
                 up = base.get_node(a).and_then(|n| n.parent);
             }
-            if on_gone {
+            if on_gone && more_set.insert(p.id) {
                 more.push(p.id);
             }
         }
-        gone.extend(more);
+        for id in more {
+            if gone_set.insert(id) {
+                gone.push(id);
+            }
+        }
         out.around = gone.len();
     }
     if white_as_page {
+        let gone_set: std::collections::HashSet<NodeId> = gone.iter().copied().collect();
         let small = |p: &Painted| p.h <= 2.0 || (p.h < 80.0 && p.w < reference * 0.9);
-        let rest: Vec<&Painted> = painted.iter().filter(|p| !gone.contains(&p.id)).collect();
+        let rest: Vec<&Painted> = painted.iter().filter(|p| !gone_set.contains(&p.id)).collect();
         // What the text-level `preprocess::white_only` couldn't see: colour only on small boxes,
         // or only in rules that don't apply at this width or in this appearance.
         let white = rest.iter().all(|p| small(p) || p.colour.is_some_and(page_like));
@@ -231,7 +238,7 @@ pub(crate) fn drop_grounds(doc: &mut HtmlDocument, design: &[NodeId], white_as_p
         // #F4F4F7 panel left inside stays (it went as if it were the white). A white card left
         // on a light grey page that went is still the white, as before.
         let light = |c: [u8; 3]| u32::from(c[0]) + u32::from(c[1]) + u32::from(c[2]);
-        let went = painted.iter().filter(|p| gone.contains(&p.id)).filter_map(|p| p.colour).filter(|c| page_like(*c)).max_by_key(|c| light(*c));
+        let went = painted.iter().filter(|p| gone_set.contains(&p.id)).filter_map(|p| p.colour).filter(|c| page_like(*c)).max_by_key(|c| light(*c));
         if let (Some(w), Some(m)) = (went, main)
             && light(w) >= light(m)
         {
@@ -273,12 +280,16 @@ pub(crate) fn drop_grounds(doc: &mut HtmlDocument, design: &[NodeId], white_as_p
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
     };
     let page3 = [page[0], page[1], page[2]];
+    let painted_colour: std::collections::HashMap<NodeId, Option<[u8; 3]>> = painted.iter().map(|p| (p.id, p.colour)).collect();
+    let gone_final: HashSet<NodeId> = gone.iter().copied().collect();
+    let mut changed_ids: HashSet<NodeId> = changes.iter().map(|(id, _)| *id).collect();
     let mut inked: HashSet<NodeId> = HashSet::new();
     for &(holder, ground) in &page_words {
         // Only words written for a ground that wasn't a page tone (a page tone's words read on
         // the reader's page as they did).
-        let toned = painted.iter().any(|p| p.id == ground && p.colour.is_some_and(|c| !page_like(c)));
-        if !toned || !gone.contains(&ground) || !inked.insert(holder) || changes.iter().any(|(id, _)| *id == holder) {
+        let ground_colour = painted_colour.get(&ground).copied().flatten();
+        let toned = ground_colour.is_some_and(|c| !page_like(c));
+        if !toned || !gone_final.contains(&ground) || !inked.insert(holder) || changed_ids.contains(&holder) {
             continue;
         }
         let Some(c) = solid(&base.resolved_style_value(holder, "color")) else { continue };
@@ -291,7 +302,7 @@ pub(crate) fn drop_grounds(doc: &mut HtmlDocument, design: &[NodeId], white_as_p
         // Toward the reader's ink as far as the sender ranked them: the contrast they had on the
         // sender's own ground, at least 4.5:1 (fine print written quiet stays quieter than the
         // line above it; a white nav on a dark page gets the full ink).
-        let theirs = painted.iter().find(|p| p.id == ground).and_then(|p| p.colour).map_or(21.0, |g| contrast(c, g));
+        let theirs = ground_colour.map_or(21.0, |g| contrast(c, g));
         let want = theirs.max(4.5);
         let mix = |t: f32| -> [u8; 3] { std::array::from_fn(|k| (f32::from(c[k]) + (f32::from(ink[k]) - f32::from(c[k])) * t).round() as u8) };
         let (mut lo, mut hi) = (0.0f32, 1.0f32);
@@ -303,6 +314,7 @@ pub(crate) fn drop_grounds(doc: &mut HtmlDocument, design: &[NodeId], white_as_p
         }
         let to = mix(hi);
         let add = format!("color:rgb({},{},{}) !important", to[0], to[1], to[2]);
+        changed_ids.insert(holder);
         changes.push((holder, if old.is_empty() { add } else { format!("{old};{add}") }));
     }
     set_styles(doc, &changes);
