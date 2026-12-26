@@ -68,6 +68,10 @@ pub const SCENES: &[Scene] = &[
     ("onboard-welcome-offline", |s| {
         at(s, Stage::Welcome, Some(Provider::Gmail), GMAIL).onboard.scene_problem = Some(crate::words::YOURE_OFFLINE.to_owned());
     }),
+    // An address one letter from a provider's: asked about before anything is looked up.
+    ("onboard-welcome-typo", |s| {
+        at(s, Stage::Welcome, None, "nora@gmial.com").accounts.form.typo = Some("gmail.com");
+    }),
     ("onboard-demo", |s| {
         s.step(Event::SetPreset(PresetId::Column));
         s.step(Event::DismissNotice);

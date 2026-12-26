@@ -230,6 +230,11 @@ impl ImapRequest {
         self.host.is_none() || self.port.is_none() || self.tls.is_none() || self.smtp.is_none() && !self.receive_only
     }
 
+    fn slip(&self) -> Option<String> {
+        let meant = self.host.is_none().then(|| self.address()).flatten().and_then(inbox_api::providers::near_miss)?;
+        Some(format!("Did you mean {meant}? If the address is right, name its mail server (host, port and tls)."))
+    }
+
     fn address(&self) -> Option<&str> {
         std::iter::once(self.user.as_str()).chain(self.identity.as_ref().map(|i| i.address.as_str())).find(|a| {
             !a.contains(char::is_whitespace) && a.split_once('@').is_some_and(|(user, domain)|
@@ -279,6 +284,11 @@ pub(super) async fn add_imap(served: &crate::http::Served, args: &Value) -> Valu
     use super::tools::{fault_words, ok, refusal};
     use inbox_api::{Answer, Command};
     let Ok(request) = ImapRequest::deserialize(args) else { return refusal("Invalid IMAP settings.") };
+    // A domain one letter from a provider's may be anybody's: neither asked for its servers nor sent
+    // the password, unless the server is named.
+    if let Some(why) = request.slip() {
+        return refusal(&why);
+    }
     let found = if request.needs_lookup() && let Some(address) = request.address() {
         match super::ask(served, Command::Discover { address: address.to_owned() }).await {
             Ok(Answer::Discovered(d)) => Some(d),
@@ -319,6 +329,16 @@ fn optional(arguments: &Value, key: &str) -> Value {
 mod tests {
     use super::*;
     use inbox_api::{Discovery, DiscoverySource, ProviderKind, Security, ServerSetting, SignIn, UsernameForm};
+
+    #[test]
+    fn a_mistyped_domain_is_asked_about_before_anything_goes_there() -> Result<(), Box<dyn std::error::Error>> {
+        let mut args = json!({"name":"Test User","user":"user@gmial.com","password":"fixture"});
+        assert!(ImapRequest::deserialize(&args)?.slip().is_some_and(|w| w.contains("gmail.com")));
+        args["host"] = json!("mail.gmial.com");
+        assert_eq!(ImapRequest::deserialize(&args)?.slip(), None, "the server is named");
+        assert_eq!(ImapRequest::deserialize(&json!({"name":"Test User","user":"user@gmail.com","password":"fixture"}))?.slip(), None);
+        Ok(())
+    }
 
     #[test]
     fn a_published_smtp_record_does_not_turn_an_imap_guess_into_a_server() -> Result<(), Box<dyn std::error::Error>> {

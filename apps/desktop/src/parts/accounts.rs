@@ -793,7 +793,11 @@ fn address_field<S: Host>(k: &Kit, form: &Form, slot: El) -> El {
         .trailing(slot)
         .on_edit(move |s: &mut S| s.form_edit(which))
         .on_change(move |s: &mut S, tx: &mut Tx| s.account(Action::Edited(which), tx))
-        .on_submit(move |s: &mut S, tx: &mut Tx| s.account(Action::Continue, tx));
+        // (Return takes what the button says.)
+        .on_submit({
+            let typo = form.typo;
+            move |s: &mut S, tx: &mut Tx| s.account(typo.map_or(Action::Continue, |d| Action::FixDomain(d.to_owned())), tx)
+        });
     col()
         .key("address-stack")
         .w_full()
@@ -1365,8 +1369,8 @@ fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     // "gmail.co" on the way to "gmail.com" is one letter from it too.
     let typed = f.address.text.trim();
     let key = typed.to_ascii_lowercase();
-    let paused = f.peeked.as_ref().is_some_and(|p| p.address == key) || f.lookup.as_ref().is_some_and(|l| l.address == key && l.request.is_some());
-    let suggest = (f.look.is_none() && !f.busy() && paused).then(|| crate::accounts::near_miss(typed)).flatten();
+    let paused = f.peeked.as_ref().is_some_and(|p| p.address == key) || f.lookup.as_ref().is_some_and(|l| l.address == key && (l.held || l.request.is_some()));
+    let suggest = f.typo.or_else(|| (f.look.is_none() && !f.busy() && paused && f.meant.as_deref() != Some(key.as_str())).then(|| crate::accounts::near_miss(typed)).flatten());
     // One line in the provider's own words (its room kept), or that a lookup is running.
     let help = match (provider, look) {
         (Some(_), Some(_)) if warns => Some(crate::words::GOOGLE_WARNS.to_owned()),
@@ -1379,7 +1383,8 @@ fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
         _ => None,
     };
     // The typo's sentence goes in the line where nothing else is said, with the one link it needs.
-    let (help, fix) = match (help, suggest) {
+    // (Once Continue has asked, it is the question, whatever else was being said.)
+    let (help, fix) = match (help.filter(|_| f.typo.is_none()), suggest) {
         (Some(words), _) => (Some(words), None),
         (None, Some(d)) => (Some(crate::words::did_you_mean(d)), Some(d)),
         (None, None) => (None, None),
@@ -1416,7 +1421,10 @@ fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     // address this build can't sign in): the button is the way back (another address); for
     // Microsoft, the developer's own registration is a quiet link after it.
     let ms_blocked = crate::accounts::ms_blocked(f);
-    let mut go = if crate::accounts::no_way_in(f) {
+    let mut go = if let Some(d) = f.typo {
+        // Continue was pressed on what looks like a slip: that first.
+        primary_button::<S>(k, "fix-domain-first", &crate::words::use_domain(d), None, true, Action::FixDomain(d.to_owned()))
+    } else if crate::accounts::no_way_in(f) {
         primary_button::<S>(k, "other-address", crate::words::USE_ANOTHER_ADDRESS, None, !f.busy(), Action::OtherAddress)
     } else {
         primary_button::<S>(k, "continue", &label, lead, !f.busy(), Action::Continue)
@@ -1431,7 +1439,9 @@ fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     let mut list = Vec::new();
     // A typo's one action, before the other ways in: the provider's own domain, in place of the
     // one typed.
-    if let Some(d) = fix {
+    if f.typo.is_some() {
+        list.push(link::<S>(k, "address-is-right", crate::words::ADDRESS_IS_RIGHT, Action::AddressIsRight));
+    } else if let Some(d) = fix {
         list.push(link::<S>(k, "fix-domain", &crate::words::use_domain(d), Action::FixDomain(d.to_owned())));
     }
     if google_sign_in && !f.busy() {

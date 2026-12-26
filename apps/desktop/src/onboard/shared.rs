@@ -19,18 +19,26 @@ pub fn welcome(k: &Kit, v: &View) -> El {
         Some(Provider::Microsoft365) => Some(words::WORK_SEEN.to_owned()),
         None => None,
     };
-    // Continue's failure takes the line, in the danger colour; otherwise it says whose mail it is.
-    let help = kit::help_line(k, v.problem.clone().or(line), v.problem.is_some());
+    // Continue's failure takes the line, in the danger colour, or its question about what looks like
+    // a slip; otherwise it says whose mail it is.
+    let typo = v.form.typo;
+    let problem = typo.map(crate::words::did_you_mean).or_else(|| v.problem.clone());
+    let help = kit::help_line(k, problem.clone().or(line), problem.is_some());
     let body = vec![
         kit::name(k, words::NAME),
         kit::lead(k, "onboard-what", words::WHAT),
         kit::para(k, "onboard-how", words::HOW),
         kit::gap(4.0),
-        kit::field(k, Field::Address, &v.form.address, words::ADDRESS, false, Some(kit::field_logo(k, v)), None, v.looking, Act::Continue),
+        kit::field(k, Field::Address, &v.form.address, words::ADDRESS, false, Some(kit::field_logo(k, v)), None, v.looking, typo.map_or(Act::Continue, Act::FixDomain)),
         help,
     ];
     let outlook = v.provider == Some(Provider::Outlook);
-    let foot = if outlook && !v.ms_ready {
+    let foot = if let Some(d) = typo {
+        vec![
+            kit::primary(k, "onboard-fix-domain", &crate::words::use_domain(d), None, true, Act::FixDomain(d)),
+            kit::links("onboard-typo-links", vec![kit::link(k, "onboard-address-right", crate::words::ADDRESS_IS_RIGHT, Act::AddressIsRight)]),
+        ]
+    } else if outlook && !v.ms_ready {
         vec![kit::primary(k, "onboard-continue", words::USE_ANOTHER, None, true, Act::UseAnother)]
     } else {
         let (label, lead, enabled) = if v.looking {
