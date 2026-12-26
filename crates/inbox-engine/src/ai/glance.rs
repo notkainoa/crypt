@@ -378,6 +378,12 @@ pub fn code(subject: &str, text: &str) -> Option<String> {
 
 /// The same, of whatever kind the code is: for saying what a mail was, not for offering it.
 pub(crate) fn written_code(subject: &str, text: &str) -> Option<String> {
+    // Every email goes through here, in the engine's own thread: one that can't be read has no code, and
+    // the engine goes on.
+    std::panic::catch_unwind(|| find_written_code(subject, text)).unwrap_or_default()
+}
+
+fn find_written_code(subject: &str, text: &str) -> Option<String> {
     let subj = subject.to_ascii_lowercase();
     if VETO.iter().any(|word| has_word(&subj, word)) {
         return None;
@@ -665,7 +671,7 @@ const NUMBERED: &[&str] = &[
 
 /// Whether the number at a place is named as something else, or is one to ring.
 fn named_otherwise(low: &str, start: usize) -> bool {
-    let word = low[..start].rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    let word = last_word(&low[..start]);
     let before = low[..word].trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
     let last = before.rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
     let sentence = low[..start].rfind(['\n', '.', '!', '?', ';']).map_or(0, |i| i + 1);
@@ -739,6 +745,12 @@ fn promo_before(low: &str, at: usize) -> bool {
     })
 }
 
+/// Where the last word of `s` begins. A space can be more than one byte long: the one that doesn't break a
+/// line, the wide one of Japanese mail.
+fn last_word(s: &str) -> usize {
+    s.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8())
+}
+
 /// Whether a code stands alone: a code is a token of its own, not part of a longer word, a URL,
 /// a phone number or a percentage.
 fn code_ok(s: &str, low: &str, start: usize, end: usize) -> bool {
@@ -762,7 +774,7 @@ fn code_ok(s: &str, low: &str, start: usize, end: usize) -> bool {
             return false;
         }
     }
-    let word = s[..start].rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    let word = last_word(&s[..start]);
     if low[word..start].contains("http") {
         return false;
     }
@@ -2470,6 +2482,17 @@ mod tests {
         assert_eq!(read(&source("", None, &digits, Some(&html))), None);
         assert_eq!(read(&source("", None, "", Some(&html))), None);
         assert_eq!(read(&source("", None, "Your code is 482913 ✅ — é", None)), code_glance("482913"));
+    }
+
+    /// `find_written_code`, which nothing catches, so that a fault in it shows.
+    #[test]
+    fn a_code_is_read_after_every_kind_of_space() {
+        for space in [' ', '\u{a0}', '\u{2003}', '\u{2009}', '\u{202f}', '\u{3000}'] {
+            let text = format!("Your login code is{space}482913.{space}It expires in 10 minutes.");
+            assert_eq!(find_written_code("Your Harbor login code", &text).as_deref(), Some("482913"), "{space:?}");
+            assert_eq!(find_written_code(&format!("Your login code:{space}482913"), "").as_deref(), Some("482913"), "{space:?} in the subject");
+            assert_eq!(find_written_code("Your order", &format!("Order{space}number{space}482913. Thank you.")), None, "{space:?}");
+        }
     }
 
     #[test]
