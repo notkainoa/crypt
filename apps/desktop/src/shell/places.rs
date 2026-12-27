@@ -846,9 +846,11 @@ pub fn drafts_list(s: &App, k: &Kit) -> El {
         let to = if d.to.is_empty() { "No recipients yet".to_owned() } else { format!("To {}", d.to.join(", ")) };
         let subject = crate::words::subject(&d.subject);
         let failure = mail.draft_failure(&d.id).map(str::to_owned);
+        let twin = s.composer.outbox.twin_mark(&d.id);
         let mark = match &failure {
             Some(_) => text("Not sent").font(weight(ty::META, 560.0)).color(k.c.danger.fg),
             None if d.went => text(crate::words::DRAFT_ROW_WENT).font(weight(ty::META, 560.0)).color(k.c.danger.fg),
+            None if let Some(label) = twin => text(label).font(weight(ty::META, 560.0)).color(i.muted),
             None if !d.local => text("On the server").font(ty::META).color(i.faint),
             None => text(crate::words::draft_row_mark(d.local && !d.on_server, &mail.clock().list_date(d.date))).font(ty::META).color(i.muted),
         };
@@ -862,6 +864,8 @@ pub fn drafts_list(s: &App, k: &Kit) -> El {
                 parts.push(format!("Not sent: {why}"));
             } else if d.went {
                 parts.push(crate::words::DRAFT_ROW_WENT.to_owned());
+            } else if let Some(label) = twin {
+                parts.push(label.to_owned());
             } else if d.local && !d.on_server && !cfg!(target_arch = "wasm32") {
                 parts.push(concat!("on ", mac!()).to_owned());
             }

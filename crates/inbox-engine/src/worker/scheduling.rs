@@ -1094,11 +1094,16 @@ impl Worker {
                 .record_sync_time(&a, jiff::Timestamp::now().as_millisecond())?;
             Ok(d)
         });
-        if result.is_ok()
-            && let Some(w) = self.accounts.get_mut(&a)
-        {
-            w.fresh_ms = submission::now();
-            w.checked = Some(Instant::now());
+        let every = self.pass_head_interval();
+        if let Some(w) = self.accounts.get_mut(&a) {
+            // Schedule the next periodic head check after this one finishes, not from when it
+            // started: a head check slower than `every` would otherwise re-fire immediately and
+            // hold `link.busy` true across `Backfill::wait`, starving deep sync progress.
+            w.next_head = Instant::now() + every;
+            if result.is_ok() {
+                w.fresh_ms = submission::now();
+                w.checked = Some(Instant::now());
+            }
         }
         if let Err(f) = result {
             if f.unavailable() || f == Fault::AuthRequired {

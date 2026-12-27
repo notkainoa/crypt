@@ -63,6 +63,57 @@ fn an_email_that_cannot_be_opened_offers_what_helps() {
     }
 }
 
+/// Signing back in while an uncached message is open in the reader clears the stale auth download
+/// error and automatically queues its download without requiring Try again. Permanent per-message
+/// faults (such as `Fault::Invalid`) are left alone.
+#[test]
+fn an_open_email_loads_by_itself_after_signing_in_again() {
+    let mut ran = Ran::new("reauth-loads-open");
+    trouble(&mut ran, None);
+    crate::scenes::open_of_first(&mut ran.rt.state);
+    ran.frames();
+    let (account, _) = first(&ran);
+    let key = ran.rt.state.mail.open_key().expect("open").clone();
+    ran.rt.update(|s, _| s.mail.show_not_here());
+    let msg_id = ran.rt.state.mail.page_for(&key).expect("page").messages.last().expect("msg").header.id.clone();
+    let now = ran.rt.state.mail.last_now();
+
+    // Drain any initial hydrate request, then report that downloading failed because sign-in is needed.
+    let _ = ran.rt.state.mail.pump();
+    let _ = ran.rt.state.mail.answer(
+        crate::mail::Req::Hydrate { key: key.clone(), message: msg_id.clone() },
+        Err(Fault::AuthRequired),
+        now,
+    );
+    assert_eq!(ran.rt.state.mail.download_failed(&msg_id), Some(Fault::AuthRequired));
+    assert!(
+        !ran.rt.state.mail.pump().iter().any(|r| matches!(r, crate::mail::Req::Hydrate { message, .. } if *message == msg_id)),
+        "failed hydrate must stay paused while account still needs sign-in"
+    );
+
+    // User clicks Sign in again from the reader and submits the working password.
+    ran.rt.frame(0.1);
+    ran.press("sign-in-again");
+    ran.rt.state.accounts.form.request = Some(9);
+    ran.rt.state.account_answer(Pending::Password, 9, Ok(Answer::Configured));
+
+    assert_eq!(ran.rt.state.mail.download_failed(&msg_id), None, "signing in must clear auth download failure");
+    let reqs = ran.rt.state.mail.pump();
+    assert!(
+        reqs.iter().any(|r| matches!(r, crate::mail::Req::Hydrate { key: k, message } if *k == key && *message == msg_id)),
+        "signing in must automatically queue Req::Hydrate for the open message, got {reqs:?}"
+    );
+
+    // A per-message permanent error (`Fault::Invalid`) is NOT cleared by re-signing in.
+    let _ = ran.rt.state.mail.answer(
+        crate::mail::Req::Hydrate { key: key.clone(), message: msg_id.clone() },
+        Err(Fault::Invalid),
+        now + 1.0,
+    );
+    let _ = ran.rt.state.mail.trouble_gone(Some(&account), now + 2.0);
+    assert_eq!(ran.rt.state.mail.download_failed(&msg_id), Some(Fault::Invalid));
+}
+
 /// Only sending is refused: the account's page says so and has the way out, the password it means. The line
 /// over the list, which is about mail that doesn't come in, says nothing. A password that is taken for
 /// reading and still refused for sending doesn't close the sheet as if all were well.
@@ -116,6 +167,9 @@ fn an_email_that_came_back_for_a_password_leads_to_it() {
         let crate::mail::Notice::Shown { text, undo, .. } = app.mail.notice() else { panic!("no notice") };
         assert_eq!(text, &format!("“Dinner”: {why}"));
         assert_eq!(*undo, if leads { UndoRef::SignIn(id) } else { UndoRef::None });
+        if leads {
+            assert!(why.len() <= 40, "notice text beside Sign in again must stay short enough not to truncate: {why}");
+        }
     }
 }
 

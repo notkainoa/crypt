@@ -390,6 +390,51 @@ fn random_changes_on_a_plain_server_end_in_step() {
     random_run(seed(), rounds(), Some("-QRESYNC,-CONDSTORE,-MOVE,-ENABLE"));
 }
 
+/// Periodic head checks during a deep sync round must wait a full interval after each check
+/// finishes rather than re-firing back-to-back and starving backfill behind `link.busy`.
+#[test]
+fn deep_sync_is_not_starved_by_periodic_head_checks() {
+    let folder = Folder::new("deep-head-starve");
+    let Some(mut server) = Server::start(&folder, 1, Some("-QRESYNC,-IDLE")) else { return };
+    for i in 0..100 {
+        server.ask(json!({"do": "put", "user": USER, "in": "Archive", "raw": format!(
+            "From: Arch <a@mail.test>\r\nTo: {USER}\r\nSubject: Arch {i}\r\nMessage-ID: <arch-{i}@mail.test>\r\nDate: {{now}}\r\n\r\nBody {i}\r\n"
+        )}));
+    }
+    let mut app = App::added(&folder, &server, Duration::from_millis(100));
+    app.in_step(&mut server, Duration::from_secs(30), "initial sync");
+    server.ask(json!({"do": "folder", "user": USER, "validity": "Archive"}));
+    let _ = app.ask(Command::SyncPages { account: app.account.clone(), max_pages: 2 });
+    let _ = server.ask(json!({"do": "order"}));
+    server.ask(json!({"do": "chaos", "slow_ms": 50}));
+    let started = Instant::now();
+    let _checked = app.ask(Command::CheckNow(None));
+    app.in_step(&mut server, Duration::from_secs(60), "deep backfill with slow head checks");
+    let elapsed = started.elapsed();
+    let order = server.ask(json!({"do": "order"}));
+    let cmds = order["order"].as_array().expect("order");
+    let inbox_examines = cmds
+        .iter()
+        .filter(|e| e.as_str().is_some_and(|s| s.ends_with(": EXAMINE INBOX")))
+        .count() as u64;
+    let inbox_body_fetches = cmds
+        .iter()
+        .filter(|e| {
+            e.as_str()
+                .is_some_and(|s| s.starts_with("INBOX: UID FETCH ") && s.contains("BODY.PEEK["))
+        })
+        .count() as u64;
+    // Exclude INBOX body-prefetch EXAMINEs (which issue UID FETCH BODY.PEEK[...]); the remainder
+    // are the sync round's own EXAMINE and periodic head checks. With a 2 s interval measured from
+    // completion, head checks stay bounded instead of spinning back-to-back every ~150 ms.
+    let head_examines = inbox_examines.saturating_sub(inbox_body_fetches);
+    let max_examines = (elapsed.as_secs() / 2) + 4;
+    assert!(
+        head_examines <= max_examines,
+        "periodic head checks spun during deep sync: {head_examines} non-prefetch EXAMINE INBOX commands in {elapsed:?} (limit {max_examines})"
+    );
+}
+
 /// One message gone and one come between two looks: the count is the same and the mail isn't.
 #[test]
 fn a_message_that_takes_a_deleted_ones_place_is_fetched() {
@@ -3325,6 +3370,45 @@ fn an_original_whose_new_folder_is_deleted_stays_without_our_mark() {
     assert_eq!(left, (1, 0));
 }
 
+/// Undo while a cut move is waiting and the copy in Archive was taken away elsewhere: the move is
+/// canceled, and our "deleted" mark comes off the original so tidying up keeps it in the inbox.
+#[test]
+fn undo_while_cut_move_waits_and_copy_is_gone_clears_our_mark() {
+    let folder = Folder::new("undo-cut-move-copy-gone");
+    let Some(mut server) = Server::start(&folder, 1, Some("-MOVE")) else { return };
+    let mut app = App::added(&folder, &server, Duration::from_secs(60));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    server.ask(json!({"do": "deliver", "user": USER, "n": 1}));
+    app.ask(Command::CheckNow(None)).expect("a round");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    let (keys, ids) = app.newest_of(&mut server, 1);
+
+    // Cut right after marking the original \Deleted; the copy is in Archive and the move waits 5 s.
+    server.ask(json!({"do": "next", "asked": "^UID STORE .*\\+FLAGS.*Deleted", "how": "lose", "times": 1}));
+    let op = app.change_in("@inboxes", &keys, &MailAction::Archive);
+    let cut_wait = Instant::now() + Duration::from_secs(15);
+    while server.made("next") < 1 {
+        assert!(Instant::now() < cut_wait, "cut never happened");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // While the cut move waits, another device removes the copy in Archive and the user presses Undo.
+    let mid = ids.iter().next().expect("mid").trim_matches(['<', '>']);
+    server.ask(json!({"do": "take", "user": USER, "in": "Archive", "mid": mid}));
+    assert_eq!(server.has("Archive", &ids), 0, "copy must be gone from Archive before Undo");
+    app.ask(Command::UndoMail(op)).expect("undone");
+
+    let finish = Instant::now() + Duration::from_secs(20);
+    while app.store().pending_changes(&app.account).expect("pending") > 0 {
+        assert!(Instant::now() < finish, "undone cut move never settled: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for at in ["INBOX", "Archive"] {
+        server.ask(json!({"do": "tidy", "user": USER, "in": at}));
+    }
+    assert_eq!((server.has("INBOX", &ids), server.has("Archive", &ids)), (1, 0));
+}
+
 /// A server that moves by itself is never asked to mark anything: a mark there is another program's, and
 /// stays, also where the move is given up.
 #[test]
@@ -3375,6 +3459,82 @@ fn a_move_cut_off_before_its_original_went_is_finished() {
     for (n, asked) in ["^UID COPY", "^UID STORE .*\\+FLAGS.*Deleted", "^UID EXPUNGE"].into_iter().enumerate() {
         archived_in_spite_of(&format!("cut-move-{n}"), Duration::from_secs(3), json!({"do": "next", "asked": asked, "how": "lose", "times": 1}));
     }
+}
+
+/// After a cut move with no regular sync round due for an hour, the change backoff wakes the
+/// account itself (first after 5 s) and finishes the move well before any regular round.
+#[test]
+fn a_cut_move_wakes_without_a_round_due() {
+    let folder = Folder::new("cut-move-wake");
+    let Some(mut server) = Server::start(&folder, 1, Some("-MOVE")) else { return };
+    let mut app = App::added(&folder, &server, Duration::from_secs(3_600));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    server.ask(json!({"do": "deliver", "user": USER, "n": 1}));
+    app.ask(Command::CheckNow(None)).expect("a round");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    let (keys, ids) = app.newest_of(&mut server, 1);
+    server.ask(json!({"do": "next", "asked": "^UID STORE .*\\+FLAGS.*Deleted", "how": "lose", "times": 1}));
+    let started = Instant::now();
+    app.change_all(&keys, &MailAction::Archive);
+    let until = started + Duration::from_secs(30);
+    while server.made("next") < 1 || app.store().pending_changes(&app.account).expect("pending") > 0 {
+        assert!(
+            Instant::now() < until,
+            "cut move did not wake and finish within 30 s (inbox {}, archive {}): {:?}",
+            server.has("INBOX", &ids),
+            server.has("Archive", &ids),
+            app.state()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!((server.has("INBOX", &ids), server.has("Archive", &ids)), (0, 1));
+}
+
+/// While a server stays away after a cut move, the retry pauses grow instead of hammering on a
+/// fixed interval; once the server returns, the move finishes cleanly.
+#[test]
+fn a_cut_move_backs_off_while_the_server_stays_away() {
+    let folder = Folder::new("cut-move-away");
+    let Some(mut server) = Server::start(&folder, 1, Some("-MOVE")) else { return };
+    // Fast poll (3 s -> 250 ms initial change wait, 500 ms, 1 s, 2 s...) so growing backoff is
+    // measurable in a few seconds without sleeping minutes.
+    let mut app = App::added(&folder, &server, Duration::from_secs(3));
+    app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
+    server.ask(json!({"do": "deliver", "user": USER, "n": 1}));
+    app.ask(Command::CheckNow(None)).expect("a round");
+    app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
+    let (keys, ids) = app.newest_of(&mut server, 1);
+    server.ask(json!({"do": "next", "asked": "^UID STORE .*\\+FLAGS.*Deleted", "how": "lose", "times": 1}));
+    app.change_all(&keys, &MailAction::Archive);
+    let until = Instant::now() + Duration::from_secs(15);
+    while server.made("next") < 1 {
+        assert!(Instant::now() < until, "cut never happened");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // Keep the server away; record how many attempts arrive in the first 1.5 s vs the next 3.0 s.
+    server.ask(json!({"do": "chaos", "drop_before": 1.0}));
+    let t0 = server.made("drop_before");
+    std::thread::sleep(Duration::from_millis(1500));
+    let t1 = server.made("drop_before");
+    std::thread::sleep(Duration::from_millis(3000));
+    let t2 = server.made("drop_before");
+    let first_window = t1 - t0;
+    let second_window = t2 - t1;
+    // Second window is twice as long as the first; under growing backoff it must not exceed a
+    // modest count (no fixed-interval hammering or tight spin loop).
+    assert!(
+        second_window <= 4 && (first_window + second_window) <= 10,
+        "tries should back off while server stays away: first 1.5s={first_window}, next 3.0s={second_window}"
+    );
+    server.ask(json!({"do": "calm"}));
+    let finish = Instant::now() + Duration::from_secs(20);
+    while app.store().pending_changes(&app.account).expect("pending") > 0 {
+        assert!(Instant::now() < finish, "move did not finish after server returned: {:?}", app.state());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!((server.has("INBOX", &ids), server.has("Archive", &ids)), (0, 1));
 }
 
 /// A mail went missing here in the very moment another was deleted there: the folder's count is right,

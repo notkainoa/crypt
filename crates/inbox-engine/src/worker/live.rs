@@ -18,9 +18,13 @@ pub(super) fn interval(poll: Duration, foreground: bool, idling: bool, gmail: bo
 /// Round 12: while a Gmail account's first pass (or any backlog) downloads, how often its newest
 /// inbox mail is looked at: every 5 s while a window is active, at most every 30 s otherwise.
 pub(super) const PASS_HEAD_FOREGROUND: Duration = Duration::from_secs(5);
+/// Floor between periodic head checks during a deep pass, matching the initial 2 s delay in
+/// `start_sync` so fast poll intervals cannot starve background backfill.
+const PASS_HEAD_MIN: Duration = Duration::from_secs(2);
 impl Worker {
     pub(super) fn pass_head_interval(&self) -> Duration {
-        if self.foreground { PASS_HEAD_FOREGROUND.min(self.poll) } else { self.poll.min(Duration::from_secs(30)) }
+        let every = if self.foreground { PASS_HEAD_FOREGROUND.min(self.poll) } else { self.poll.min(Duration::from_secs(30)) };
+        every.max(PASS_HEAD_MIN)
     }
     pub(super) fn check_now(&mut self, account: Option<&str>) -> Result<()> {
         let list: Vec<String> = match account {

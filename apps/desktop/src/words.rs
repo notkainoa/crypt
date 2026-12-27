@@ -465,6 +465,8 @@ pub fn file_not_fetched(name: &str) -> String {
 }
 /// Send now that the service couldn't do in time.
 pub const STILL_SCHEDULED: &str = "Couldn't send it now. It's still scheduled.";
+/// Send again pressed while the account is busy checking for mail.
+pub const SEND_AGAIN_BUSY: &str = "This account is checking for mail. Try sending again in a moment.";
 pub const NOT_BEGUN: &str = "This message couldn't be started. Try again.";
 /// A draft on the account that can't be taken up here (its text isn't here, or the account can't be
 /// written to). Nothing of it is taken into another message instead.
@@ -532,6 +534,12 @@ pub const SENT_ELSEWHERE: &str = "This was already sent from another device or a
 pub const SENT_ELSEWHERE_KEPT: &str = "This was already sent from another device or app. What you wrote here after that is in Drafts.";
 pub const DRAFT_KEPT_OTHER: &str = "Kept this one. The other version is in Drafts.";
 pub const DRAFT_OTHER_MISSING: &str = "The other version isn't here yet. Try again in a moment.";
+/// Two drafts left in Drafts after a failed account removal (the other device's taken-back copy
+/// and the newer words typed here): Drafts row labels and composer lines so each says which it is.
+pub const DRAFT_ROW_TWIN_HERE: &str = "Written here · 2 versions";
+pub const DRAFT_ROW_TWIN_OTHER: &str = "Other device · 2 versions";
+pub const DRAFT_TWIN_HERE: &str = "This has the newer words you typed here. The other device's version is also in Drafts.";
+pub const DRAFT_TWIN_OTHER: &str = "This is the version taken back from another device. Your newer words are in another draft.";
 
 /// C with no account that can send: Send is never offered while sending is off.
 pub const NO_ACCOUNT_SENDS: &str = crate::compose::CANT_SEND;
@@ -1516,7 +1524,7 @@ pub const OPTIONAL: &str = "Optional";
 /// The outgoing server turned down the sign-in the mail server took.
 pub const OUTGOING_REFUSED: &str = "{server} didn't accept this username and password.";
 /// An email that came back since its server refused the password; its notice has Sign in again.
-pub const SIGN_IN_TO_SEND: &str = "Sign in to this account again in Settings › Accounts, then send it again.";
+pub const SIGN_IN_TO_SEND: &str = "Sign in again, then send it again.";
 /// The new password is right for reading, and sending is refused as before.
 pub const SENDING_STILL_REFUSED: &str = "The password is saved and mail comes in with it, but the server still refuses to send. Ask your email provider why.";
 pub const PASSWORD_REFUSED: &str = "That password wasn't accepted.";
