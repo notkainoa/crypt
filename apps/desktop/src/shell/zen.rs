@@ -1732,7 +1732,10 @@ pub(super) fn list_pane(s: &App, k: &Kit, chrome: Chrome, covered: bool) -> El {
     // mailbox's list isn't built under them (it comes back with its own page).
     let page = mail.page();
     let own = mail.split_shown().is_some() && page.starts_with("own-");
-    let mut room = col().key("list-room").w_full().h_full().min_h(0.0).children((!own).then(|| list::message_list::<App>(k, mail)));
+    // Behind the emptied inbox's words, the day's painting (parts/peace.rs): here, not in the list, whose
+    // own changes land in one frame.
+    let painting = if !own && list::at_zero(mail) { crate::parts::peace::picture(k.dark) } else { None };
+    let mut room = col().key("list-room").w_full().h_full().min_h(0.0).children(painting).children((!own).then(|| list::message_list::<App>(k, mail)));
     if mail.finder().is_some() || mail.browse_place().is_some() || mail.sender_overlay() {
         room = room.a11y_hidden().inert();
     }

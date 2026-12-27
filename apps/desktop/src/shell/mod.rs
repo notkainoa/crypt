@@ -178,6 +178,12 @@ pub(crate) fn hides_codes(s: &App) -> bool {
 }
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
+    let drawn = drawn(s, cx);
+    crate::parts::peace::end();
+    drawn
+}
+
+fn drawn(s: &App, cx: &mut Cx<App>) -> El {
     let mail = &s.mail;
     // Drops land on the drawer only where this frame's layout shows it.
     crate::parts::sidebar::begin_frame();
@@ -203,6 +209,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // Sender HTML is painted at the pixels the frame will show it at.
     s.html.set_scale(cx.env().scale * zoom);
     mail.files().set_scale(photo_scale(cx));
+    crate::parts::peace::begin(cx.env().scale * zoom, inbox_core::LocalClock::now().today(), || crate::native::in_front(s));
     let (width, height) = cx.layout_with(ROOT, |r| (r[2].round(), r[3].round())).unwrap_or((1280.0, 820.0));
     let safe = cx.safe_area().map(|n| n / zoom);
     // With the keyboard up there's no home indicator under the page.

@@ -1110,17 +1110,27 @@ fn inbox_zero(mail: &Mail) -> bool {
 
 /// The list shows Inbox zero now (the frame gives it the right column's room too: shell/zen.rs).
 pub fn at_zero(mail: &Mail) -> bool {
-    mail.ready() && mail.list().is_empty() && !(mail.in_drafts() && !mail.draft_rows().is_empty()) && mail.directory().empty_note(mail.band_scope(), &mail.clock()).is_none() && inbox_zero(mail)
+    mail.ready() && mail.list().is_empty() && !(mail.in_drafts() && !mail.draft_rows().is_empty()) && inbox_zero(mail) && !mail.list_load_failed() && !mail.list_retrying() && mail.stopped_note().is_none() && emptied_note(mail).is_none()
 }
 
-/// "Nothing needs you" (or "Inbox zero" where Home isn't sorted) and the day under it, on the
-/// pane's optical centre: the empty inbox as a moment, in the app's own type (no picture), read as
-/// one status. Under Needs you's, the new mail that went elsewhere (parts/remainder.rs), so an
-/// empty list is never mistaken for an empty inbox. Centred on the window: the frame has no right
-/// column at zero (shell/zen.rs).
+/// What an empty list says in place of "Nothing in …" or Inbox zero: what is on its way, or why
+/// nothing comes. Inbox zero is a promise, so there every account has to have answered lately too
+/// (`Mail::unheard_note`).
+fn emptied_note(mail: &Mail) -> Option<String> {
+    let note = mail.first_coming_note().or_else(|| mail.directory().empty_note(mail.band_scope(), &mail.clock()));
+    if note.is_none() && inbox_zero(mail) { mail.unheard_note() } else { note }
+}
+
+/// "Nothing needs you" (or "Inbox zero" where Home isn't sorted) and the day under it: the empty
+/// inbox as a moment, in the app's own type over the day's painted place (parts/peace.rs), read as
+/// one status. Under Needs you's, the link to unusual senders (parts/remainder.rs), so an empty
+/// list never hides one. Centred on the window: the frame has no right column at zero
+/// (shell/zen.rs).
 fn zero<S: Host>(k: &Kit, mail: &Mail) -> El {
+    use crate::parts::peace;
     let i = theme::ink(k.dark);
-    let clock = mail.clock();
+    // (Now, as the painting's day is: the list's own clock stands still until its next page.)
+    let clock = inbox_core::LocalClock::now();
     let day = clock.render(&inbox_core::time::formats().long_weekday, clock.now_ms);
     let needs = needs_you(mail);
     let said = if needs { w::NOTHING_NEEDS_YOU } else { w::INBOX_ZERO };
@@ -1130,9 +1140,10 @@ fn zero<S: Host>(k: &Kit, mail: &Mail) -> El {
         .gap(6.0)
         .role("status")
         .label(format!("{said}. {day}"))
-        .child(rune::text(said).font(ZERO_TYPE).color(i.text).a11y_hidden())
-        .child(rune::text(day).font(crate::theme::ty::UI).color(i.muted).a11y_hidden());
-    let elsewhere = if needs { crate::parts::remainder::links::<S>(k, mail).map(|l| l.justify_center().max_w(ELSEWHERE_MAX)) } else { None };
+        .transition(rune::Transition::none())
+        .child(peace::arriving(rune::text(said).font(peace::WORDS).color(i.text).a11y_hidden().key("zero-said"), 0.25))
+        .child(peace::arriving(rune::text(day).font(crate::theme::ty::UI).color(i.muted).a11y_hidden().key("zero-day"), 0.6));
+    let elsewhere = if needs { crate::parts::remainder::links::<S>(k, mail).map(|l| peace::arriving(l.justify_center().max_w(ELSEWHERE_MAX), 0.6)) } else { None };
     col().key("zero").w_full().px(24.0).items_center().gap(22.0).transition(rune::Transition::none()).child(status).children(elsewhere)
 }
 
@@ -1141,9 +1152,6 @@ const FIRST_LINE_WAIT: f32 = 0.12;
 
 /// The widest its links to other places run: all six stand three over three, never five over one.
 const ELSEWHERE_MAX: f32 = 430.0;
-
-/// Inbox zero's words: the reader's title size, a touch lighter.
-const ZERO_TYPE: rune::TextStyle = rune::TextStyle::new(24.0, 600.0).lh(30.0).tracking(-0.3);
 
 thread_local! {
     /// The days `held_days` last found, as `(first, last, how many)`.
@@ -1970,9 +1978,9 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     // A first inbox on its way says so first (its count never steps back between rounds).
     // Or it isn't on its way: what is wrong, and what to do.
     let stopped = if empty { mail.stopped_note() } else { None };
-    let coming = if empty && stopped.is_none() { mail.first_coming_note() } else { None };
-    let first_line = coming.is_some();
-    let note = if let Some((words, _)) = &stopped { Some(words.clone()) } else if empty { coming.or_else(|| mail.directory().empty_note(mail.band_scope(), &mail.clock())) } else { None };
+    let first_line = empty && stopped.is_none() && mail.first_coming_note().is_some();
+    let note = if let Some((words, _)) = &stopped { Some(words.clone()) } else if empty { emptied_note(mail) } else { None };
+    let zeroed = at_zero(mail);
     // An emptied place: one calm line on the pane's optical centre, not a row at its top left
     // (appearance 59).
     if empty {
@@ -2024,7 +2032,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
                 .child(retry)
         } else if mail.list_retrying() {
             rune::text(words.clone()).font(crate::theme::ty::UI).color(i.faint).wrap().role("status").label(words).transition(rune::Transition::none())
-        } else if note.is_none() && inbox_zero(mail) {
+        } else if zeroed {
             zero::<S>(k, mail)
         } else {
             let line = rune::text(words.clone()).font(crate::theme::ty::UI).color(if stopped.is_some() { i.muted } else { i.faint }).wrap().role("status").label(words);
@@ -2049,7 +2057,8 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             .w_full()
             .h_full()
             .center()
-            .pb(80.0)
+            // Over a painting the words keep their place in it, whatever the window's height.
+            .pb(if zeroed { theme::frame::body() * (1.0 - 2.0 * crate::parts::peace::WORDS_AT) } else { 80.0 })
             .transition(rune::Transition::none())
             .child(said)
             .on_key(step_tabs::<S>);

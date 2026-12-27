@@ -414,6 +414,8 @@ pub struct App {
 #[derive(Clone, Debug)]
 pub(crate) struct ArrivalsDemo {
     pub(crate) stage: u8,
+    /// What arriving mail is made from where the list has none left ("peace-mail").
+    pub(crate) like: Option<inbox_api::Summary>,
 }
 
 /// Timings for INBOX_METRICS=1: launch to the first list landing and to the frame after it,
@@ -2211,6 +2213,7 @@ impl App {
     /// engine's own quick look, on SetForeground.)
     pub fn check_mail(&mut self, pressed: bool) {
         self.checked = Some(Instant::now());
+        self.mail.asked_for_mail(inbox_core::time::now_ms());
         let ids: Vec<String> = self.mail.directory().accounts.iter().filter(|a| a.info.kind != "synthetic" && (pressed || !crate::accounts::refused(a))).map(|a| a.info.id.clone()).collect();
         for account in ids {
             if self.accounts.busy.contains(&account) || self.accounts.removing.contains(&account) {
@@ -9940,6 +9943,11 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     s.magic_tick(now, tx);
     s.onboard_tick(now, tx);
     s.coach_tick(now, tx);
+    // Mail came into the emptied inbox by itself, or its last was dealt with elsewhere: the painting goes
+    // and comes by its fade all the same.
+    if s.mail.ready() && crate::parts::peace::turns(crate::parts::list::at_zero(&s.mail)) {
+        tx.animated();
+    }
     // The preview's picture finished decoding (or another file is shown): ask for the frame
     // that draws it in its place.
     let ready = s.preview.as_ref().and_then(crate::preview::Preview::pictures_ready);
@@ -10545,7 +10553,8 @@ impl App {
                     .list()
                     .held()
                     .iter()
-                    .find_map(|r| if let inbox_api::Row::Thread(t) = r { Some(t.clone()) } else { None });
+                    .find_map(|r| if let inbox_api::Row::Thread(t) = r { Some(t.clone()) } else { None })
+                    .or_else(|| self.arrivals_demo.as_ref().and_then(|d| d.like.clone()));
                 if let Some(tpl) = template {
                     let base_ms = self.mail.clock().now_ms.max(tpl.facts.date) + 60_000;
                     let due_ms = base_ms + 4 * 3_600_000;
@@ -10579,7 +10588,8 @@ impl App {
                     .list()
                     .held()
                     .iter()
-                    .find_map(|r| if let inbox_api::Row::Thread(t) = r { Some(t.clone()) } else { None });
+                    .find_map(|r| if let inbox_api::Row::Thread(t) = r { Some(t.clone()) } else { None })
+                    .or_else(|| self.arrivals_demo.as_ref().and_then(|d| d.like.clone()));
                 if let Some(tpl) = template {
                     let base_ms = self.mail.clock().now_ms.max(tpl.facts.date) + 180_000;
                     // Due earlier than Maya Lin's 4h deadline so both burst rows land consecutively

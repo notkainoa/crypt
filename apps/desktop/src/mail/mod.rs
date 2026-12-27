@@ -3637,6 +3637,8 @@ pub struct Mail {
     first_settle: Option<FirstSettle>,
     /// The accounts whose mail has stopped coming in (`stopped.rs`).
     stopped: Vec<stopped::Stopped>,
+    /// When every account was asked for new mail, until each has answered (`stopped.rs`).
+    asked_ms: Option<i64>,
     /// The next list to land is drawn, the same rows or not (`refresh_all`).
     redraw: bool,
     /// Messages a first download has brought so far: the rounds over, and the one running.
@@ -4037,6 +4039,7 @@ impl Mail {
             first_coming: None,
             first_settle: None,
             stopped: Vec::new(),
+            asked_ms: None,
             redraw: false,
             first_count: (0, 0),
             first_rows: false,

@@ -14,6 +14,11 @@ const AWAKE_MS: i64 = 30_000;
 /// Back online, the offline line stays this long for the first syncs to finish, so it goes once,
 /// and not by way of a line for each account; nor does it blink through a tunnel.
 const BACK_MS: i64 = 10_000;
+/// Asked for new mail when its last good sync is longer ago than this (the computer slept, or the app
+/// starts in the morning), an account is given this long to answer before the emptied inbox goes by
+/// what is known: one read through another Mac doesn't say that there was nothing new.
+const LONG_AGO_MS: i64 = 20 * 60_000;
+const ANSWER_MS: i64 = 30_000;
 
 /// One account that has stopped, or (no account) this computer being offline.
 #[derive(Clone, Debug, PartialEq)]
@@ -173,7 +178,50 @@ impl Mail {
             self.stopped = next;
             self.revs.dir += 1;
         }
-        self.stopped.iter().filter_map(|s| if s.told { s.back_ms.map(|b| b + BACK_MS) } else { Some(s.due_ms) }).min()
+        // The accounts have all answered, or have had their time to.
+        if let Some(asked) = self.asked_ms {
+            let answered = self.dir.accounts.iter().filter(|a| a.info.kind != "synthetic").all(|a| self.synced_ms(a) >= Some(asked));
+            if answered || !(asked..asked + ANSWER_MS).contains(&now_ms) {
+                self.asked_ms = None;
+                self.revs.dir += 1;
+            }
+        }
+        let due = self.stopped.iter().filter_map(|s| if s.told { s.back_ms.map(|b| b + BACK_MS) } else { Some(s.due_ms) });
+        due.chain(self.asked_ms.map(|asked| asked + ANSWER_MS)).min()
+    }
+
+    /// Every account was asked for new mail: as the app starts, as the computer wakes, or by the
+    /// person.
+    pub fn asked_for_mail(&mut self, now_ms: i64) {
+        self.asked_ms = Some(now_ms);
+    }
+
+    fn synced_ms(&self, a: &inbox_api::Account) -> Option<i64> {
+        a.last_synced_ms.max(self.dir.progress(&a.info.id).synced_ms)
+    }
+
+    /// What the emptied inbox says in place of "Nothing needs you" while that can't be known: an
+    /// account that didn't answer the last time it was asked (from its first failure on, and through
+    /// every new try), or that is being asked again after a long time.
+    pub fn unheard_note(&self) -> Option<String> {
+        if self.dir.demo() {
+            return None;
+        }
+        let one = match self.band_scope() {
+            MailScope::Mailbox(id) => self.dir.mailbox(id).map(|b| b.account.clone()),
+            _ => None,
+        };
+        let covered: Vec<&inbox_api::Account> = self.dir.accounts.iter().filter(|a| a.info.kind != "synthetic" && one.as_ref().is_none_or(|id| *id == a.info.id)).collect();
+        if self.away() || covered.iter().any(|a| a.trouble.is_some_and(|t| t.kind == inbox_api::TroubleKind::Offline)) {
+            return Some(crate::words::OFFLINE_LINE.to_owned());
+        }
+        let silent = |a: &&&inbox_api::Account| a.trouble.is_some() || matches!(a.sync, SyncState::Retry { .. } | SyncState::SignInNeeded) || self.stopped.iter().any(|s| s.account.as_ref() == Some(&a.info.id));
+        if let Some(a) = covered.iter().find(silent) {
+            let name = dir::line_name(a);
+            return Some(self.synced_ms(a).map_or_else(|| crate::words::isnt_syncing(name), |ms| crate::words::nothing_since(name, &self.clock().list_date(ms))));
+        }
+        let asked = self.asked_ms?;
+        covered.iter().any(|a| self.synced_ms(a).is_some_and(|ms| asked - ms > LONG_AGO_MS)).then(|| crate::words::CHECKING_NEW_MAIL.to_owned())
     }
 
     /// This account's mail has stopped coming in, also for the moments in which it is being tried
@@ -621,6 +669,66 @@ mod tests {
         }
         frame(&mut m, &p, T + 30 * MIN);
         assert_eq!(m.stopped_line().map(|l| (l.words, l.action)), Some((crate::words::offline_since(T + 20 * MIN, m.clock()), StoppedAction::None)));
+    }
+
+    /// An emptied inbox promises nothing it can't know: from an account's first failure on, through
+    /// every new try, until it has synced again, and while it's asked again after a night asleep.
+    #[test]
+    fn nothing_needs_you_waits_for_every_account() {
+        let well = page(&["Home", "Work"]);
+        let mut m = mail_with(well.clone());
+        frame(&mut m, &well, T + MIN);
+        assert_eq!(m.unheard_note(), None, "both answered a minute ago");
+
+        // Work fails: said at once, not after the minutes the line above a list waits.
+        let mut bad = well.clone();
+        failing(&mut bad, 1, T + MIN);
+        frame(&mut m, &bad, T + MIN);
+        let said = m.unheard_note().expect("Work didn't answer");
+        assert!(said.starts_with("Nothing here as of ") && said.ends_with("Work hasn't synced since then."), "{said}");
+
+        // Tried again: not over until it has gone well.
+        let mut trying = well.clone();
+        trying.accounts[1].sync = SyncState::Syncing { pages: 0 };
+        frame(&mut m, &trying, T + 2 * MIN);
+        assert_eq!(m.unheard_note(), Some(said));
+        let mut again = well.clone();
+        again.accounts[1].last_synced_ms = Some(T + 3 * MIN);
+        frame(&mut m, &again, T + 3 * MIN);
+        assert_eq!(m.unheard_note(), None, "it answered");
+    }
+
+    /// Asked after a long time, every account has to answer; one that says nothing (read through
+    /// another Mac, with nothing new) holds the screen back only for a moment. Asked again soon
+    /// after, nothing blinks.
+    #[test]
+    fn after_a_night_asleep_the_accounts_are_heard_first() {
+        let well = page(&["Home", "Work"]);
+        let mut m = mail_with(well.clone());
+        m.asked_for_mail(T + MIN);
+        frame(&mut m, &well, T + MIN);
+        assert_eq!(m.unheard_note(), None, "asked a minute after they answered");
+
+        let woke = T + 8 * 60 * MIN;
+        m.asked_for_mail(woke);
+        assert_eq!(frame(&mut m, &well, woke), Some(woke + ANSWER_MS), "looked at again when their time is up");
+        let checking = Some(crate::words::CHECKING_NEW_MAIL.to_owned());
+        assert_eq!(m.unheard_note(), checking);
+        let mut one = well.clone();
+        one.accounts[0].last_synced_ms = Some(woke + 1000);
+        frame(&mut m, &one, woke + 1000);
+        assert_eq!(m.unheard_note(), checking, "Work hasn't answered yet");
+        let mut both = one.clone();
+        both.accounts[1].last_synced_ms = Some(woke + 2000);
+        frame(&mut m, &both, woke + 2000);
+        assert_eq!(m.unheard_note(), None);
+
+        let mut m = mail_with(well.clone());
+        m.asked_for_mail(woke);
+        frame(&mut m, &well, woke);
+        assert_eq!(m.unheard_note(), checking);
+        frame(&mut m, &well, woke + ANSWER_MS);
+        assert_eq!(m.unheard_note(), None, "their time is up, and nothing is wrong");
     }
 
     /// While a stopped account is being tried again it shows no trouble for a moment. It has stopped

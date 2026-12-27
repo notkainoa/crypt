@@ -1,0 +1,259 @@
+{
+ "about": "The painted places behind \"Nothing needs you\", for every app that shows them: the same place on the same day everywhere. apps/desktop/src/parts/peace.rs draws them; its tests hold this file to it. Sources and licences: SOURCES.md.",
+ "rule": [
+  "n = the whole days from 1970-01-01 to today, by the date where the person is (not UTC).",
+  "turn = n mod 8, an index into \"places\" (from 0).",
+  "If turn is 7 (winter) and the month is not December, January or February: turn = 1 + (floor(n / 8) mod 5).",
+  "The place stays while the person looks, past midnight too. The next time the screen comes, or the app comes back on another day, the rule is asked again."
+ ],
+ "words": "The middle of \"Nothing needs you\" and the date stands 0.45 down the pane.",
+ "drawing": "paint_at in peace.rs: every number in it holds for all places, those below differ. \"line\": the horizon, as a share of the picture's height; \"at\": where it stands in the pane, as a share of the pane's height; \"zoom\" 1: the picture is as wide as the larger of the pane's width and 1.5 times its height; \"shift\": sideways, as a share of the picture's width; \"day\": its strength in the light look. To check another app's drawing: PEACE_OUT=<folder> with the ignored test phone_pictures writes all of them at 1179 x 2556.",
+ "places": [
+  {
+   "name": "mountains",
+   "file": "mountains.webp",
+   "width": 1440,
+   "height": 743,
+   "line": 0.68,
+   "at": 0.76,
+   "zoom": 1.0,
+   "shift": 0.0,
+   "day": 1.0
+  },
+  {
+   "name": "pepin",
+   "file": "pepin.webp",
+   "width": 1440,
+   "height": 702,
+   "line": 0.6456,
+   "at": 0.72,
+   "zoom": 1.0,
+   "shift": 0.0,
+   "day": 1.0
+  },
+  {
+   "name": "newport",
+   "file": "newport.webp",
+   "width": 1440,
+   "height": 1037,
+   "line": 0.605,
+   "at": 0.72,
+   "zoom": 1.0,
+   "shift": 0.0,
+   "day": 1.0
+  },
+  {
+   "name": "lakegeorge",
+   "file": "lakegeorge.webp",
+   "width": 1440,
+   "height": 944,
+   "line": 0.66,
+   "at": 0.78,
+   "zoom": 1.0,
+   "shift": 0.0,
+   "day": 1.0
+  },
+  {
+   "name": "twilight",
+   "file": "twilight.webp",
+   "width": 1440,
+   "height": 660,
+   "line": 0.77,
+   "at": 0.75,
+   "zoom": 1.12,
+   "shift": -0.02,
+   "day": 0.92
+  },
+  {
+   "name": "peaks",
+   "file": "peaks.webp",
+   "width": 1440,
+   "height": 909,
+   "line": 0.8,
+   "at": 0.86,
+   "zoom": 0.8,
+   "shift": 0.07,
+   "day": 1.0
+  },
+  {
+   "name": "evening",
+   "file": "evening.webp",
+   "width": 1440,
+   "height": 764,
+   "line": 0.6112,
+   "at": 0.73,
+   "zoom": 1.0,
+   "shift": 0.0,
+   "day": 1.0
+  },
+  {
+   "name": "winter",
+   "file": "winter.webp",
+   "width": 1440,
+   "height": 863,
+   "line": 0.72,
+   "at": 0.7,
+   "zoom": 1.0,
+   "shift": -0.02,
+   "day": 1.0
+  }
+ ],
+ "days": [
+  {
+   "date": "2026-12-26",
+   "place": "peaks"
+  },
+  {
+   "date": "2026-12-27",
+   "place": "evening"
+  },
+  {
+   "date": "2026-12-28",
+   "place": "winter"
+  },
+  {
+   "date": "2026-12-29",
+   "place": "mountains"
+  },
+  {
+   "date": "2026-12-30",
+   "place": "pepin"
+  },
+  {
+   "date": "2026-12-31",
+   "place": "newport"
+  },
+  {
+   "date": "2027-01-01",
+   "place": "lakegeorge"
+  },
+  {
+   "date": "2027-01-02",
+   "place": "twilight"
+  },
+  {
+   "date": "2027-01-03",
+   "place": "peaks"
+  },
+  {
+   "date": "2027-01-04",
+   "place": "evening"
+  },
+  {
+   "date": "2027-01-05",
+   "place": "winter"
+  },
+  {
+   "date": "2027-01-06",
+   "place": "mountains"
+  },
+  {
+   "date": "2027-02-24",
+   "place": "pepin"
+  },
+  {
+   "date": "2027-02-25",
+   "place": "newport"
+  },
+  {
+   "date": "2027-02-26",
+   "place": "lakegeorge"
+  },
+  {
+   "date": "2027-02-27",
+   "place": "twilight"
+  },
+  {
+   "date": "2027-02-28",
+   "place": "peaks"
+  },
+  {
+   "date": "2027-03-01",
+   "place": "evening"
+  },
+  {
+   "date": "2027-03-02",
+   "place": "peaks"
+  },
+  {
+   "date": "2027-03-03",
+   "place": "mountains"
+  },
+  {
+   "date": "2027-03-04",
+   "place": "pepin"
+  },
+  {
+   "date": "2027-03-05",
+   "place": "newport"
+  },
+  {
+   "date": "2027-03-06",
+   "place": "lakegeorge"
+  },
+  {
+   "date": "2027-03-07",
+   "place": "twilight"
+  },
+  {
+   "date": "2027-11-26",
+   "place": "twilight"
+  },
+  {
+   "date": "2027-11-27",
+   "place": "peaks"
+  },
+  {
+   "date": "2027-11-28",
+   "place": "evening"
+  },
+  {
+   "date": "2027-11-29",
+   "place": "twilight"
+  },
+  {
+   "date": "2027-11-30",
+   "place": "mountains"
+  },
+  {
+   "date": "2027-12-01",
+   "place": "pepin"
+  },
+  {
+   "date": "2027-12-02",
+   "place": "newport"
+  },
+  {
+   "date": "2027-12-03",
+   "place": "lakegeorge"
+  },
+  {
+   "date": "2027-12-04",
+   "place": "twilight"
+  },
+  {
+   "date": "2027-12-05",
+   "place": "peaks"
+  },
+  {
+   "date": "2028-02-27",
+   "place": "pepin"
+  },
+  {
+   "date": "2028-02-28",
+   "place": "newport"
+  },
+  {
+   "date": "2028-02-29",
+   "place": "lakegeorge"
+  },
+  {
+   "date": "2028-03-01",
+   "place": "twilight"
+  },
+  {
+   "date": "2028-03-02",
+   "place": "peaks"
+  }
+ ]
+}

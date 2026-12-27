@@ -886,6 +886,15 @@ pub fn need_you(n: usize) -> String {
 /// The inbox's first split, or the whole inbox, emptied.
 pub const NOTHING_NEEDS_YOU: &str = "Nothing needs you";
 pub const INBOX_ZERO: &str = "Inbox zero";
+/// The emptied inbox while its accounts are asked again after a long pause.
+pub const CHECKING_NEW_MAIL: &str = "Checking for new mail…";
+/// An empty list over an account that synced before and doesn't now.
+pub fn nothing_since(name: &str, date: &str) -> String {
+    format!("Nothing here as of {date}. {name} hasn't synced since then.")
+}
+pub fn isnt_syncing(name: &str) -> String {
+    format!("{name} isn't syncing, so new mail may be missing here.")
+}
 pub const UNARCHIVE: &str = "Move back to inbox";
 pub const REMIND: &str = "Remind me";
 /// H or B, when the other one is the person's key for a reminder.
