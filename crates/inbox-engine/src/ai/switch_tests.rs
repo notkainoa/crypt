@@ -798,6 +798,8 @@ fn apple_intelligence_is_asked_nothing_about_the_mail() {
     let said = loop {
         assert!(Instant::now() < until, "it said nothing");
         match app.engine.try_event() {
+            // (The mail is looked through here first.)
+            Some(Event::AiChat { run_id, event: inbox_api::AiChatEvent::Step { .. } }) if run_id == chat.run_id => {}
             Some(Event::AiChat { run_id, event }) if run_id == chat.run_id => break event,
             Some(_) => {}
             None => std::thread::sleep(Duration::from_millis(5)),

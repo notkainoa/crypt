@@ -605,6 +605,14 @@ impl Store {
         let lock = if write { Some(owner(dir)?) } else { None };
         Self::open_with(dir, write, lock, None)
     }
+    /// `read` sees the mailbox as it is now, whatever comes meanwhile: what it finds out of a mail stays true of
+    /// what it reads of it. For a store opened to read.
+    pub fn as_it_is<T>(&self, read: impl FnOnce(&Self) -> T) -> Result<T> {
+        let now = self.db.unchecked_transaction()?;
+        let found = read(self);
+        now.finish()?;
+        Ok(found)
+    }
     /// Damage met while running: close this writer's connection, repair the file under the
     /// owner lock it keeps holding (every reader must have closed its connection), and open it
     /// again, the report recorded for last_repair as at a start. A repair that fails leaves the

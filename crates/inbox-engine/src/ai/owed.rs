@@ -209,8 +209,105 @@ pub fn pays_itself(text: &str) -> bool {
     says
 }
 
+/// Words that say an invoice or bill was cancelled or voided.
+const CANCELLED_STATUS: &[&str] = &[
+    "cancelled", "canceled", "voided", "void",
+    "storniert", "annulé", "annulée", "anulado", "anulada", "annullato", "geannuleerd",
+];
+/// Nouns naming the bill itself, so a cancelled subscription or autopay payment doesn't hide an open bill.
+const CANCELLED_NOUNS: &[&str] = &[
+    "invoice", "bill", "statement", "charge",
+    "rechnung", "facture", "factura", "fattura", "factuur",
+];
+/// Phrases that mean an invoice is no longer owed on their own.
+const CANCELLED_PHRASES: &[&str] = &[
+    "no longer due", "no longer owed", "nothing is owed", "nothing owed",
+    "written off",
+    "status: cancelled", "status: canceled", "status: void", "status: voided",
+    "marked void", "marked as void", "marked cancelled", "marked canceled",
+    "marked as cancelled", "marked as canceled",
+];
+/// Explicit "do not pay <this bill>" phrasing, still guarded against trailing conditionals.
+const DO_NOT_PAY_BILL: &[&str] = &[
+    "do not pay this invoice", "do not pay this bill", "do not pay this statement",
+    "do not pay this amount", "do not pay this balance", "do not pay this charge",
+    "don't pay this invoice", "don't pay this bill", "don't pay this statement",
+    "don't pay this amount", "don't pay this balance", "don't pay this charge",
+];
+/// Bare "do not pay" / "don't pay", only counted when nothing follows it in its sentence.
+const DO_NOT_PAY_BARE: &[&str] = &["do not pay", "don't pay"];
+/// Words after "do not pay ..." in the same sentence that turn it into a conditional or payment-method note.
+const DO_NOT_PAY_AFTER: &[&str] = &[
+    "if", "unless", "until", "when", "where", "already", "again",
+    "cash", "check", "cheque", "card", "by", "via", "with", "in", "to", "at", "through", "online",
+    "late", "more", "extra", "twice", "duplicate", "before", "after", "autopay", "auto-pay", "auto pay", "automatic",
+];
+/// Words before a cancel or void notice that mark a warning, condition or an older invoice.
+const CANCELLED_NOT: &[&str] = &[
+    "will", "would", "may", "might", "could", "can", "if", "unless", "until", "before",
+    "avoid", "prevent", "or", "not", "never", "already", "previous", "prior", "old", "earlier", "former",
+];
+/// Subject words that mean a cancelled/voided notice is about something other than the bill itself.
+const CANCELLED_OTHER_SUBJECT: &[&str] = &[
+    "subscription", "membership", "plan", "service", "order", "appointment", "reservation", "booking", "flight",
+    "payment", "autopay", "auto-pay", "check", "cheque",
+];
+
+/// Whether a bill's subject or text says it has been cancelled or voided.
+pub(crate) fn is_cancelled(subject: &str, text: &str) -> bool {
+    let lines = std::iter::once((true, subject.trim())).chain(text.lines().map(|l| (false, l.trim())));
+    for (is_subject, line) in lines {
+        for said in sentences(line) {
+            let low = said.to_lowercase().replace('\u{2019}', "'");
+            let phrase_hits = places(&low, CANCELLED_PHRASES);
+            let dnp_bare_hits = places(&low, DO_NOT_PAY_BARE);
+            let status_hits = places(&low, CANCELLED_STATUS);
+            if phrase_hits.is_empty() && dnp_bare_hits.is_empty() && status_hits.is_empty() {
+                continue;
+            }
+            // Precompute once per sentence so every hit check below is O(1).
+            let first_hedge_end = places(&low, CANCELLED_NOT).into_iter().map(|(_, e)| e).min();
+            let hedged_before = |at: usize| first_hedge_end.is_some_and(|e| e <= at);
+            if phrase_hits.iter().any(|&(at, _)| !hedged_before(at)) {
+                return true;
+            }
+            if !dnp_bare_hits.is_empty() {
+                let dnp_bill_hits = places(&low, DO_NOT_PAY_BILL);
+                if !dnp_bill_hits.is_empty() {
+                    let last_after = places(&low, DO_NOT_PAY_AFTER).into_iter().map(|(s, _)| s).max();
+                    if dnp_bill_hits.iter().any(|&(at, end)| !hedged_before(at) && !last_after.is_some_and(|s| s >= end)) {
+                        return true;
+                    }
+                }
+                let last_alnum = low.rfind(char::is_alphanumeric);
+                if dnp_bare_hits.iter().any(|&(at, end)| !hedged_before(at) && last_alnum.is_none_or(|p| p < end)) {
+                    return true;
+                }
+            }
+            if status_hits.is_empty() {
+                continue;
+            }
+            let has_noun = !places(&low, CANCELLED_NOUNS).is_empty();
+            let standalone = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).count() == 1;
+            let subject_only_bill = is_subject && places(&low, CANCELLED_OTHER_SUBJECT).is_empty();
+            if (has_noun || standalone || subject_only_bill) && status_hits.iter().any(|&(at, _)| !hedged_before(at)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// What a bill's text asks for, or None where it can't be told for certain.
-pub(super) fn to_pay(subject: &str, text: &str) -> Option<String> {
+pub(crate) fn to_pay(subject: &str, text: &str) -> Option<String> {
+    if is_cancelled(subject, text) {
+        return None;
+    }
+    to_pay_uncancelled(subject, text)
+}
+
+/// `to_pay` when the caller has already verified `!is_cancelled(subject, text)`.
+pub(crate) fn to_pay_uncancelled(subject: &str, text: &str) -> Option<String> {
     let lines: Vec<&str> = std::iter::once(subject).chain(text.lines()).map(str::trim).collect();
     let owed = named(&lines, OWED, true);
     // The word it's owed by, and nothing: "Past due: $0.00" alone is only the older part of it.
@@ -286,23 +383,32 @@ pub(super) fn asked(subject: &str, text: &str) -> Option<String> {
 }
 
 fn asked_in(subject: &str, text: &str) -> Option<String> {
-    if let Some(owed) = to_pay(subject, text) {
+    if is_cancelled(subject, text) {
+        return None;
+    }
+    if let Some(owed) = to_pay_uncancelled(subject, text) {
         return Some(owed);
     }
     // "Charge ........ $30.00": the dots lead to the amount, they end no sentence.
-    let mut plain = String::with_capacity(text.len());
-    for (i, run) in text.split("...").enumerate() {
-        if i > 0 {
-            plain.push(' ');
+    let has_dots = text.contains("...");
+    let plain: std::borrow::Cow<'_, str> = if has_dots {
+        let mut s = String::with_capacity(text.len());
+        for (i, run) in text.split("...").enumerate() {
+            if i > 0 {
+                s.push(' ');
+            }
+            s.push_str(if i > 0 { run.trim_start_matches('.') } else { run });
         }
-        plain.push_str(if i > 0 { run.trim_start_matches('.') } else { run });
-    }
+        std::borrow::Cow::Owned(s)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
     let lines: Vec<&str> = plain.lines().map(str::trim).collect();
     let low = plain.to_lowercase().replace('\u{2019}', "'");
     if lines.iter().any(|l| named(&[l], OWED, false).iter().any(|m| m.cents == 0)) || NOT_ASKED.iter().any(|w| low.match_indices(w).any(|(i, w)| word_at(&low, i, w.len()) || w.starts_with('%'))) {
         return None;
     }
-    if let Some(owed) = to_pay(subject, &plain) {
+    if has_dots && let Some(owed) = to_pay_uncancelled(subject, &plain) {
         return Some(owed);
     }
     let (mut sure, mut loose) = (Vec::new(), Vec::new());
@@ -431,8 +537,54 @@ mod tests {
             "Amount due: $40.00\nAmount due on the other account: $75.00",
             "If we receive payment by 28 December you need pay only £35.00. The penalty may be increased to £105.00.",
             "Your bill is ready to view online.",
+            "Invoice cancelled, original amount due $84.20",
+            "This invoice has been voided. Amount due: $84.20",
+            "Status: Void\nAmount due: $84.20",
+            "Invoice #7 is no longer due. Total: $84.20",
         ] {
             assert_eq!(to_pay("Your statement", text), None, "{text}");
         }
+        assert_eq!(to_pay("Invoice INV-7 cancelled", "Original amount due: $84.20"), None);
+        assert_eq!(to_pay("Void invoice #7", "Amount due: $84.20"), None);
+        // Conditional warnings and prior-invoice notes still leave an open bill owed.
+        assert_eq!(to_pay("Your electric bill", "Amount due: $84.20. Pay by Dec 31 or your service will be cancelled.").as_deref(), Some("$84.20"));
+        assert_eq!(to_pay("Your subscription was cancelled", "Final invoice: Amount due $14.00").as_deref(), Some("$14.00"));
+        assert_eq!(to_pay("Your updated invoice", "Your previous invoice was cancelled. Amount due: $84.20.").as_deref(), Some("$84.20"));
+        assert_eq!(to_pay("Your electric bill", "Amount due: $84.20. If you already paid, do not pay again.").as_deref(), Some("$84.20"));
+        // Cancelled autopay, voided-check instructions, and conditional do-not-pay footers stay open.
+        for (subject, text) in [
+            ("Your electric bill", "Your automatic payment was cancelled. Amount due: $84.20."),
+            ("Your automatic payment was cancelled", "Amount due: $84.20."),
+            ("Your electric bill", "Your scheduled payment was canceled. Balance due: $84.20."),
+            ("Your electric bill", "Amount due: $84.20.\nVoid where prohibited."),
+            ("Your electric bill", "Amount due: $84.20.\nAttach a voided check for ACH setup."),
+            ("Your electric bill", "Amount due: $84.20.\nVoided check"),
+            ("Your electric bill", "Amount due: $84.20.\nPlease do not pay if you have already sent payment."),
+            ("Your electric bill", "Amount due: $84.20.\nDo not pay if enrolled in AutoPay."),
+            ("Your electric bill", "Amount due: $84.20.\nDo not pay cash; pay online."),
+            ("Your electric bill", "Amount due: $84.20.\nDo not pay by phone."),
+            ("Your electric bill", "Amount due: $84.20.\nDo not pay this invoice if you have already paid."),
+        ] {
+            assert_eq!(to_pay(subject, text).as_deref(), Some("$84.20"), "{subject} | {text}");
+        }
+        // Explicit bill-void phrasing still suppresses the bill.
+        for text in [
+            "Do not pay this invoice.\nAmount due: $84.20",
+            "This is not a bill. Do not pay.\nAmount due: $84.20",
+            "VOID\nAmount due: $84.20",
+            "Invoice #7 has been written off. Amount due: $84.20",
+        ] {
+            assert_eq!(to_pay("Your statement", text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn is_cancelled_stays_linear_on_large_single_sentence() {
+        let void_run = format!("not {}", "void ".repeat(12_800));
+        let dnp_run = format!("{}if you already paid", "do not pay ".repeat(6_000));
+        let start = std::time::Instant::now();
+        assert!(!super::is_cancelled("Your statement", &void_run));
+        assert!(!super::is_cancelled("Your statement", &dnp_run));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "took {:?}", start.elapsed());
     }
 }

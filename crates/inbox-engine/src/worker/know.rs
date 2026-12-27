@@ -67,9 +67,9 @@ impl Worker {
                 self.store.promise_done(&key.account, &key.id, &quote, done, submission::now())?;
                 // The other windows' and Macs' lists of them are read again.
                 self.changed(vec![key.account.clone()], vec![key], false, false, true, false)?;
-                self.reply(id, crate::knowing::read(&self.store, Know::Promises).map(Answer::Know));
+                self.reply(id, crate::knowing::read(&self.store, Know::Promises, false).map(Answer::Know));
             }
-            k @ (Know::Ask { .. } | Know::Morning { .. } | Know::Promises | Know::Between { .. }) => self.reply(id, crate::knowing::read(&self.store, k).map(Answer::Know)),
+            k @ (Know::Ask { .. } | Know::Morning { .. } | Know::Promises | Know::Between { .. }) => self.reply(id, crate::knowing::read(&self.store, k, self.path == NetworkPath::Offline).map(Answer::Know)),
         }
         Ok(())
     }
@@ -86,6 +86,7 @@ impl Worker {
             asked.answer = Some(text);
             asked.cites = cites;
             asked.written = true;
+            asked.known = false;
         }
         asked.can_write = false;
         self.reply(id, Ok(Answer::Know(KnowAnswer::Asked(asked))));

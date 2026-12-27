@@ -288,7 +288,12 @@ fn nobody_to_ask_is_said_and_answered_by_nobody() {
     };
     app.tell(Command::NetworkChanged(inbox_api::NetworkPath::Offline));
     assert_eq!(why(&mut app), "offline");
+    // Mail that may have it is shown, and what was said of it goes to no AI later.
+    let alone = app.ask("When do we sign the studio lease?", AiChatScope::AllMail, None);
+    assert!(alone.failed.is_none() && alone.sent.is_empty() && !alone.sources.is_empty());
     app.tell(Command::NetworkChanged(inbox_api::NetworkPath::Unmetered));
+    let after = app.ask("And what does the lease cost?", AiChatScope::AllMail, Some(alone.session));
+    assert!(after.sent.contains("When do we sign") && after.sent.contains("Earlier answer left out") && !after.sent.contains("offline"), "{}", after.sent);
     app.tell(Command::AiKeyClear { provider: AiProviderId::OpenAi });
     assert_eq!(why(&mut app), "notConfigured");
 }
@@ -426,4 +431,66 @@ fn an_email_that_cannot_be_read_costs_no_answer() {
     // The search's own answer, too.
     let Answer::Know(inbox_api::know::KnowAnswer::Asked(asked)) = app.tell(Command::Know(inbox_api::know::Know::Ask { question: "When does the museum open?".into() })) else { panic!("no answer") };
     assert!(asked.sources.iter().any(|s| s.message == "whole-1"), "{asked:?}");
+}
+
+/// A question can need two mails, and the one that holds fewer of its words was left out. At least four go
+/// now, if there are so many: chosen among those that may, so that mail of an account the AI is switched off for
+/// takes nobody's place. The search's own answer, with no AI to weigh them, keeps to those that fit.
+#[test]
+fn at_least_four_conversations_go_with_a_question() {
+    let profile = seed("four");
+    {
+        let mut st = Store::open(&profile.0, true).expect("open");
+        let now = inbox_core::time::now_ms();
+        let mail = [
+            ("work", "kiln", "The kiln repair costs 300 dollars, and the kiln repair is on Tuesday. KILNWORD"),
+            ("work", "glaze", "The glaze order costs 90 dollars. GLAZEWORD"),
+            ("work", "clay", "The clay comes on Tuesday. CLAYWORD"),
+            ("work", "wheel", "The wheel costs more. WHEELWORD"),
+            ("work", "door", "Nobody was at the door. DOORWORD"),
+            ("home", "own", "The kiln repair costs nothing on Tuesday, the kiln repair is ours. OWNWORD"),
+            ("home", "own2", "The kiln repair costs a cake on Tuesday, for the kiln repair. OWNWORD"),
+        ];
+        for a in ["work", "home"] {
+            let changes = mail
+                .iter()
+                .filter(|(of, ..)| *of == a)
+                .flat_map(|(_, id, words)| {
+                    [
+                        s::Change::Conversation(s::Conversation { key: (*id).into(), title: format!("About {id}"), last_ms: now, category: "People".into(), team: false }),
+                        s::Change::Entry(s::Entry {
+                            size_estimate: None,
+                            key: format!("{id}-1"),
+                            conversation: (*id).into(),
+                            author: s::Actor { name: "Robin Hale".into(), endpoint: Some("robin@harbor.example".into()) },
+                            to: vec![],
+                            cc: vec![],
+                            date_ms: now,
+                            preview: (*words).into(),
+                            unread: true,
+                            starred: false,
+                            collections: vec![format!("{a}:inbox")],
+                            parts: vec![],
+                            quoted: None,
+                            invite: None,
+                        }),
+                    ]
+                })
+                .collect();
+            st.ingest(a, "main", s::ChangePage { changes, end: s::PageEnd::Complete("2".into()) }).expect("ingest");
+        }
+        while st.search_backlog().unwrap_or(0) > 0 {
+            st.index_some().expect("index");
+        }
+    }
+    let mut app = App::with(profile);
+    app.switch("home", false);
+    const QUESTION: &str = "What does the kiln repair cost on Tuesday, and the glaze order?";
+    let sent = app.ask(QUESTION, AiChatScope::AllMail, None).sent;
+    for word in ["KILNWORD", "GLAZEWORD", "CLAYWORD", "WHEELWORD"] {
+        assert!(sent.contains(word), "{word}: {sent}");
+    }
+    assert!(!sent.contains("DOORWORD") && !sent.contains("OWNWORD"), "{sent}");
+    let Answer::Know(inbox_api::know::KnowAnswer::Asked(asked)) = app.tell(Command::Know(inbox_api::know::Know::Ask { question: QUESTION.into() })) else { panic!("no answer") };
+    assert!(asked.sources.iter().all(|s| s.message != "clay-1" && s.message != "wheel-1"), "{:?}", asked.sources.iter().map(|s| &s.message).collect::<Vec<_>>());
 }

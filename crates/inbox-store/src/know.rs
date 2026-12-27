@@ -29,7 +29,97 @@ const PASSAGE: usize = 600;
 /// Whether a message (account, entry, author, address, preview) only looks like someone it isn't.
 pub type Doubted<'a> = dyn FnMut(&str, &str, &str, Option<&str>, &str) -> bool + 'a;
 
+/// How a sender is matched when looking for newer live mail from them (`Store::newer_from_sender`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SenderMatch<'a> {
+    /// Exact sender email address (trimmed, case-insensitive).
+    Address(&'a str),
+    /// Registrable organisation domain (matches `@domain` or `*.domain`).
+    Domain(&'a str),
+}
+
 impl Store {
+    /// Live conversations in `account` with a non-draft, non-Spam/Trash message from `sender`
+    /// strictly newer than `after_ms`, newest first, at most `limit`.
+    /// Narrowed directly in SQL by account, timestamp, live scope, and sender bind parameters so
+    /// unrelated accounts, drafts, and older mail cannot starve the window.
+    pub fn newer_from_sender(&self, account: &str, sender: SenderMatch<'_>, after_ms: i64, limit: usize) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(vec![]);
+        }
+        let target = match sender {
+            SenderMatch::Address(a) | SenderMatch::Domain(a) => a.trim().to_ascii_lowercase(),
+        };
+        if target.is_empty() {
+            return Ok(vec![]);
+        }
+        let tokens: Vec<String> = crate::search::index_text(&target)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if tokens.is_empty() {
+            return Ok(vec![]);
+        }
+        let has_fts: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mail_fts')", [], |r| r.get(0))?;
+        if !has_fts {
+            return Ok(vec![]);
+        }
+        let has_dirty: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_dirty')", [], |r| r.get(0))?;
+        let fts_expr = format!("{{sender}} : \"{}\"", tokens.join(" "));
+        let dirty = if has_dirty { " UNION SELECT row id FROM (SELECT row FROM search_dirty ORDER BY row DESC LIMIT 200)" } else { "" };
+        let unsent = crate::projection::unsent(&self.db, "e")?;
+        let put_away = crate::projection::put_away(&self.db, "e")?;
+        match sender {
+            SenderMatch::Address(_) => {
+                let sql = format!(
+                    "WITH m AS MATERIALIZED (SELECT rowid id FROM mail_fts WHERE mail_fts MATCH ?1{dirty})
+                     SELECT e.conversation
+                     FROM m CROSS JOIN entries e ON e.row_id=m.id
+                     WHERE e.a=?2 AND e.date_ms>?3
+                       AND lower(trim(coalesce(e.endpoint,'')))=?4
+                       AND EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=('@live',e.a,e.conversation))
+                       AND NOT {unsent} AND NOT {put_away}
+                     GROUP BY e.conversation
+                     ORDER BY max(e.date_ms) DESC,e.conversation
+                     LIMIT ?5"
+                );
+                let rows = self
+                    .db
+                    .prepare(&sql)?
+                    .query_map(rusqlite::params![fts_expr, account, after_ms, target, limit as i64], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            }
+            SenderMatch::Domain(_) => {
+                let at_dom = format!("@{target}");
+                let dot_dom = format!(".{target}");
+                let sql = format!(
+                    "WITH m AS MATERIALIZED (SELECT rowid id FROM mail_fts WHERE mail_fts MATCH ?1{dirty})
+                     SELECT e.conversation
+                     FROM m CROSS JOIN entries e ON e.row_id=m.id
+                     WHERE e.a=?2 AND e.date_ms>?3
+                       AND (
+                         (length(lower(trim(coalesce(e.endpoint,''))))>length(?4) AND substr(lower(trim(coalesce(e.endpoint,''))),-length(?4))=?4)
+                         OR (instr(lower(trim(coalesce(e.endpoint,''))),'@')>0
+                             AND instr(lower(trim(coalesce(e.endpoint,''))),'@')<length(lower(trim(coalesce(e.endpoint,''))))-length(?5)
+                             AND substr(lower(trim(coalesce(e.endpoint,''))),-length(?5))=?5)
+                       )
+                       AND EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=('@live',e.a,e.conversation))
+                       AND NOT {unsent} AND NOT {put_away}
+                     GROUP BY e.conversation
+                     ORDER BY max(e.date_ms) DESC,e.conversation
+                     LIMIT ?6"
+                );
+                let rows = self
+                    .db
+                    .prepare(&sql)?
+                    .query_map(rusqlite::params![fts_expr, account, after_ms, at_dom, dot_dom, limit as i64], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            }
+        }
+    }
     /// The messages most likely to answer `question`, best first, one per conversation, at most
     /// `limit`: any of its words in the mail index (bm25, the subject and the sender above the
     /// body, a year's age halving the weight), then each message's own text read for the passage
@@ -37,11 +127,14 @@ impl Store {
     /// place, an amount). Outside Spam and Trash, and never the person's own unsent drafts: they are no
     /// mail, and what is found here can go to a model. The demo's mail only while there's no other.
     pub fn ask_passages(&self, question: &str, now_ms: i64, limit: usize) -> Result<Vec<Passage>> {
-        Ok(self.ask_passages_but(question, now_ms, limit, |_| false)?.0)
+        Ok(self.ask_passages_but(question, now_ms, limit, 0, |_| false)?.0)
     }
     /// `ask_passages` without those `leave_out` names: chosen as if they weren't there, so that one of them
     /// which fits best doesn't push the others out. And the conversations (account, id) of those it couldn't read.
-    pub fn ask_passages_but(&self, question: &str, now_ms: i64, limit: usize, mut leave_out: impl FnMut(&Passage) -> bool) -> Result<(Vec<Passage>, Vec<(String, String)>)> {
+    /// `at_least`: so many are taken, if there are, however far they are behind the best. A question can need
+    /// two mails, and who reads them all can tell which one answers it. Then one also counts whose subject or
+    /// sender alone has a word of the question.
+    pub fn ask_passages_but(&self, question: &str, now_ms: i64, limit: usize, at_least: usize, mut leave_out: impl FnMut(&Passage) -> bool) -> Result<(Vec<Passage>, Vec<(String, String)>)> {
         let words = know_text::content_words(question);
         let want = know_text::want(question);
         // Each word as the index has it (CJK spaced) in a phrase; one of four letters or more
@@ -83,7 +176,11 @@ impl Store {
             // One that can't be read costs only itself.
             let read = || {
                 crate::break_on_purpose("ask", said);
-                know_text::best_passage(&know_text::own_text(said), &words, want, PASSAGE)
+                let own = know_text::own_text(said);
+                know_text::best_passage(&own, &words, want, PASSAGE).or_else(|| {
+                    let above = format!("{author} {} {subject}", endpoint.as_deref().unwrap_or(""));
+                    (at_least > 0 && know_text::hits(&above, &words) > 0).then(|| (own.trim().chars().take(PASSAGE).collect(), 0.0))
+                })
             };
             let best = inbox_domain::caught::once(|| ("passage", &account, &entry, said.len(), question), read);
             let Some(best) = best else {
@@ -103,13 +200,10 @@ impl Store {
         // Only what comes close to the best: a passing mention a full word behind isn't a source.
         let mut kept: Vec<Passage> = vec![];
         for (p, _) in out {
-            if kept.len() >= limit || kept.first().is_some_and(|best| p.score <= best.score - 1.0) {
+            if kept.len() >= limit || kept.len() >= at_least && kept.first().is_some_and(|best| p.score <= best.score - 1.0) {
                 break;
             }
-            if leave_out(&p) {
-                continue;
-            }
-            if !kept.iter().any(|k| k.account == p.account && k.conversation == p.conversation) {
+            if !kept.iter().any(|k| k.account == p.account && k.conversation == p.conversation) && !leave_out(&p) {
                 kept.push(p);
             }
         }
@@ -322,5 +416,94 @@ impl Store {
             }
         }
         Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SenderMatch;
+    use crate::Store;
+    use inbox_source as s;
+
+    #[test]
+    fn newer_from_sender_scopes_account_time_live_and_sender() {
+        let dir = std::env::temp_dir().join(format!("inbox-store-newer-sender-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        struct Clean(std::path::PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = Clean(dir.clone());
+        let mut st = Store::create(&dir, None, true).expect("create");
+        st.init_outbox().expect("outbox");
+        st.init_search().expect("search");
+        st.enable_projection(0).expect("projection");
+        let folder = |key: &str, role| s::Collection { key: key.into(), name: key.into(), role };
+        for acct in ["work", "other"] {
+            st.register(&s::Discovery {
+                account: acct.into(),
+                name: acct.into(),
+                source_kind: "imap".into(),
+                identity: s::Actor { name: "Jordan Ellis".into(), endpoint: Some(format!("jordan@{acct}.example")) },
+                mark_hue: 0.5,
+                filing: s::Filing::Folders,
+                capabilities: vec![],
+                stream: "main".into(),
+                collections: vec![folder("inbox", s::Role::Inbox), folder("drafts", s::Role::Drafts), folder("trash", s::Role::Trash)],
+                label_colors: vec![],
+            })
+            .expect("register");
+        }
+        let mut add = |acct: &str, id: &str, addr: &str, date_ms: i64, box_id: &str| {
+            st.ingest(
+                acct,
+                "main",
+                s::ChangePage {
+                    changes: vec![
+                        s::Change::Conversation(s::Conversation { key: id.into(), title: id.into(), last_ms: date_ms, category: "Updates".into(), team: false }),
+                        s::Change::Entry(s::Entry {
+                            size_estimate: None,
+                            key: format!("{id}-1"),
+                            conversation: id.into(),
+                            author: s::Actor { name: "Harbor Electric".into(), endpoint: Some(addr.into()) },
+                            to: vec![],
+                            cc: vec![],
+                            date_ms,
+                            preview: "hello".into(),
+                            unread: true,
+                            starred: false,
+                            collections: vec![box_id.into()],
+                            parts: vec![],
+                            quoted: None,
+                            invite: None,
+                        }),
+                    ],
+                    end: s::PageEnd::Complete("1".into()),
+                },
+            )
+            .expect("ingest");
+        };
+
+        add("work", "old", "billing@harborelectric.example", 1_000, "inbox");
+        add("work", "same_dom", "receipts@harborelectric.example", 2_000, "inbox");
+        add("work", "sub_dom", "pay@mail.harborelectric.example", 3_000, "inbox");
+        add("work", "draft", "billing@harborelectric.example", 4_000, "drafts");
+        add("work", "trashed", "billing@harborelectric.example", 5_000, "trash");
+        add("work", "lookalike", "billing@not-harborelectric.example", 6_000, "inbox");
+        add("work", "suffix_spoof", "billing@harborelectric.example.bad.example", 7_000, "inbox");
+        add("other", "cross_acct", "billing@harborelectric.example", 8_000, "inbox");
+        add("work", "free_one", "alex@freebox.example", 2_500, "inbox");
+        add("work", "free_two", "sam@freebox.example", 3_500, "inbox");
+        while st.search_backlog().unwrap_or(0) > 0 {
+            st.index_some().expect("index");
+        }
+
+        let dom = st.newer_from_sender("work", SenderMatch::Domain("harborelectric.example"), 1_000, 4).expect("domain");
+        assert_eq!(dom, vec!["sub_dom", "same_dom"]);
+
+        let exact = st.newer_from_sender("work", SenderMatch::Address("alex@freebox.example"), 1_000, 4).expect("address");
+        assert_eq!(exact, vec!["free_one"]);
     }
 }

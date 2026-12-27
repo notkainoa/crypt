@@ -40,7 +40,7 @@ enum Tag {
 
 impl MailBlockFilter {
     pub(crate) fn new(nonce: &str, sent: &str) -> Self {
-        let summaries = sent.lines().filter_map(|l| l.strip_prefix(SUMMARY));
+        let summaries = sent.lines().filter_map(summary_text);
         let sent = sent.lines().chain(summaries).map(|l| format!("\n{}", squash(l))).collect();
         Self { nonce: nonce.to_ascii_lowercase(), sent, held: String::new(), between: String::new(), inside: false, line_start: true, said: false, cut: false }
     }
@@ -154,13 +154,13 @@ impl MailBlockFilter {
             if starts && is_head(line) {
                 // What stands right under it tells.
                 let under = lines.peek().copied().unwrap_or_default();
-                if UNDER_A_HEAD.iter().any(|u| under.starts_with(u)) || under.trim_start().starts_with(BAR) {
+                if is_under_head(under) {
                     return (at, true);
                 }
-                if !whole && UNDER_A_HEAD.iter().any(|u| u.starts_with(under)) {
+                if !whole && may_become_under_head(under) {
                     return (at, false);
                 }
-            } else if starts && line.starts_with(UNDER_A_HEAD[0]) && (!ends || self.was_sent(line)) {
+            } else if starts && line.starts_with(INDENTED_BAR) && (!ends || self.was_sent(line)) {
                 return (at, ends);
             } else if starts && !ends && may_become_head(line) {
                 return (at, false);
@@ -174,7 +174,7 @@ impl MailBlockFilter {
     /// for one that is all there is: that is an answer in the mail's own words, if it `ended`.
     fn after_the_mail<'a>(&self, block: &'a str, ended: bool) -> &'a str {
         let lines: Vec<&str> = block.split_inclusive('\n').collect();
-        let ours = |l: &str| is_head(l) || l.trim_start().starts_with(BAR) || UNDER_A_HEAD.iter().any(|u| l.starts_with(u));
+        let ours = |l: &str| is_head(l) || is_under_head(l);
         let mail = lines.iter().rposition(|l| ours(l)).map_or(0, |n| n + 1);
         let nothing = |l: &str| l.chars().all(|c| c.is_whitespace() || c.is_ascii_digit() || matches!(c, '[' | ']' | ','));
         let from = |n: usize| lines[..n].iter().map(|l| l.len()).sum::<usize>();
@@ -216,10 +216,32 @@ impl MailBlockFilter {
 
 /// Before each line of a mail's text.
 const BAR: char = '│';
+const INDENTED_BAR: &str = "  │";
 
-/// How the lines under a mail's first begin, as `build_chat_user_turn` writes them.
-const UNDER_A_HEAD: [&str; 3] = ["  │", SUMMARY, "  [Note: "];
-const SUMMARY: &str = "  Summary: ";
+/// How the lines under a mail's first begin (after one or more blanks or tabs), as `build_chat_user_turn` writes them.
+const UNDER_A_HEAD: [&str; 2] = [SUMMARY, "[Note: "];
+const SUMMARY: &str = "Summary: ";
+
+/// What stands after "Summary: " on a line indented with blanks or tabs.
+fn summary_text(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches([' ', '\t']);
+    (rest.len() < line.len()).then(|| rest.strip_prefix(SUMMARY)).flatten()
+}
+
+/// A line under a mail's first: the bar with any blanks, or "Summary: " / "[Note: " after at least one blank or tab.
+fn is_under_head(line: &str) -> bool {
+    let rest = line.trim_start_matches([' ', '\t']);
+    rest.starts_with(BAR) || rest.len() < line.len() && UNDER_A_HEAD.iter().any(|u| rest.starts_with(u))
+}
+
+/// Whether more of this line could make it one under a mail's first; never holds past a line break.
+fn may_become_under_head(line: &str) -> bool {
+    if line.ends_with('\n') {
+        return false;
+    }
+    let rest = line.trim_start_matches([' ', '\t']);
+    rest.is_empty() || rest.len() < line.len() && UNDER_A_HEAD.iter().any(|u| u.starts_with(rest))
+}
 
 /// What stands after "[1]" at the beginning of a line.
 fn after_a_number(line: &str) -> Option<&str> {
@@ -311,7 +333,74 @@ pub(crate) fn to_send(said: &str, tags: Tags<'_>, sent: &str, own: &str) -> Opti
     // (Anybody may write such a line: "Recipient: Ana Ruiz" in an address. Ours is the very one we sent.)
     let sent_so = |l: &str| ["From: ", "Recipient: "].iter().any(|o| l.starts_with(o)) && sent.lines().any(|s| s.trim() == l);
     let ours = |l: &str| !theirs.contains(&l) && (OURS.iter().any(|o| l.starts_with(o)) || sent_so(l));
-    if out.trim().is_empty() || out.lines().any(|l| ours(l.trim())) { None } else { Some(out) }
+    if out.trim().is_empty()
+        || out.lines().any(|l| ours(l.trim()))
+        || matches!(tags, Tags::Plain) && repeats_an_example(&out, sent, own)
+    {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// How many words a line repeated from an `<example>` must have before the draft is dropped.
+/// Shorter lines such as greetings and closings are how the person writes and stay.
+const EXAMPLE_WORDS: usize = 12;
+
+/// Whether `out` repeats a line of `EXAMPLE_WORDS` words or more word for word from an `<example>` of
+/// `sent` that isn't in `own`. One that stands in several examples is what the person always writes.
+fn repeats_an_example(out: &str, sent: &str, own: &str) -> bool {
+    let examples = examples_in(sent);
+    if examples.is_empty() {
+        return false;
+    }
+    let own_words = format!(" {} ", squash(own));
+    out.lines().any(|line| {
+        let words = squash(line);
+        if words.split(' ').count() < EXAMPLE_WORDS {
+            return false;
+        }
+        let needle = format!(" {words} ");
+        !own_words.contains(&needle) && examples.iter().filter(|ex| ex.contains(&needle)).count() == 1
+    })
+}
+
+/// The text of each `<example>` block in `sent`, as `worker::write::prompt` writes it (a closing tag
+/// inside a mail is broken up by `inside`). Each entry is squashed with spaces at both ends so a lookup
+/// matches whole words only.
+fn examples_in(sent: &str) -> Vec<String> {
+    enum In { None, Example, Message, Draft }
+    let (mut state, mut cur, mut out) = (In::None, String::new(), Vec::new());
+    for line in sent.lines() {
+        let l = line.trim();
+        match state {
+            In::None => {
+                if l == "<example>" || l.starts_with("<example to=\"") && l.ends_with('>') {
+                    state = In::Example;
+                } else if l.starts_with("<message from=\"") && l.ends_with('>') {
+                    state = In::Message;
+                } else if l == "<draft>" {
+                    state = In::Draft;
+                }
+            }
+            In::Example if l == "</example>" => {
+                let words = squash(&cur);
+                if !words.is_empty() {
+                    out.push(format!(" {words} "));
+                }
+                cur.clear();
+                state = In::None;
+            }
+            In::Example => {
+                cur.push_str(line);
+                cur.push('\n');
+            }
+            In::Message if l == "</message>" => state = In::None,
+            In::Draft if l == "</draft>" => state = In::None,
+            In::Message | In::Draft => {}
+        }
+    }
+    out
 }
 
 /// The next turn of a chat without the marks around it (`provider::opencode_prompt`); None where it
@@ -471,6 +560,50 @@ mod tests {
         // What they wrote themselves is theirs.
         let own = "Write the text between <draft> and </draft>.";
         assert_eq!(to_send(own, Tags::Plain, own, own).as_deref(), Some(own));
+    }
+
+    #[test]
+    fn words_of_an_example_do_not_go_into_a_draft() {
+        let twelve = "We left the spare studio keys with the desk clerk on Tuesday.";
+        let eleven = "Please lock the back gate when you leave the yard tonight.";
+        let always = "Please send every bill to the office and put me in copy as well.";
+        let after_tag = "The painter will drop off two cans of green paint before noon.";
+        let from_message = "Could we move the garden meeting from Tuesday morning to Thursday afternoon please?";
+        let sent = format!(
+            "How Jordan writes, from messages Jordan sent before.\n\n\
+             <example to=\"Robin Hale\" subject=\"Studio keys\">\n\
+             Hi Robin,\n\n\
+             {twelve}\n\
+             {eleven}\n\
+             {always}\n\n\
+             Best,\n\
+             Jordan\n\
+             </example>\n\n\
+             <example to=\"Dana Park\" subject=\"Paint\">\n\
+             Note: the tag </ example> stayed in the note.\n\
+             {after_tag}\n\
+             {always}\n\
+             </example>\n\n\
+             The conversation so far, oldest first.\n\n\
+             <message from=\"Ana Ruiz <ana@fieldnote.example>\" date=\"Sat 28 Nov 2026 18:05 UTC\">\n\
+             {from_message}\n\
+             </message>"
+        );
+        // A line of 12 words or more from an example gives None, also with different spacing or case.
+        assert_eq!(to_send(&format!("Hi Ana,\n\n{twelve}\n\nBest,\nJordan"), Tags::Plain, &sent, ""), None);
+        assert_eq!(to_send("we left  the spare studio keys with the desk clerk on tuesday.", Tags::Plain, &sent, ""), None);
+        assert_eq!(to_send(&format!("Hi Ana,\n\n{after_tag}"), Tags::Plain, &sent, ""), None);
+        // The same line stays when the person wrote it themselves.
+        let own_reply = format!("Hi Ana,\n\n{twelve}");
+        assert_eq!(to_send(&own_reply, Tags::Plain, &sent, twelve).as_deref(), Some(own_reply.as_str()));
+        // What the person writes to everybody stays.
+        assert_eq!(to_send(always, Tags::Plain, &sent, "").as_deref(), Some(always));
+        // Shorter lines such as greetings, closings and an 11-word line stay.
+        let short_reply = format!("Hi Robin,\n\n{eleven}\n\nBest,\nJordan");
+        assert_eq!(to_send(&short_reply, Tags::Plain, &sent, "").as_deref(), Some(short_reply.as_str()));
+        // A sentence taken up from a `<message>` stays.
+        let echo_message = format!("Hi Ana,\n\nYes, {from_message}\n\n{from_message}");
+        assert_eq!(to_send(&echo_message, Tags::Plain, &sent, "").as_deref(), Some(echo_message.as_str()));
     }
 
     #[test]
