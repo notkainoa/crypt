@@ -1384,9 +1384,61 @@ fn held_copies<S: Host>(k: &Kit, mail: &Mail, avatars: bool) -> Vec<El> {
 }
 
 thread_local! {
-    /// The receipt month row indices `held_receipt_months` last found, plus the pinned index `current`,
-    /// as `(first, last, count, current)`.
-    static RECEIPTS_HELD_MARK: std::cell::Cell<(Option<usize>, Option<usize>, usize, Option<usize>)> = const { std::cell::Cell::new((None, None, 0, None)) };
+    /// The receipt month row indices `held_receipt_months` last found, plus the pinned index
+    /// `current` and count of accessible overlays, as `(first, last, count, current, accessible)`.
+    static RECEIPTS_HELD_MARK: std::cell::Cell<(Option<usize>, Option<usize>, usize, Option<usize>, usize)> =
+        const { std::cell::Cell::new((None, None, 0, None, 0)) };
+}
+
+/// Whether held sticky month overlay `n` (for `snap.rows[row_i]`) should be focusable and exposed
+/// to assistive technology: true for the currently pinned month (`Some(n) == current`) and any
+/// subsequent month whose in-flow row intersects the visible viewport (`row_i < seen_end`), false
+/// for predecessor months pushed off above the viewport and offscreen overscan months pre-built
+/// below the viewport for smooth scrolling.
+fn receipts_held_accessible(n: usize, row_i: usize, current: Option<usize>, seen_end: usize) -> bool {
+    Some(n) == current || (current.is_none_or(|c| n > c) && row_i < seen_end)
+}
+
+fn receipts_held_mark(
+    months: &[usize],
+    current: Option<usize>,
+    seen_end: usize,
+) -> (Option<usize>, Option<usize>, usize, Option<usize>, usize) {
+    let accessible = months
+        .iter()
+        .enumerate()
+        .filter(|&(n, &row_i)| receipts_held_accessible(n, row_i, current, seen_end))
+        .count();
+    (months.first().copied(), months.last().copied(), months.len(), current, accessible)
+}
+
+/// Lower bound on the document-y top of month header row `row_i` when its in-flow row is unmounted
+/// above the viewport. Each prior record row is `row_h` (`estimate(look)`) tall and each prior
+/// month row is at least `row_h.min(HELD_HEIGHT + gap)` tall, so the sum stays `<=` Rune's real
+/// laid-out top (keeping `sticky_top(0.0)` pinned with zero detachment) while staying on this
+/// month itself rather than landing thousands of points earlier if a focus reveal falls back to
+/// unstuck layout geometry.
+fn receipts_month_top_lower_bound(
+    month_rows: &[usize],
+    rows: &[crate::mail::receipts_view::VirtualReceiptRow],
+    row_i: usize,
+    row_h: f32,
+) -> f32 {
+    use crate::mail::receipts_view::VirtualReceiptRow;
+    let mut y = 0.0f32;
+    let mut prior_months = 0usize;
+    for &m_row in month_rows {
+        if m_row >= row_i {
+            break;
+        }
+        prior_months += 1;
+        let gap = match rows.get(m_row) {
+            Some(VirtualReceiptRow::Month { gap_above: true, .. }) => RECEIPTS_SECTION_GAP,
+            _ => 0.0,
+        };
+        y += row_h.min(HELD_HEIGHT + gap);
+    }
+    y + (row_i.saturating_sub(prior_months) as f32) * row_h
 }
 
 /// The virtualized Receipts & Records stack's element key (one per density, text size, split
@@ -1431,12 +1483,13 @@ fn held_receipt_months_from(snap: &crate::mail::receipts_view::ReceiptsSnapshot,
 /// opaque `i.page` backing + `HELD_CROWN` (`6pt`) top pad, clickable month strip (fold toggle +
 /// month-0 Export), and `12pt` bottom fade skirt revealed only while stuck.
 ///
-/// When `accessible` is true (the currently pinned month and visible/overscanned months below it),
-/// this overlay owns keyboard Tab focus, visible focus rings (never obscured by opaque backing),
-/// and screen-reader semantics, so both nearby and far-down pinned headers stay reachable without
+/// When `accessible` is true (the currently pinned month and visible months below it), this
+/// overlay owns keyboard Tab focus, visible focus rings (never obscured by opaque backing), and
+/// screen-reader semantics, so both nearby and far-down pinned headers stay reachable without
 /// duplicates (the in-flow virtual month row stays passive and `a11y_hidden`). When `accessible`
-/// is false (a predecessor month already being pushed off above the viewport), it stays hidden
-/// from Tab and screen readers.
+/// is false (a predecessor month already being pushed off above the viewport, or an offscreen
+/// overscan month pre-built below the viewport for smooth scrolling), it stays hidden from Tab and
+/// screen readers until it enters the viewport.
 fn receipts_sticky_month_band_overlay<S: 'static>(
     k: &Kit,
     month: &crate::mail::receipts_view::MonthGroup,
@@ -1499,21 +1552,24 @@ fn held_receipt_copies<S: Host>(
 
     let month_rows = held_receipt_months_from(snap, mail);
     if month_rows.is_empty() {
-        RECEIPTS_HELD_MARK.set((None, None, 0, None));
+        RECEIPTS_HELD_MARK.set((None, None, 0, None, 0));
         return Vec::new();
     }
     let (Some(column), Some(rows_bottom)) = (
         rune::memo::layout_with("list-column", |r| r[1]),
         rune::memo::layout_with(rkey, |r| r[1] + r[3]),
     ) else {
-        RECEIPTS_HELD_MARK.set((None, None, 0, None));
+        RECEIPTS_HELD_MARK.set((None, None, 0, None, 0));
         return Vec::new();
     };
-    let seen_start = mail.receipts_visible().start;
+    let seen = mail.receipts_visible();
+    let seen_start = seen.start;
+    let seen_end = if seen.is_empty() { snap.rows.len().min(32) } else { seen.end };
     let current = month_rows.iter().rposition(|&row_i| row_i <= seen_start);
-    // Record what `view()` actually rendered (including which month is pinned) so `on_visible_rows`
-    // always compares against the real drawn set of held months and accessibility boundaries.
-    RECEIPTS_HELD_MARK.set((month_rows.first().copied(), month_rows.last().copied(), month_rows.len(), current));
+    // Record what `view()` actually rendered (including which month is pinned and how many
+    // overlays are accessible) so `on_visible_rows` always compares against the real drawn set of
+    // held months and accessibility boundaries.
+    RECEIPTS_HELD_MARK.set(receipts_held_mark(&month_rows, current, seen_end));
     let strip = |row_i: usize| {
         snap.row_keys
             .get(row_i)
@@ -1521,7 +1577,7 @@ fn held_receipt_copies<S: Host>(
             .map(|y| (y - column).max(0.0))
     };
     let tops: Vec<Option<f32>> = month_rows.iter().map(|&row_i| strip(row_i)).collect();
-    let min_row_h = HELD_HEIGHT.min(estimate(look));
+    let row_h = estimate(look);
     let mut out = Vec::new();
     for (n, &row_i) in month_rows.iter().enumerate() {
         let next = tops.get(n + 1).copied();
@@ -1529,10 +1585,10 @@ fn held_receipt_copies<S: Host>(
         let top = match tops[n] {
             Some(y) => y,
             // When the currently pinned month's in-flow row is unmounted (>2 viewports above),
-            // anchor its sticky container at a lower bound of its real top (`row_i * min_row_h`,
-            // strictly <= real top so `sticky_top(0.0)` stays pinned solidly at y = 0.0, while
-            // Tab focus on the pinned heading scrolls to this month rather than row 0).
-            None if Some(n) == current => ((row_i as f32) * min_row_h).min((bottom - HELD_HEIGHT).max(0.0)),
+            // anchor its sticky container at a tight lower bound of its real top so
+            // `sticky_top(0.0)` stays pinned solidly at y = 0.0 without ever pulling focus back
+            // into an earlier month.
+            None if Some(n) == current => receipts_month_top_lower_bound(&snap.month_rows, &snap.rows, row_i, row_h).min((bottom - HELD_HEIGHT).max(0.0)),
             None if current.is_some_and(|c| n < c) && next.flatten().is_some() => 0.0,
             None => continue,
         };
@@ -1541,7 +1597,7 @@ fn held_receipt_copies<S: Host>(
         }
         let Some(VirtualReceiptRow::Month { month_index, .. }) = snap.rows.get(row_i) else { continue };
         let Some(month) = snap.view.months.get(*month_index) else { continue };
-        let accessible = current.is_none_or(|c| n >= c);
+        let accessible = receipts_held_accessible(n, row_i, current, seen_end);
         let on_export = (*month_index == 0).then_some(|s: &mut S, tx: &mut rune::Tx| {
             s.send(Event::OpenReceiptsExport, tx);
             if !tx.focus_visible() {
@@ -1956,10 +2012,11 @@ fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
             }
             let clamped = r.start.min(cur.rows.len())..r.end.min(cur.rows.len());
             let seen_start = clamped.start;
+            let seen_end = if clamped.is_empty() { cur.rows.len().min(32) } else { clamped.end };
             s.receipts_visible_rows(clamped);
             let months = held_receipt_months_from(&cur, s.mail());
             let current = months.iter().rposition(|&row_i| row_i <= seen_start);
-            let mark = (months.first().copied(), months.last().copied(), months.len(), current);
+            let mark = receipts_held_mark(&months, current, seen_end);
             RECEIPTS_HELD_MARK.replace(mark) != mark
         })
         .on_hover_change(|s: &mut S, inside: bool, tx: &mut rune::Tx| {
@@ -2997,5 +3054,57 @@ mod tests {
         let _ = mail.step(Event::SetListDividers(true), 4.0);
         assert_eq!(estimate(look(&mail)), est_on);
         assert_eq!(rows_key(&mail), key_on);
+    }
+
+    #[test]
+    fn receipts_held_accessibility_skips_offscreen_overscan_and_marks_boundary_crossing() {
+        let months = [169, 253, 338];
+        let current = Some(1); // row 253 pinned at top of viewport
+
+        // Viewport 317..331: predecessor (169) is above viewport, 253 is pinned, 338 is offscreen below.
+        assert!(!receipts_held_accessible(0, 169, current, 331));
+        assert!(receipts_held_accessible(1, 253, current, 331));
+        assert!(!receipts_held_accessible(2, 338, current, 331));
+        let mark_before = receipts_held_mark(&months, current, 331);
+        assert_eq!(mark_before.4, 1);
+
+        // Once row 338 enters the visible range (327..340), it becomes accessible and the mark
+        // changes so `on_visible_rows` triggers a commit.
+        assert!(receipts_held_accessible(2, 338, current, 340));
+        let mark_after = receipts_held_mark(&months, current, 340);
+        assert_eq!(mark_after.4, 2);
+        assert_ne!(mark_before, mark_after);
+
+        // Unmounted pinned-month lower bound tracks actual record heights instead of HELD_HEIGHT.
+        use crate::mail::receipts_view::VirtualReceiptRow;
+        let mut rows = Vec::new();
+        let mut month_rows = Vec::new();
+        for m in 0..4 {
+            month_rows.push(rows.len());
+            rows.push(VirtualReceiptRow::Month { month_index: m, gap_above: m > 0 });
+            for r in 0..83 {
+                rows.push(VirtualReceiptRow::Record {
+                    month_index: m,
+                    record_index: m * 83 + r,
+                    summary_index: m * 83 + r,
+                    pos_in_set: m * 83 + r + 1,
+                });
+            }
+        }
+        let m3_row = month_rows[3];
+        for row_h in [32.0f32, 36.0, 51.0, 57.0, 62.0] {
+            let lb = receipts_month_top_lower_bound(&month_rows, &rows, m3_row, row_h);
+            let exact_measured = HELD_HEIGHT + 2.0 * (HELD_HEIGHT + RECEIPTS_SECTION_GAP) + (3 * 83) as f32 * row_h;
+            let exact_unmeasured = (m3_row as f32) * row_h;
+            assert!(
+                lb <= exact_measured + 1e-3 && lb <= exact_unmeasured + 1e-3,
+                "row_h={row_h}: lower bound {lb} must not exceed real top ({exact_measured} / {exact_unmeasured})"
+            );
+            let m2_end = HELD_HEIGHT + (HELD_HEIGHT + RECEIPTS_SECTION_GAP) + (2 * 83) as f32 * row_h;
+            assert!(
+                lb > m2_end,
+                "row_h={row_h}: lower bound {lb} must stay in month 3 (past month 2 end {m2_end})"
+            );
+        }
     }
 }

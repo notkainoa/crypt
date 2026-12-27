@@ -2871,9 +2871,11 @@ fn r6_kept_home_tab_and_same_place_replace_keep_rows_on_failed_refresh() {
     );
 }
 
-/// Desktop requests up to 2,000 receipts in one read for `@bucket:records`,
-/// and when a page is answered `Fault::Stale` five times in a row (even while new mail arrives),
-/// it backs off `0.5, 1, 2, 4, 8 s` (capped at 8 s), keeps existing rows on screen, and resets
+/// Entering `@bucket:records` asks for `FIRST_PAGE` (64) first so rows show at once, then asks
+/// for all remaining rows up to 2,000 in one read at the first page's revision; a refresh
+/// (`Buffer`) asks for up to 2,000 in one piece. When a page is answered `Fault::Stale`
+/// repeatedly (even while new mail arrives), the 1st Stale retries immediately and Stale #2+
+/// backs off `0.5, 1, 2, 4, 8 s` (capped at 8 s), keeping existing rows on screen and resetting
 /// backoff once a full reading succeeds.
 #[test]
 fn r6_records_asks_2000_in_one_read_and_stale_backs_off_exponentially() {
@@ -2890,7 +2892,9 @@ fn r6_records_asks_2000_in_one_read_and_stale_backs_off_exponentially() {
     );
     app.engine = None;
 
-    // 1. 1,500 receipts load in ONE single Req::View with query.limit == 2000.
+    // 1. Entering Receipts with 1,500 receipts: first read asks `FIRST_PAGE` (64) so rows appear
+    //    at once, then the second read goes out immediately for all remaining 1,436 rows in one
+    //    piece at revision 1; a refresh (`Buffer`) asks for 2,000 in one piece.
     let (all_1500, clock) = synthetic_receipts(1500);
     let _ = app.mail.step(
         Event::SetScope(crate::mail::dir::bucket_scope(inbox_api::SidebarBucket::ReceiptsRecords)),
@@ -2903,14 +2907,47 @@ fn r6_records_asks_2000_in_one_read_and_stale_backs_off_exponentially() {
         .find(|r| matches!(r, Req::View { .. }))
         .expect("initial Receipts Req::View");
     let Req::View { ref query, .. } = first else { unreachable!() };
-    assert_eq!(query.limit, 2000, "Receipts & Records must request up to 2,000 rows in one read");
-    let page_all = serve_receipts_page(&all_1500, clock, 1, app.mail.epoch(), query);
-    assert_eq!(page_all.rows.len(), 1500);
-    assert!(page_all.next.is_none());
-    let _ = app.mail.answer(first, Ok(Answer::View(page_all)), 0.0);
+    assert_eq!(query.limit, 64, "initial Receipts Replace must ask for FIRST_PAGE (64)");
+    let page1 = serve_receipts_page(&all_1500, clock, 1, app.mail.epoch(), query);
+    assert_eq!(page1.rows.len(), 64);
+    assert!(page1.next.is_some());
+    let _ = app.mail.answer(first, Ok(Answer::View(page1)), 0.0);
+    assert_eq!(app.mail.list().held().len(), 64, "first 64 rows must stand on screen at once");
+    assert!(app.mail.receipts_loading(), "receipts_loading() must hold while the rest is on its way");
+
+    let second = app
+        .mail
+        .pump()
+        .into_iter()
+        .find(|r| matches!(r, Req::View { .. }))
+        .expect("second Receipts Req::View for remaining rows");
+    let Req::View { query: ref q_rest, .. } = second else { unreachable!() };
+    assert_eq!(q_rest.limit, 1500 - 64, "second read must ask for all remaining rows in one piece");
+    assert_eq!(q_rest.at_revision, Some(1), "second read must pin the first page's revision");
+    let page_rest = serve_receipts_page(&all_1500, clock, 1, app.mail.epoch(), q_rest);
+    assert_eq!(page_rest.rows.len(), 1500 - 64);
+    assert!(page_rest.next.is_none());
+    let _ = app.mail.answer(second, Ok(Answer::View(page_rest)), 0.0);
     assert_eq!(app.mail.list().held().len(), 1500);
     assert!(!app.mail.receipts_loading());
     assert!(!app.mail.pump().iter().any(|r| matches!(r, Req::View { .. })));
+
+    // Refresh (`LoadKind::Buffer`) asks for up to 2,000 rows in ONE piece.
+    app.mail.refresh_all();
+    let refresh_req = app
+        .mail
+        .pump()
+        .into_iter()
+        .find(|r| matches!(r, Req::View { .. }))
+        .expect("refresh Req::View");
+    let Req::View { query: ref q_refresh, .. } = refresh_req else { unreachable!() };
+    assert_eq!(q_refresh.limit, 2000, "Receipts refresh (Buffer) must ask for up to 2,000 in one piece");
+    let refresh_page = serve_receipts_page(&all_1500, clock, 2, app.mail.epoch(), q_refresh);
+    assert_eq!(refresh_page.rows.len(), 1500);
+    assert!(refresh_page.next.is_none());
+    let _ = app.mail.answer(refresh_req, Ok(Answer::View(refresh_page)), 1.0);
+    assert_eq!(app.mail.list().held().len(), 1500);
+    assert!(!app.mail.receipts_loading());
 
     // 2. Beyond 2,000 rows (2,500 receipts = 2 pages): page 1 lands (2,000 rows), then page 2 is
     //    answered `Fault::Stale` repeatedly (with continuous `changed()` notices).
@@ -3461,6 +3498,132 @@ fn r6_inbox_scrolled_next_page_stale_once_retries_immediately_without_pause() {
     let p_refresh = serve_receipts_page(&all_200, clock, 2, app.mail.epoch(), query);
     let _ = app.mail.answer(immediate, Ok(Answer::View(p_refresh)), 1.0);
     assert_eq!(app.mail.list().revision, 2);
+}
+
+/// First 64 receipts stand on screen while the rest is on its way (with `receipts_loading()` true
+/// and Export shut); when new mail overtakes that second read (`Fault::Stale` once), the 64 stay
+/// on screen while a single `Buffer` reload reads everything in one piece at once and lands whole.
+#[test]
+fn r6_receipts_first_64_stand_while_rest_stales_once_then_lands_whole() {
+    use inbox_api::{Answer, Fault};
+    use crate::mail::Req;
+
+    let path = std::env::temp_dir().join(format!("inbox-vrec-{}-r6-first64-stale", std::process::id()));
+    let mut app = App::new(
+        Saved::default(),
+        Store::memory(),
+        Profile { path, fixture: true, disposable: true },
+        true,
+        Instant::now(),
+    );
+    app.step(Event::SetPreset(inbox_core::PresetId::Column));
+    app.step(Event::DismissNotice);
+    app.engine = None;
+
+    let (all_300, clock) = synthetic_receipts(300);
+    let _ = app.mail.step(
+        Event::SetScope(crate::mail::dir::bucket_scope(inbox_api::SidebarBucket::ReceiptsRecords)),
+        0.0,
+    );
+    let mut rt = Runtime::new(app, crate::shell::view, (1180.0, 760.0), Env::new(true, 1.0));
+    rt.on_key = Some(on_key);
+    rt.update(|s, tx| crate::shell::turn::tend(&s.mail, tx));
+
+    // 1. First read asks for FIRST_PAGE (64) and shows those 64 rows at once.
+    let first = rt
+        .state
+        .mail
+        .pump()
+        .into_iter()
+        .find(|r| matches!(r, Req::View { .. }))
+        .expect("initial Receipts Req::View");
+    let Req::View { ref query, .. } = first else { unreachable!() };
+    assert_eq!(query.limit, 64, "initial Replace must ask for FIRST_PAGE (64)");
+    let p1 = serve_receipts_page(&all_300, clock, 1, rt.state.mail.epoch(), query);
+    assert_eq!(p1.rows.len(), 64);
+    let _ = rt.state.mail.answer(first, Ok(Answer::View(p1)), 0.0);
+
+    // 2. While the rest is on its way: the 64 stand on screen, `receipts_loading()` is true,
+    //    and Export is shut.
+    assert_eq!(rt.state.mail.list().held().len(), 64, "first 64 must stand on screen");
+    assert!(rt.state.mail.receipts_loading(), "receipts_loading() must be true between 64 and rest");
+    let second = rt
+        .state
+        .mail
+        .pump()
+        .into_iter()
+        .find(|r| matches!(r, Req::View { .. }))
+        .expect("second Req::View for remaining 236 rows");
+    let Req::View { query: ref q2, .. } = second else { unreachable!() };
+    assert_eq!(q2.limit, 300 - 64);
+    assert_eq!(q2.at_revision, Some(1));
+
+    rt.update(|s, tx| s.send(Event::OpenReceiptsExport, tx));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(*rt.state.mail.overlay(), crate::mail::Overlay::ReceiptsExport);
+    let export_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("receipts-export-confirm"))
+        .expect("Export confirm button");
+    click_at(
+        &mut rt,
+        export_btn.rect[0] + export_btn.rect[2] * 0.5,
+        export_btn.rect[1] + export_btn.rect[3] * 0.5,
+    );
+    assert_eq!(
+        *rt.state.mail.overlay(),
+        crate::mail::Overlay::ReceiptsExport,
+        "Export must stay shut while only the first 64 have landed"
+    );
+    press_key(&mut rt, K::Escape, Mods::default());
+
+    // 3. New mail overtakes the second read (`Fault::Stale` once): the 64 stay on screen,
+    //    `receipts_loading()` stays true, and `schedule_stale_reload` immediately asks for a
+    //    single 2,000-row `Buffer` reload (after: None) in the very same `pump()`.
+    let _ = rt.state.mail.answer(second, Err(Fault::Stale), 0.1);
+    assert_eq!(rt.state.mail.list().held().len(), 64, "the 64 must stay on screen during stale reload");
+    assert!(rt.state.mail.receipts_loading(), "receipts_loading() must stay true during stale reload");
+
+    let whole_req = rt
+        .state
+        .mail
+        .pump()
+        .into_iter()
+        .find(|r| matches!(r, Req::View { .. }))
+        .expect("stale second read must immediately issue one-piece Buffer reload");
+    let Req::View { query: ref q_whole, .. } = whole_req else { unreachable!() };
+    assert!(q_whole.after.is_none(), "stale Buffer reload must start from the top");
+    assert_eq!(q_whole.limit, 2000, "stale Buffer reload must ask for up to 2,000 in one piece");
+
+    let (all_301, clock2) = synthetic_receipts(301);
+    let whole_page = serve_receipts_page(&all_301, clock2, 2, rt.state.mail.epoch(), q_whole);
+    assert_eq!(whole_page.rows.len(), 301);
+    assert!(whole_page.next.is_none());
+    let _ = rt.state.mail.answer(whole_req, Ok(Answer::View(whole_page)), 0.2);
+
+    // 4. All 301 rows land whole, `receipts_loading()` clears, and Export comes on by itself.
+    assert_eq!(rt.state.mail.list().held().len(), 301);
+    assert!(!rt.state.mail.receipts_loading());
+    assert!(!rt.state.mail.pump().iter().any(|r| matches!(r, Req::View { .. })));
+
+    rt.update(|s, tx| s.send(Event::OpenReceiptsExport, tx));
+    rt.frame(1.0 / 60.0);
+    let export_btn2 = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("receipts-export-confirm"))
+        .expect("Export confirm button when whole");
+    click_at(
+        &mut rt,
+        export_btn2.rect[0] + export_btn2.rect[2] * 0.5,
+        export_btn2.rect[1] + export_btn2.rect[3] * 0.5,
+    );
+    assert_eq!(
+        *rt.state.mail.overlay(),
+        crate::mail::Overlay::None,
+        "Export must come on by itself once all 301 receipts land"
+    );
 }
 
 

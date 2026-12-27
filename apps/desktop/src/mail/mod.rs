@@ -7773,7 +7773,7 @@ impl Mail {
                             let start_idx = self.list.engine_index(self.refresh_start());
                             (Some(format!("offset:{start_idx}")), None, PAGE)
                         }
-                        None if in_records_route => (None, None, RECORDS_PAGE),
+                        None if in_records_route && load.kind == LoadKind::Buffer => (None, None, RECORDS_PAGE),
                         None => (None, None, if load.kind == LoadKind::Buffer { self.refresh_target(None).clamp(FIRST_PAGE, PAGE) } else { FIRST_PAGE }),
                     };
                     self.list_busy = Some(load.round);
