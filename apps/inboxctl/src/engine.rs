@@ -864,10 +864,13 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
             }
         }
         ["account", "password", a] => {
+            let dir = cl.directory()?;
+            let acct = called(&dir, a)?;
+            let (outgoing, prompt) = password_target(&acct.sync, acct.trouble);
             cl.ask(e::Command::SetImapPassword {
-                account: (*a).into(),
-                password: super::imap::password()?,
-                outgoing: None,
+                account: acct.info.id.clone(),
+                password: super::imap::password_prompt(prompt)?,
+                outgoing: Some(outgoing),
             })?;
             println!("verified=true password_replaced=true");
         }
@@ -2540,4 +2543,40 @@ fn earlier_timing(cl: &mut Client, account: &str, thread: &str, opts: &[&str]) -
 fn called<'a>(d: &'a e::DirectoryPage, which: &str) -> Result<&'a e::Account> {
     let several = "several accounts have that name: give the account's id";
     e::account_called(&d.accounts, which).ok_or_else(|| if d.accounts.iter().any(|a| a.info.name == which) { several } else { "unknown account" }.into())
+}
+
+/// Which password `account password` is asking for: the outgoing server's own password when only
+/// sending is refused for it, otherwise the account's password.
+fn password_target(sync: &e::SyncState, trouble: Option<e::Trouble>) -> (bool, &'static str) {
+    let outgoing_only = trouble.is_some_and(|t| t.reason == Some("outgoingRefused"))
+        && matches!(sync, e::SyncState::Idle | e::SyncState::Syncing { .. });
+    if outgoing_only {
+        (true, "Outgoing mail password: ")
+    } else {
+        (false, "Account password: ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trouble(reason: &'static str) -> Option<e::Trouble> {
+        Some(e::Trouble {
+            kind: e::TroubleKind::SignIn,
+            since_ms: 1,
+            attempts: 1,
+            next_attempt_ms: None,
+            reason: Some(reason),
+        })
+    }
+
+    #[test]
+    fn account_password_names_outgoing_only_when_only_sending_is_refused() {
+        assert_eq!(password_target(&e::SyncState::Idle, trouble("outgoingRefused")), (true, "Outgoing mail password: "));
+        assert_eq!(password_target(&e::SyncState::Syncing { pages: 1 }, trouble("outgoingRefused")), (true, "Outgoing mail password: "));
+        assert_eq!(password_target(&e::SyncState::SignInNeeded, trouble("outgoingRefused")), (false, "Account password: "));
+        assert_eq!(password_target(&e::SyncState::Idle, trouble("sendingRefused")), (false, "Account password: "));
+        assert_eq!(password_target(&e::SyncState::Idle, None), (false, "Account password: "));
+    }
 }

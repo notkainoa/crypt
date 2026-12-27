@@ -8,8 +8,12 @@ use std::{
 use zeroize::Zeroizing;
 
 pub(super) fn password() -> Result<Zeroizing<String>> {
+    password_prompt("IMAP password: ")
+}
+
+pub(super) fn password_prompt(prompt: &str) -> Result<Zeroizing<String>> {
     let pw = if io::stdin().is_terminal() {
-        Zeroizing::new(rpassword::prompt_password("IMAP password: ")?)
+        Zeroizing::new(rpassword::prompt_password(prompt)?)
     } else {
         let mut buf = Zeroizing::new(String::new());
         io::stdin().take(4098).read_to_string(&mut buf)?;

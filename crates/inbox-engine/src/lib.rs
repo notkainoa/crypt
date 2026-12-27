@@ -1197,7 +1197,10 @@ mod adaptive_tests {
         }
 
         let mut e = start_engine(&prof.0);
-        let meta = crate::worker::test_meta();
+        // A concurrent engine on another profile must not steal this profile's meta handle.
+        let other = Profile::new("remove-clears-refused-other");
+        let mut e2 = start_engine(&other.0);
+        let meta = crate::worker::test_meta(&prof.0);
         let poll = Duration::from_secs(60);
         meta.folder_asked("imap1", "imap1:Archive", true, poll);
         meta.folder_asked("imap1", "imap1:Archive", true, poll);
@@ -1214,6 +1217,7 @@ mod adaptive_tests {
             !meta.folder_waiting("imap1", "imap1:Archive", Instant::now()),
             "removing an account must clear its folder backoff timers"
         );
+        assert!(e2.stop_within(Duration::from_secs(10)));
         assert!(e.stop_within(Duration::from_secs(10)));
     }
 }

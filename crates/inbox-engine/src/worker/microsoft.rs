@@ -10,6 +10,12 @@ use source_gmail::microsoft as ms;
 /// Access tokens in memory only, per account, until a minute before they expire.
 static ACCESS: std::sync::Mutex<BTreeMap<String, (zeroize::Zeroizing<String>, Instant)>> = std::sync::Mutex::new(BTreeMap::new());
 
+/// Drops any cached Microsoft access token for `account` so a removed or newly added account with
+/// the same id never reuses an earlier token.
+pub(super) fn forget_access(account: &str) {
+    ACCESS.lock().unwrap_or_else(|p| p.into_inner()).remove(account);
+}
+
 /// The access token for an OAuth (Microsoft) IMAP account: cached, else bought with the refresh
 /// token from the keychain; the rotated refresh token is written back when this process may write
 /// the credential store (an inboxctl reading command can't: Microsoft keeps the old one valid).
@@ -229,6 +235,7 @@ impl Worker {
             let sent = d.collections.iter().find(|x| x.role == s::Role::Sent).map(|x| x.key.clone()).unwrap_or_default();
             self.store.set_smtp(&key, &inbox_store::submission::SmtpSettings { host: smtp_host, port: smtp_port, starttls: true, user: address, credential: None, sent, filing: inbox_store::submission::SentFiling::Provider }, None)?;
             named(self)?;
+            forget_access(&key);
             self.track(key.clone());
             self.changed(vec![], vec![], true, true, true, true)?;
             self.notify_account(&key);
@@ -236,5 +243,25 @@ impl Worker {
         });
         self.note_sign_in("microsoft", &r);
         self.reply(id, r);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forget_access_clears_only_the_named_account() {
+        let until = Instant::now() + Duration::from_secs(600);
+        {
+            let mut map = ACCESS.lock().unwrap_or_else(|p| p.into_inner());
+            map.insert("ms-removed".into(), (zeroize::Zeroizing::new("tok-old".into()), until));
+            map.insert("ms-kept".into(), (zeroize::Zeroizing::new("tok-keep".into()), until));
+        }
+        forget_access("ms-removed");
+        let mut map = ACCESS.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!map.contains_key("ms-removed"));
+        assert!(map.contains_key("ms-kept"));
+        map.remove("ms-kept");
     }
 }

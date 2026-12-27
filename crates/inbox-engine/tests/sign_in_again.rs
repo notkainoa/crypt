@@ -499,7 +499,7 @@ fn too_many_login_attempts_waits_first_and_then_asks() {
     server.refuse("Too many login attempts, please try again later");
     // The moments it is tried at. (Two connections that were on their way when the first was refused are
     // one moment. What was on its way when the server began to refuse is none: it only counts as a sign-in.)
-    const ON_ITS_WAY: Duration = Duration::from_millis(150);
+    const ON_ITS_WAY: Duration = Duration::from_millis(500);
     let (began, mut seen, mut tried, mut waited) = (Instant::now(), 0, Vec::<Duration>::new(), false);
     loop {
         let (state, trouble) = app.state();

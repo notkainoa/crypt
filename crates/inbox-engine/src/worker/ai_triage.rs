@@ -1349,7 +1349,11 @@ impl Worker {
             .collect();
 
         if targets.is_empty() {
-            let summary = format!("All {} threads triaged", cov.triaged);
+            let summary = if cfg.off {
+                "AI is off".to_owned()
+            } else {
+                format!("All {} threads triaged", cov.triaged)
+            };
             self.triage.last_run_summary = Some(summary.clone());
             if self.triage.in_flight == 0 {
                 self.triage.in_flight_mode = None;
@@ -2612,6 +2616,8 @@ impl Worker {
                     if done == 1 { "" } else { "s" }
                 ),
             }
+        } else if cfg.off {
+            "AI is off".to_owned()
         } else {
             format!("All {} threads triaged", cov.triaged)
         };

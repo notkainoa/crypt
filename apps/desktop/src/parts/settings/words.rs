@@ -90,7 +90,7 @@ pub const SETTINGS: &[Setting] = &[
         "turn off animations|makes me dizzy|reduce motion|the screen moves too much|no effects|motion sickness|animations are slow|stop sliding|transitions|less animation|everything flies around|screen moves when i click|stop the sliding|jumpy|turn off effects|vestibular|less fancy|no fades"),
     ("reset-look", "Put the look back", "reset default defaults original restore look appearance factory standard undo mess",
         "reset to default|restore original look|go back to how it was|default settings|undo my changes to the look|factory settings|reset appearance|i messed up the design|start over with the design|everything looks weird now put it back|undo appearance changes|standard look|default theme and size"),
-    ("shortcuts", "Keyboard shortcuts", "keyboard shortcut shortcuts key keys hotkey hotkeys keybinding superhuman gmail vim press binding command typing letters hit accidentally",
+    ("shortcuts", "Keyboard shortcuts", "keyboard shortcut shortcuts key keys hotkey hotkeys keybinding superhuman gmail vim press binding command typing letters hit accidentally star flag",
         "keyboard shortcuts|change hotkeys|gmail shortcuts|superhuman keys|pressing e archives|what key deletes|rebind keys|key for archive|customize keys|i press a key and mail disappears|vim|shortcut for reply|hot keys|reset shortcuts|what does e do|key bindings|letters trigger things|gmail keys|disable shortcuts|i hit a key by accident|use keyboard only|cheat sheet|change what d does|keymap"),
     ("load-pictures", "Load pictures in mail", "picture pictures image images photo photos load loading remote external tracking tracker trackers pixel privacy block download show display remote sender knows opened protect activity bandwidth",
         "images not showing|dont load images|pictures are missing|block trackers|tracking pixels|load remote content|show images automatically|emails look broken|can they see that i opened it|privacy|external images|stop companies tracking me|photos dont appear|download pictures|spy pixel|read receipts tracking|hide images|protect mail activity|empty boxes instead of pictures|senders know when i read|no photos in emails|red x instead of image|newsletters without images|remote images|stop email tracking|web beacons|logos not loading"),
@@ -268,4 +268,5 @@ pub const ALIKE: &[&str] = &[
     "exclude except forbid deny prevent keep",
     "reader reading read",
     "own custom personal",
+    "star starred flag flagged",
 ];

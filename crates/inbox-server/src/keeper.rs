@@ -8,7 +8,8 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::service::{HELD, ended_by_a_fault};
@@ -89,8 +90,12 @@ pub fn keep(k: &Keeping<'_>) -> i32 {
         let _none = fs::remove_file(k.profile.join(ENDS));
     }
     let program = stamp(&k.exe);
+    let watch = SignalWatch::start();
     let mut count = 0;
     loop {
+        if watch.is_stopping() {
+            return 0;
+        }
         let began = Instant::now();
         let mut command = Command::new(&k.exe);
         // (Its output goes where the keeper's does: the service's log.)
@@ -99,13 +104,21 @@ pub fn keep(k: &Keeping<'_>) -> i32 {
         let code = match command.spawn() {
             Ok(service) => {
                 let pid = service.id();
+                watch.track(pid);
                 let code = match until_it_ends(k, service) {
-                    Ok(code) => code,
+                    Ok(code) => {
+                        watch.clear();
+                        code
+                    }
                     Err(error) => {
+                        watch.clear();
                         crate::say!("inbox: the service could not be waited for: {error}");
                         return 1;
                     }
                 };
+                if watch.is_stopping() {
+                    return 0;
+                }
                 if !ended_by_a_fault(code) || asked_to_go(k.profile, Some(pid)) {
                     return code.filter(|_| !ended_by_a_fault(code)).unwrap_or(0);
                 }
@@ -126,6 +139,9 @@ pub fn keep(k: &Keeping<'_>) -> i32 {
                 return 1;
             }
         };
+        if watch.is_stopping() {
+            return 0;
+        }
         count = if began.elapsed() >= k.stood { 1 } else { count + 1 };
         let now = now_ms();
         let ends = Ends {
@@ -144,7 +160,7 @@ pub fn keep(k: &Keeping<'_>) -> i32 {
         crate::say!("inbox: a fault ended the service ({}), {count} in a row: started again in {} s", words(code), wait.as_secs());
         note(k.profile, &ends);
         (k.ended)(&ends);
-        if !waited(k, wait, count) {
+        if !waited(k, wait, count, &watch.stopping) {
             return 0;
         }
         if stamp(&k.exe) != program {
@@ -153,6 +169,116 @@ pub fn keep(k: &Keeping<'_>) -> i32 {
         }
     }
 }
+
+/// Watches SIGTERM and SIGINT on Unix so ending the keeper alone also stops its detached service
+/// cleanly instead of leaving the service running unguarded.
+struct SignalWatch {
+    stopping: Arc<AtomicBool>,
+    child_pid: Arc<AtomicU32>,
+    #[cfg(unix)]
+    done: Option<tokio::sync::watch::Sender<bool>>,
+    #[cfg(unix)]
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SignalWatch {
+    fn start() -> Self {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let child_pid = Arc::new(AtomicU32::new(0));
+        #[cfg(unix)]
+        let (done, thread) = {
+            let (tx, mut rx) = tokio::sync::watch::channel(false);
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+            let s = stopping.clone();
+            let p = child_pid.clone();
+            let thread = std::thread::Builder::new()
+                .name("inbox-keeper-signal".into())
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                        let _ready = ready_tx.send(());
+                        return;
+                    };
+                    rt.block_on(async move {
+                        use tokio::signal::unix::{SignalKind, signal};
+                        let mut term = signal(SignalKind::terminate()).ok();
+                        let mut int = signal(SignalKind::interrupt()).ok();
+                        let _ready = ready_tx.send(());
+                        let recv = async {
+                            match (term.as_mut(), int.as_mut()) {
+                                (Some(t), Some(i)) => tokio::select! { _ = t.recv() => {}, _ = i.recv() => {} },
+                                (Some(t), None) => { let _sig = t.recv().await; }
+                                (None, Some(i)) => { let _sig = i.recv().await; }
+                                (None, None) => std::future::pending::<()>().await,
+                            }
+                        };
+                        tokio::select! {
+                            _ = rx.wait_for(|done| *done) => return,
+                            () = recv => {
+                                s.store(true, Ordering::Release);
+                                forward_term(p.load(Ordering::Acquire));
+                            }
+                        }
+                    });
+                })
+                .ok();
+            if thread.is_some() {
+                let _ready = ready_rx.recv();
+            }
+            (Some(tx), thread)
+        };
+        Self {
+            stopping,
+            child_pid,
+            #[cfg(unix)]
+            done,
+            #[cfg(unix)]
+            thread,
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    fn track(&self, pid: u32) {
+        self.child_pid.store(pid, Ordering::Release);
+        // Close the race where a signal arrived just before `track` stored the new child's PID.
+        if self.is_stopping() {
+            forward_term(pid);
+        }
+    }
+
+    fn clear(&self) {
+        self.child_pid.store(0, Ordering::Release);
+    }
+}
+
+impl Drop for SignalWatch {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(tx) = self.done.take() {
+                let _sent = tx.send(true);
+            }
+            if let Some(thread) = self.thread.take() {
+                let _done = thread.join();
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn forward_term(pid: u32) {
+    if pid != 0
+        && let Ok(raw) = i32::try_from(pid)
+        && let Some(pid) = rustix::process::Pid::from_raw(raw)
+    {
+        let _sent = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    }
+}
+
+#[cfg(not(unix))]
+fn forward_term(_pid: u32) {}
 
 /// The service's exit code, once it has ended. When it has stood for a while, what came before no longer
 /// counts, and the window is told so.
@@ -182,10 +308,10 @@ fn code_of(status: &std::process::ExitStatus) -> Option<i32> {
 }
 
 /// Waits before the next start; false when the keeper is to go instead.
-fn waited(k: &Keeping<'_>, wait: Duration, count: u32) -> bool {
+fn waited(k: &Keeping<'_>, wait: Duration, count: u32, stopping: &AtomicBool) -> bool {
     let until = Instant::now() + wait;
     while Instant::now() < until {
-        if asked_to_go(k.profile, None) {
+        if stopping.load(Ordering::Acquire) || asked_to_go(k.profile, None) {
             return false;
         }
         // A window wants the mail now. After many ends in a row it waits like everybody else: hurried each
@@ -202,7 +328,7 @@ fn waited(k: &Keeping<'_>, wait: Duration, count: u32) -> bool {
         }
         std::thread::sleep(LOOK.min(until.saturating_duration_since(Instant::now())));
     }
-    !asked_to_go(k.profile, None)
+    !stopping.load(Ordering::Acquire) && !asked_to_go(k.profile, None)
 }
 
 /// Whether the profile has a keeper: it has a service, or starts one again before long.
@@ -532,5 +658,73 @@ mod tests {
         let waits: Vec<u64> = (1..=11).map(|n| patiently(n).as_secs()).collect();
         assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
         assert_eq!(patiently(u32::MAX).as_secs(), 300);
+    }
+
+    #[test]
+    fn stopping_flag_ends_a_waiting_keeper_at_once() {
+        let home = Home::new("stopping-wait");
+        let nothing = |_: &Ends| {};
+        let k = Keeping {
+            profile: &home.0,
+            exe: std::env::current_exe().expect("this program"),
+            args: Vec::new(),
+            version: "1".to_owned(),
+            wait: never,
+            stood: LONG,
+            ended: &nothing,
+        };
+        let stopping = AtomicBool::new(true);
+        let began = Instant::now();
+        assert!(!waited(&k, LONG, 1, &stopping));
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "started as a child by ending_the_keeper_with_term_ends_its_service_too"]
+    fn keeper_child_for_term_test() {
+        let Some(dir) = std::env::args_os().skip_while(|a| a != "--skip").nth(1).map(PathBuf::from) else { return };
+        let nothing = |_: &Ends| {};
+        let args = ["--exact", "keeper::tests::stand_in", "--ignored", "--nocapture", "--skip"];
+        let code = keep(&Keeping {
+            profile: &dir,
+            exe: std::env::current_exe().expect("this program"),
+            args: args.iter().map(Into::into).chain([dir.join("part").into()]).collect(),
+            version: "1".to_owned(),
+            wait: at_once,
+            stood: LONG,
+            ended: &nothing,
+        });
+        std::process::exit(code);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ending_the_keeper_with_term_ends_its_service_too() {
+        let home = Home::new("term-ends-service");
+        fs::write(home.0.join("part"), "stay\n70").expect("parts");
+        let mut child = Command::new(std::env::current_exe().expect("this program"))
+            .args(["--exact", "keeper::tests::keeper_child_for_term_test", "--ignored", "--nocapture", "--skip"])
+            .arg(&home.0)
+            .spawn()
+            .expect("spawn keeper");
+        assert!(home.has("stays"), "service started");
+        let service_pid: u32 = fs::read_to_string(home.0.join("stays")).expect("pid").trim().parse().expect("u32");
+        forward_term(child.id());
+        let until = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break status;
+            }
+            assert!(Instant::now() < until, "keeper did not exit after SIGTERM");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "keeper exited with {status:?}");
+        let pid = rustix::process::Pid::from_raw(i32::try_from(service_pid).expect("pid")).expect("pid");
+        let until = Instant::now() + Duration::from_secs(5);
+        while rustix::process::test_kill_process(pid).is_ok() {
+            assert!(Instant::now() < until, "service {service_pid} kept running after keeper SIGTERM");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

@@ -464,7 +464,7 @@ impl Floating {
         tx.instant();
         if let Some(Behind::App(app)) = &self.behind && !deck.is_empty() {
             app.update(move |s, tx| {
-                s.mail.show_login_codes(|d| *d = deck);
+                s.mail.show_login_codes(|d| d.merge(deck, now));
                 tx.animated();
             });
         }

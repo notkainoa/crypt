@@ -294,6 +294,10 @@ class Chaos:
         if self.p.get("slow_ms"):
             await asyncio.sleep(self.p["slow_ms"] / 1000)
         if conn.protocol == "smtp":
+            if self.hold is not None and self.hold[1] == "smtp" and re.search(self.hold[0], getattr(conn, "asked", "")):
+                self.hold = None
+                self.made["held"] += 1
+                await self.gone.wait()
             return False if self.hit("smtp_drop_before") else None
         if name == "LOGIN" and self.login is not None:
             said = REFUSALS[self.login].format(t=tag).encode()

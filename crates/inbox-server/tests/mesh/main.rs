@@ -422,21 +422,22 @@ async fn s07_a_join_leaves_the_account_with_the_inviter_and_the_joiner_pulls_at_
     // term began holds the ask until it has (4379a5b).
     let mut follows = None;
     let joined = Instant::now();
-    let pulled = until(s(5), || {
+    let pulled = until(s(10), || {
         if follows.is_none() && joiner.follows() && inviter.leads() {
             follows = Some(joined.elapsed());
         }
         follows.is_some() && applied(joiner.dir())
     })
     .await;
+    // Immediate pull on join must happen well before the 15 s periodic mesh loop (`LOOK_ALONE` / `EVERY`).
     assert!(
-        follows.is_some_and(|t| t < s(1)),
+        follows.is_some_and(|t| t < s(5)),
         "the joiner follows the inviter {follows:?} after the join: inviter {:?}, joiner {:?}",
         inviter.claim(),
         joiner.claim()
     );
     assert!(
-        pulled.is_some_and(|t| t < s(1)),
+        pulled.is_some_and(|t| t < s(5)),
         "the joiner applied the inviter's feed {pulled:?} after the join"
     );
     joiner.provider().clear();

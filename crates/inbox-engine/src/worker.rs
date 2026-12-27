@@ -948,7 +948,11 @@ attach::clean_partial(&o.profile);
       jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),sure:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).map_or(true,|v|v.trim()!="0"),next_signin_cache:std::cell::Cell::new(None),pending_change:None,coalescing:false,heads_read:Default::default(),resorts:Default::default(),triage:Default::default(),chat_runs:Default::default(),chat_asks:Default::default()};
     #[cfg(test)]
     {
-        *LAST_META.lock().unwrap_or_else(|p| p.into_inner()) = Some(w.meta.clone());
+        TEST_META
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(o.profile.clone(), w.meta.clone());
     }
     w.meta.told_path.store(read::path_code(o.network_path),std::sync::atomic::Ordering::Relaxed);
     // Copies of attached files nothing names any more (sent, discarded, removed).
@@ -3054,6 +3058,7 @@ impl Worker {
                 };
                 self.heads_read.remove(&a);
                 self.send_setup.forget(&a);
+                microsoft::forget_access(&a);
                 self.meta.trouble.write().unwrap_or_else(|p| p.into_inner()).remove(&a);
                 self.meta.refused.write().unwrap_or_else(|p| p.into_inner()).remove(&a);
                 if let Some(w) = self.accounts.remove(&a) {
@@ -3092,10 +3097,23 @@ impl Worker {
                 if let Some(smtp) = smtp
                     && let Some(handle) = smtp.credential
                 {
-                    secrets::open(&self.dir, &handle, &smtp.host, self.fixture, self.fixture)
+                    // The account is already gone and the separate outgoing credential is queued
+                    // for cleanup on next start; note a removal failure instead of contradicting
+                    // the completed account removal.
+                    match secrets::open(&self.dir, &handle, &smtp.host, self.fixture, self.fixture)
                         .and_then(|v| v.remove())
-                        .map_err(secrets::account_fault)?;
-                    self.store.forget_reservation(&handle)?;
+                    {
+                        Ok(()) => {
+                            let _ = crate::log::ok_or_note(
+                                "store: forget_reservation failed",
+                                self.store.forget_reservation(&handle),
+                            );
+                        }
+                        Err(e) => crate::log::note(
+                            "removed account's outgoing password kept for next start",
+                            secrets::reason(&*e),
+                        ),
+                    }
                 }
                 Answer::Removed
             }
@@ -6117,13 +6135,14 @@ fn futures_now(address: &str) -> source_gmail::discover::Discovery {
 }
 
 #[cfg(test)]
-static LAST_META: std::sync::Mutex<Option<Arc<read::Meta>>> = std::sync::Mutex::new(None);
+static TEST_META: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<read::Meta>>>,
+> = std::sync::OnceLock::new();
 
 #[cfg(test)]
-pub(crate) fn test_meta() -> Arc<read::Meta> {
-    LAST_META
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone()
-        .expect("worker started")
+pub(crate) fn test_meta(profile: &Path) -> Arc<read::Meta> {
+    TEST_META
+        .get()
+        .and_then(|m| m.lock().unwrap_or_else(|p| p.into_inner()).get(profile).cloned())
+        .expect("worker started for profile")
 }

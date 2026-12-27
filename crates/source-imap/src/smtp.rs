@@ -8,6 +8,7 @@ use lettre::{
         client::{AsyncSmtpConnection, Certificate, CertificateStore, Tls, TlsParameters},
         commands::{Data, Ehlo, Mail, Rcpt},
         extension::{ClientId, Extension, MailBodyParameter, MailParameter},
+        response::{Response, Severity},
     },
 };
 use std::{path::Path, time::Duration};
@@ -165,8 +166,8 @@ impl Smtp {
         let delivery = inbox_mail::smtp_bytes(raw).ok_or(Error::Protocol)?;
         // Step by step, so that a connection that goes before the message is handed over is known
         // to have sent nothing: only what fails after that leaves the person wondering.
-        let mut c = match self.offer(&env, &delivery).await {
-            Ok(c) => c,
+        let (mut c, ready) = match self.offer(&env, &delivery).await {
+            Ok(pair) => pair,
             Err(e) => {
                 return Err(match submission_error(e) {
                     Error::Uncertain | Error::Offline => Error::NotSent,
@@ -174,16 +175,23 @@ impl Smtp {
                 });
             }
         };
+        if !data_ready(&ready) {
+            return Err(Error::Protocol);
+        }
         // (The connection is dropped in the middle of its DATA: a server keeps nothing of that.)
         if !leaves() {
             return Err(Error::NotSent);
         }
         let taken = c.message(&delivery).await;
         let _ended = c.quit().await; // the message is accepted or refused already
-        taken.map(|_| ()).map_err(submission_error)
+        match taken {
+            Ok(resp) if message_accepted(&resp) => Ok(()),
+            Ok(_) => Err(Error::Uncertain),
+            Err(e) => Err(submission_error(e)),
+        }
     }
-    /// A signed-in connection whose server has said it is ready for the message itself.
-    async fn offer(&self, env: &Envelope, message: &[u8]) -> std::result::Result<AsyncSmtpConnection, lettre::transport::smtp::Error> {
+    /// A signed-in connection whose server has answered DATA.
+    async fn offer(&self, env: &Envelope, message: &[u8]) -> std::result::Result<(AsyncSmtpConnection, Response), lettre::transport::smtp::Error> {
         let p = &self.1;
         let hello = ClientId::default();
         let mut c = AsyncSmtpConnection::connect_tokio1((p.server.as_str(), p.port), Some(Duration::from_secs(20)), &hello, (!p.starttls).then(|| p.tls.clone()), None).await?;
@@ -204,9 +212,19 @@ impl Smtp {
         for to in env.to() {
             c.command(Rcpt::new(to.clone(), vec![])).await?;
         }
-        c.command(Data).await?;
-        Ok(c)
+        let ready = c.command(Data).await?;
+        Ok((c, ready))
     }
+}
+
+/// RFC 5321: DATA requires a 3xx intermediate reply before sending message bytes.
+fn data_ready(resp: &Response) -> bool {
+    resp.code().severity == Severity::PositiveIntermediate
+}
+
+/// RFC 5321: the final reply after the message terminator requires a 2xx completion reply.
+fn message_accepted(resp: &Response) -> bool {
+    resp.code().severity == Severity::PositiveCompletion
 }
 fn classify(e: lettre::transport::smtp::Error) -> Error {
     if std::env::var_os("INBOX_LOG").is_some() {
@@ -294,7 +312,8 @@ fn submission_error(e: lettre::transport::smtp::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::sender_refused;
+    use super::{data_ready, message_accepted, sender_refused};
+    use lettre::transport::smtp::response::{Category, Code, Detail, Response, Severity};
 
     #[test]
     fn a_refused_from_is_told_from_a_refused_recipient() {
@@ -304,5 +323,15 @@ mod tests {
         assert!(said(553, "5.7.1 Sender address rejected: not owned by user"));
         assert!(!said(550, "5.1.1 No such user here"));
         assert!(!said(450, "4.7.1 From address is being looked at"));
+    }
+
+    #[test]
+    fn smtp_reply_classes_are_checked_for_data_and_message() {
+        let ok_250 = Response::new(Code::new(Severity::PositiveCompletion, Category::MailSystem, Detail::Zero), vec!["OK".into()]);
+        let data_354 = Response::new(Code::new(Severity::PositiveIntermediate, Category::MailSystem, Detail::Four), vec!["Start mail input".into()]);
+        assert!(data_ready(&data_354));
+        assert!(!data_ready(&ok_250), "2xx after DATA is not ready for body");
+        assert!(message_accepted(&ok_250));
+        assert!(!message_accepted(&data_354), "3xx after body is not accepted");
     }
 }
