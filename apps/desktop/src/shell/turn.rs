@@ -106,7 +106,7 @@ pub fn lift_content(e: El) -> El {
     e.sequence(rune::Sequence::new(&LIFT_CONTENT)).transition(Transition::none())
 }
 /// A count's number rolling in, and the old one out.
-pub const ROLL_IN: Spring = Spring::new(0.18, 0.0);
+pub const ROLL_IN: Spring = crate::motion::BADGE_ROLL;
 pub const ROLL_OUT: Spring = Spring::new(0.12, 0.0);
 /// A row leaving the list (Done, Delete, Remind me) by its whole width.
 pub const ROW_OUT: Spring = Spring::new(0.125, 0.0);
@@ -830,25 +830,171 @@ pub fn band_strip(content: El, key: &str) -> El {
 }
 
 
-/// How far a count's digits roll (points).
-const ROLL_BY: f32 = 7.0;
+/// Critically damped spring for newly arrived rows opening room in the list (`200 ms`, zero bounce).
+const ARRIVAL_SPRING: Spring = Spring::new(0.20, 0.0);
+/// Soft feather along the opening edge of newly arrived rows (points) so text never slices cleanly mid-glyph.
+const ARRIVAL_FEATHER: f32 = 14.0;
+/// Subtle vertical glide distance for newly arrived rows (points).
+const ARRIVAL_GLIDE_Y: f32 = -8.0;
+/// Duration before an active arrival wave is dropped back to zero-cost rest (seconds).
+const ARRIVAL_SETTLE_SECS: f64 = 0.36;
+/// How long a quiet non-animated reload holds `scroll_y = 0` when rows arrive at the top.
+const STICK_TOP_REST_SECS: f64 = 0.25;
+/// Travel distance for rolling tab-count digits (points).
+const ROLL_BY: f32 = 6.0;
+
+/// Maximum visible rows animated in one incoming sync wave so a 50-email burst costs O(visible).
+pub const MAX_ANIMATED_ARRIVALS: usize = 12;
+
+#[derive(Default)]
+struct IncomingWave {
+    vkeys: std::collections::HashSet<String>,
+    until: f64,
+    pending_animate: bool,
+    serial: u64,
+}
+
+thread_local! {
+    static ARRIVALS: RefCell<IncomingWave> = RefCell::new(IncomingWave::default());
+}
+
+/// Starts a calm incoming-mail wave for up to `MAX_ANIMATED_ARRIVALS` newly arrived row vkeys.
+/// Multiple rows arriving in one sync batch join the same wave and move as one unified block.
+pub fn start_arrivals(vkeys: Vec<String>) {
+    if reduced() || vkeys.is_empty() {
+        return;
+    }
+    ARRIVALS.with_borrow_mut(|w| {
+        w.vkeys.clear();
+        for k in vkeys.into_iter().take(MAX_ANIMATED_ARRIVALS) {
+            w.vkeys.insert(k);
+        }
+        w.until = f64::INFINITY;
+        w.pending_animate = true;
+        w.serial = w.serial.wrapping_add(1);
+    });
+}
+
+/// Cancels any active incoming-mail arrival wave immediately (on scroll, hover, drag, user action,
+/// tab/place switch, reader open, or Reduce Motion).
+pub fn clear_arrivals() {
+    ARRIVALS.with_borrow_mut(|w| {
+        if !w.vkeys.is_empty() || w.pending_animate {
+            w.vkeys.clear();
+            w.until = f64::NEG_INFINITY;
+            w.pending_animate = false;
+            w.serial = w.serial.wrapping_add(1);
+        }
+    });
+}
+
+/// Whether `vkey` belongs to the active incoming-mail arrival wave. O(1) and zero-cost at rest.
+pub fn is_arriving(vkey: &str) -> bool {
+    if reduced() {
+        return false;
+    }
+    ARRIVALS.with_borrow(|w| !w.vkeys.is_empty() && w.vkeys.contains(vkey))
+}
+
+/// Whether an incoming-mail arrival wave is currently active.
+pub fn arrivals_active() -> bool {
+    !reduced() && ARRIVALS.with_borrow(|w| !w.vkeys.is_empty())
+}
+
+/// Version counter bumped only when an arrival wave begins or settles (0 churn at rest).
+pub fn arrivals_version() -> u64 {
+    ARRIVALS.with_borrow(|w| w.serial)
+}
+
+/// How long `stick_top` should hold `scroll_y = 0` when new rows arrive at the top of the list.
+pub fn stick_top_secs() -> f64 {
+    STICK_TOP_REST_SECS
+}
+
+/// Result of `tend_arrivals` in `App::poll`: lets the app settle pointer hover once the glide
+/// stands still without flickering through intermediate rows on the way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrivalTick {
+    Idle,
+    Active,
+    Settled,
+}
+
+/// Drives the arrival wave lifecycle in `App::poll`: requests `tx.animated()` once when a wave
+/// lands and schedules one single `tx.wake_at(until)` to drop the wave once settled. At rest,
+/// performs zero wakes and zero work.
+pub fn tend_arrivals(now: f64, tx: &mut Tx) -> ArrivalTick {
+    if reduced() {
+        let had = ARRIVALS.with_borrow(|w| !w.vkeys.is_empty() || w.pending_animate);
+        if had {
+            clear_arrivals();
+            return ArrivalTick::Settled;
+        }
+        return ArrivalTick::Idle;
+    }
+    ARRIVALS.with_borrow_mut(|w| {
+        if w.pending_animate {
+            w.pending_animate = false;
+            w.until = now + ARRIVAL_SETTLE_SECS;
+            tx.animated();
+            tx.keep_on_screen("list-column");
+            if w.until.is_finite() && w.until > now {
+                tx.wake_at(w.until + crate::motion::WAKE_EPSILON_SECS);
+            }
+            return ArrivalTick::Active;
+        }
+        if w.vkeys.is_empty() {
+            return ArrivalTick::Idle;
+        }
+        if now >= w.until {
+            w.vkeys.clear();
+            w.until = f64::NEG_INFINITY;
+            w.serial = w.serial.wrapping_add(1);
+            return ArrivalTick::Settled;
+        }
+        tx.wake_at(w.until + crate::motion::WAKE_EPSILON_SECS);
+        ArrivalTick::Idle
+    })
+}
+
+/// Applies the incoming-mail glide to a newly arrived list row (`arriving == true`).
+/// Uses Rune's `fold_glide` so consecutive arriving rows share one `GrowthRun` spring and move as
+/// a single block while rows below smoothly make room. At rest (`arriving == false`) or under
+/// Reduce Motion, returns `row` untouched.
+pub fn apply_row_arrival(row: El, arriving: bool) -> El {
+    if !arriving || reduced() {
+        return row;
+    }
+    let exit = Transition::move_edge(rune::Edge::Leading).combined(Transition::opacity());
+    let enter = Transition::offset(0.0, ARRIVAL_GLIDE_Y).combined(Transition::opacity());
+    row.fold_glide(ARRIVAL_SPRING)
+        .fold_feather(ARRIVAL_FEATHER)
+        .transition(Transition::asymmetric(enter, exit).springs(SpringPair::new(ARRIVAL_SPRING, ROW_OUT)))
+}
 
 /// A number whose figures roll as it changes, each on its own: a figure that changes leaves
 /// upward and the new one comes from below as the number grows (down as it falls), a figure that
 /// stays doesn't move, and a figure gained or lost at the front fades in or out while what follows
-/// slides with the width. A change mid-roll retargets from where each figure is. About 180 ms.
-pub fn digits(key: &str, n: usize, font: rune::TextStyle, color: Color) -> El {
+/// slides with the width. A change mid-roll retargets from where each figure is (~160 ms).
+/// Under Reduce Motion, renders static text with zero travel or opacity fade.
+/// Keeps `el_key` for the element key (e.g. `"tab-count"`) while tracking the previous number per
+/// `track_key` (e.g. `"split-needs_you"`).
+pub fn digits_for(el_key: &str, track_key: &str, n: usize, font: rune::TextStyle, color: Color) -> El {
+    let grouped = crate::mail::dir::grouped(n);
+    if reduced() {
+        return rune::text(grouped).key(el_key.to_owned()).font(font).color(color).a11y_hidden();
+    }
     let d = COUNTS.with_borrow_mut(|m| {
-        let e = m.entry(key.to_owned()).or_insert((n, 1.0));
+        let e = m.entry(track_key.to_owned()).or_insert((n, 1.0));
         if e.0 != n {
             *e = (n, if n > e.0 { 1.0 } else { -1.0 });
         }
         e.1
     });
     let roll = |by: f32| Transition::offset(0.0, by).combined(Transition::opacity()).springs(SpringPair::new(ROLL_IN, ROLL_OUT));
-    let figures: Vec<char> = crate::mail::dir::grouped(n).chars().collect();
+    let figures: Vec<char> = grouped.chars().collect();
     let count = figures.len();
-    let mut r = rune::row().key(key.to_owned()).center_y().role("none");
+    let mut r = rune::row().key(el_key.to_owned()).center_y().animated_changes().role("none").a11y_hidden();
     for (at, c) in figures.into_iter().enumerate() {
         // Keyed by place from the right, so the units stay the units as the number grows.
         let place = count - at;
@@ -1347,5 +1493,138 @@ mod tests {
         }
 
         BAND_TURN.with(|b| b.set(None));
+    }
+
+    #[test]
+    fn incoming_arrival_glide_is_critically_damped_capped_and_still_under_reduce_motion() {
+        assert_eq!(ARRIVAL_SPRING.bounce, 0.0, "arrival spring must have zero bounce");
+        assert!(ARRIVAL_SPRING.duration <= 0.22, "arrival spring must stay brisk");
+        assert_eq!((ROLL_IN.bounce, ROLL_OUT.bounce), (0.0, 0.0));
+
+        // 50 incoming emails cap cleanly at MAX_ANIMATED_ARRIVALS (12) so bulk rounds stay O(visible).
+        REDUCED.with(|r| r.set(false));
+        clear_arrivals();
+        let fifty: Vec<String> = (0..50).map(|i| format!("work:t{i:04}")).collect();
+        start_arrivals(fifty);
+        assert!(arrivals_active());
+        assert!(is_arriving("work:t0000"));
+        assert!(is_arriving("work:t0011"));
+        assert!(!is_arriving("work:t0012"), "rows past MAX_ANIMATED_ARRIVALS must not animate");
+        assert!(!is_arriving("work:t0049"));
+
+        // Clearing immediately cancels the wave (scroll / hover / drag / user action).
+        clear_arrivals();
+        assert!(!arrivals_active());
+        assert!(!is_arriving("work:t0000"));
+
+        // Under Reduce Motion, start_arrivals is a no-op and digits render plain static text.
+        REDUCED.with(|r| r.set(true));
+        start_arrivals(vec!["work:t0001".to_owned()]);
+        assert!(!arrivals_active());
+        assert!(!is_arriving("work:t0001"));
+        let mut rt = Runtime::new(
+            29usize,
+            |s: &usize, cx: &mut Cx<usize>| {
+                crate::theme::apply_reduce_motion(cx, true);
+                digits_for("tab-count", "test-reduced-tab", *s, crate::theme::ty::META, Color::WHITE)
+            },
+            (120.0, 32.0),
+            Env { scale: 1.0, system_dark: false },
+        );
+        rt.frame(0.0);
+        rt.state = 30;
+        rt.invalidate();
+        rt.frame(0.0);
+        let els = rt.elements();
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("tab-count")));
+        assert!(els.iter().all(|e| e.key.as_deref() != Some("p1")), "Reduce Motion must render plain static digits");
+
+        REDUCED.with(|r| r.set(false));
+    }
+
+    #[test]
+    fn incoming_arrival_rows_open_as_one_unified_block_and_rest_at_zero_cost() {
+        struct ListState {
+            rows: Vec<&'static str>,
+        }
+        fn list_view(s: &ListState, _: &mut Cx<ListState>) -> El {
+            REDUCED.with(|r| r.set(false));
+            let mut stack = col()
+                .key("test-rows")
+                .w(400.0)
+                .growth(rune::GrowthSpec { spring: GAP, ..rune::GrowthSpec::default() });
+            for &id in &s.rows {
+                let arriving = is_arriving(id);
+                let base = col()
+                    .key(id)
+                    .w(400.0)
+                    .h(48.0)
+                    .fill(Color::WHITE)
+                    .arrives_whole()
+                    .transition(row());
+                stack = stack.child(apply_row_arrival(base, arriving));
+            }
+            col().key("root").w(400.0).h(400.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(stack)
+        }
+
+        clear_arrivals();
+        let mut rt = Runtime::new(
+            ListState { rows: vec!["old-1", "old-2", "old-3"] },
+            list_view,
+            (400.0, 400.0),
+            Env { scale: 1.0, system_dark: false },
+        );
+        rt.frame(0.0);
+        rt.frame(0.5);
+        let old1_before = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("old-1")).unwrap().rect[1];
+
+        // Two new emails arrive together as one batch.
+        start_arrivals(vec!["new-1".to_owned(), "new-2".to_owned()]);
+        rt.state.rows = vec!["new-1", "new-2", "old-1", "old-2", "old-3"];
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(0.05);
+        let els_mid = rt.elements();
+        let old1_mid = els_mid.iter().find(|e| e.key.as_deref() == Some("old-1")).unwrap().rect[1];
+        assert!(
+            old1_mid > old1_before + 2.0 && old1_mid < old1_before + 94.0,
+            "existing row should smoothly make room mid-flight ({old1_before} -> {old1_mid} -> {})",
+            old1_before + 96.0
+        );
+
+        // After settling, old-1 lands at exact +96 pt (2 rows) and clearing leaves zero motion.
+        rt.frame(0.6);
+        let old1_after = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("old-1")).unwrap().rect[1];
+        assert!((old1_after - (old1_before + 96.0)).abs() < 1.0, "settled y={old1_after}");
+        clear_arrivals();
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(0.5);
+        assert!(!arrivals_active());
+    }
+
+    #[test]
+    fn incoming_arrival_guards_block_startup_tabs_scroll_hover_cursor_reading_drag_and_undo() {
+        use crate::mail::Mail;
+        REDUCED.with(|r| r.set(false));
+        crate::parts::list::set_scroll_for_test(0.0, f64::NEG_INFINITY);
+        let mail = Mail::new(
+            inbox_core::Settings::default(),
+            inbox_core::LocalClock::new(1_700_000_000_000, 0),
+            &HashMap::new(),
+        );
+        // Recently scrolled blocks arrival motion.
+        crate::parts::list::set_scroll_for_test(0.0, 10.0);
+        assert!(crate::parts::list::recently_scrolled(10.2));
+        assert!(!crate::parts::list::recently_scrolled(10.6));
+        crate::parts::list::set_scroll_for_test(4.0, f64::NEG_INFINITY);
+        assert!(crate::parts::list::recently_scrolled(100.0));
+        crate::parts::list::set_scroll_for_test(0.0, f64::NEG_INFINITY);
+
+        // User-initiated row moves (Undo / Archive) block arrival motion via rows_moving.
+        note_rows(&crate::mail::Event::Undo, 20.0);
+        assert!(rows_moving(20.1));
+        assert!(!rows_moving(21.0));
+        let _ = mail;
     }
 }

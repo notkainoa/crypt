@@ -407,6 +407,13 @@ pub struct App {
     themes_started: bool,
     /// The next view loads the fallback fonts.
     warm_fonts: std::cell::Cell<bool>,
+    /// Deterministic headless showcase schedule for `--scene arrivals-demo` (`None` in normal use).
+    pub(crate) arrivals_demo: Option<ArrivalsDemo>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ArrivalsDemo {
+    pub(crate) stage: u8,
 }
 
 /// Timings for INBOX_METRICS=1: launch to the first list landing and to the frame after it,
@@ -622,6 +629,7 @@ impl App {
             opener: None,
             entered: None,
             from_button: enter::From::default(),
+            arrivals_demo: None,
             tab_in_sight: None,
             top_until: f64::NEG_INFINITY,
             stick_until: f64::NEG_INFINITY,
@@ -7068,7 +7076,11 @@ impl Host for App {
             tx.instant();
         }
         // Rows leave or come back by the person's hand: the lists that land after it keep that
-        // motion going (shell/turn.rs).
+        // motion going (shell/turn.rs). Direct navigation/actions cancel an in-flight arrival wave,
+        // while press-down/release preserve it so mid-glide click safety sees the active glide.
+        if !matches!(event, Event::Unhover | Event::DismissNotice | Event::RowPress(_) | Event::RowRelease | Event::Tick) {
+            crate::shell::turn::clear_arrivals();
+        }
         crate::shell::turn::note_rows(&event, tx.clock());
         // A menu's choice that asks for words (Label…, Reply) and can't be done: the words meant
         // for it are no commands.
@@ -9910,6 +9922,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(30));
     }
     let (changed, more) = s.drain(now, Some(tx));
+    let demo_changed = s.tick_arrivals_demo(tx.clock(), tx);
+    let changed = changed | demo_changed;
     s.triage_actions_tick(Some(tx));
     let ai_changed = s.sync_ai_state(Some(tx));
     s.pump();
@@ -10122,6 +10136,21 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // What came while the pointer was on a row.
     let fx = s.mail.show_waiting(tx.clock());
     s.run(fx, Some(tx));
+    // Tend the incoming-mail arrival wave AFTER `show_waiting` so arrivals released once a resting
+    // pointer settles animate on the exact frame they land, and move the pointer highlight cleanly
+    // once the glide stands still.
+    let arrival_tick = crate::shell::turn::tend_arrivals(tx.clock(), tx);
+    if arrival_tick == crate::shell::turn::ArrivalTick::Settled
+        && s.mail.pointed()
+        && !s.mail.keys_driving()
+        && s.mail.list_shown()
+        && *s.mail.overlay() == Overlay::None
+        && let Some(at) = s.mail.hover_at()
+    {
+        let settled = list::item_at(&s.mail, at);
+        s.mail.settle_hover_at(settled);
+    }
+    let _arrival_changed = arrival_tick != crate::shell::turn::ArrivalTick::Idle;
     // A change's reload waiting its turn (reloads during a sync are spaced out).
     if let Some(t) = s.mail.reload_wake() {
         tx.wake_at(t.max(tx.clock()) + 0.01);
@@ -10171,12 +10200,13 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if s.mail.arrived() > 0 && list::scrolled() < 1.0 {
         s.mail.seen_top();
     }
-    // New mail at the top while the list was there: it stays at its top for the frames the
-    // new rows settle in (the virtual list would otherwise hold the old first row in place).
-    if s.mail.take_stick_top() {
-        s.stick_until = tx.clock() + 0.25;
+    // New mail at the top while the list was there: when an arrival motion is active,
+    // `keep_on_screen("list-column")` holds the viewport at `y = 0` while allowing Rune's growth
+    // springs to run smoothly; otherwise pin `scroll_y = 0` directly for non-animated reloads.
+    if s.mail.take_stick_top() && !crate::shell::turn::arrivals_active() {
+        s.stick_until = tx.clock() + crate::shell::turn::stick_top_secs();
     }
-    if tx.clock() < s.stick_until {
+    if tx.clock() < s.stick_until && !crate::shell::turn::arrivals_active() {
         tx.scroll_to_instant(list::KEY, 0.0, 0.0);
         tx.wake_at(tx.clock() + 1.0 / 60.0);
     }
@@ -10469,6 +10499,128 @@ impl App {
             } else {
                 inbox_mac::quick_look_close();
             }
+        }
+    }
+
+    /// Drives the deterministic `--scene arrivals-demo` schedule (no-op when `arrivals_demo` is `None`).
+    fn tick_arrivals_demo(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let Some(stage) = self.arrivals_demo.as_ref().map(|d| d.stage) else {
+            return false;
+        };
+        const FIRST_AT: f64 = 1.2;
+        const BURST_AT: f64 = 3.4;
+        let make_row = |template: &inbox_api::Summary, id: &str, name: &str, email: &str, subject: &str, summary: &str, preview: &str, date_ms: i64, urgent_due: Option<i64>| -> inbox_api::Summary {
+            let mut s = template.clone();
+            s.key = inbox_api::Key::new(template.key.account.clone(), id.to_owned());
+            s.lead = name.to_owned();
+            s.participants = name.to_owned();
+            s.people = vec![inbox_api::Participant { name: name.to_owned(), address: Some(email.to_owned()), me: false, sender: true }];
+            s.facts.sender = name.to_owned();
+            s.facts.subject = subject.to_owned();
+            s.facts.preview = preview.to_owned();
+            s.facts.date = date_ms;
+            s.facts.unread = true;
+            s.facts.unread_count = 1;
+            s.facts.messages = 1;
+            s.facts.starred = false;
+            s.facts.attachment = false;
+            s.facts.draft = false;
+            s.facts.invite = false;
+            s.fresh = true;
+            s.warning = None;
+            s.impostor = None;
+            s.signin = None;
+            if let Some(t) = s.triage.as_mut() {
+                t.short_summary = Some(summary.to_owned());
+                t.why = Some(if urgent_due.is_some() { "Due today".to_owned() } else { "Direct question for you".to_owned() });
+                t.due_date_ms = urgent_due;
+                t.due_date_only = false;
+            }
+            s
+        };
+        match stage {
+            0 if now >= FIRST_AT => {
+                let template = self
+                    .mail
+                    .list()
+                    .held()
+                    .iter()
+                    .find_map(|r| if let inbox_api::Row::Thread(t) = r { Some(t.clone()) } else { None });
+                if let Some(tpl) = template {
+                    let base_ms = self.mail.clock().now_ms.max(tpl.facts.date) + 60_000;
+                    let due_ms = base_ms + 4 * 3_600_000;
+                    let one = make_row(
+                        &tpl,
+                        "demo-arrive-1",
+                        "Maya Lin",
+                        "maya@studio-north.example",
+                        "Sign-off on Tuesday studio floor plan",
+                        "Maya needs sign-off on the Tuesday studio floor plan by 4:00 PM today.",
+                        "Attached the revised layout with the wider bench spacing — let me know before 4 PM.",
+                        base_ms,
+                        Some(due_ms),
+                    );
+                    let fx = self.mail.deliver_demo_arrivals(vec![(one, true)], 0, now);
+                    self.run(fx, Some(tx));
+                }
+                if let Some(d) = self.arrivals_demo.as_mut() {
+                    d.stage = 1;
+                }
+                tx.wake_at(BURST_AT);
+                true
+            }
+            0 => {
+                tx.wake_at(FIRST_AT);
+                false
+            }
+            1 if now >= BURST_AT => {
+                let template = self
+                    .mail
+                    .list()
+                    .held()
+                    .iter()
+                    .find_map(|r| if let inbox_api::Row::Thread(t) = r { Some(t.clone()) } else { None });
+                if let Some(tpl) = template {
+                    let base_ms = self.mail.clock().now_ms.max(tpl.facts.date) + 180_000;
+                    // Due earlier than Maya Lin's 4h deadline so both burst rows land consecutively
+                    // at the top of `Do now` and move together as one unified `GrowthRun` block.
+                    let due_a = base_ms + 2 * 3_600_000;
+                    let due_b = base_ms + 3 * 3_600_000;
+                    let a = make_row(
+                        &tpl,
+                        "demo-arrive-2",
+                        "Samira Patel",
+                        "samira@fieldnote.example",
+                        "Notes from this morning's studio walk-through",
+                        "Samira shared notes and two open questions from this morning's walk-through.",
+                        "Here are the notes from our walk-through — can you confirm the lighting budget?",
+                        base_ms + 30_000,
+                        Some(due_a),
+                    );
+                    let b = make_row(
+                        &tpl,
+                        "demo-arrive-3",
+                        "Noah Chen",
+                        "noah@brightharbor.example",
+                        "Thursday print proof check",
+                        "Noah asks whether Thursday 2:00 PM works for the print proof check.",
+                        "Does Thursday at 2:00 PM work to check the darker green ink sample together?",
+                        base_ms,
+                        Some(due_b),
+                    );
+                    let fx = self.mail.deliver_demo_arrivals(vec![(a, true), (b, true)], 1, now);
+                    self.run(fx, Some(tx));
+                }
+                if let Some(d) = self.arrivals_demo.as_mut() {
+                    d.stage = 2;
+                }
+                true
+            }
+            1 => {
+                tx.wake_at(BURST_AT);
+                false
+            }
+            _ => false,
         }
     }
 }

@@ -1586,6 +1586,12 @@ pub const SCENES: &[Scene] = &[
     ("settings-find-wrong", |s| settings_page(s, "settings-front", "emails going out from wrong address")),
     ("settings-find-holiday", |s| settings_page(s, "settings-front", "vacation responder")),
     ("settings-find-nonsense", |s| settings_page(s, "settings-front", "banana bread recipe")),
+    // Incoming mail arrival showcase: calm at rest, 1 email at 1.2 s, 3-email batch at 3.4 s.
+    ("arrivals-demo", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::DismissNotice);
+        s.arrivals_demo = Some(crate::app::ArrivalsDemo { stage: 0 });
+    }),
 ];
 
 /// Ask with an answer from three conversations, two of them read only in part.

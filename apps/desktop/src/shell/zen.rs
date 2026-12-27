@@ -364,7 +364,7 @@ fn home_tab_pill(k: &Kit, mail: &Mail, t: &crate::mail::strip::Tabbed, pad: f32,
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(text(t.name.clone()).font(TAB_FONT).color(text_color).group_color(i.text).a11y_hidden())
-        .children(badge.map(|n| text(crate::mail::dir::grouped(n)).key("tab-count").font(COUNT_FONT).color(count_color).a11y_hidden()))
+        .children(badge.map(|n| turn::digits_for("tab-count", &t.key, n, COUNT_FONT, count_color)))
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             turn::note_nav_source(turn::NavSource::TopTabs);
             if backs_first(&s.mail, &event, active) {
@@ -507,6 +507,7 @@ fn list_tabs_menu(k: &Kit, mail: &Mail, tabs: Vec<crate::mail::strip::Tabbed>) -
     }
     let spoken = spoken_parts.join(", ");
     let name = chosen.name.clone();
+    let chosen_key = chosen.key.clone();
     let entries: Vec<(usize, String, String, Option<usize>, bool, bool, Event)> = tabs
         .into_iter()
         .enumerate()
@@ -537,7 +538,7 @@ fn list_tabs_menu(k: &Kit, mail: &Mail, tabs: Vec<crate::mail::strip::Tabbed>) -
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(text(name).font(TAB_FONT).color(if active_on { i.text } else { i.muted }).group_color(i.text).truncate().shrink().min_w(0.0).a11y_hidden())
-        .children(badge.map(|n| text(crate::mail::dir::grouped(n)).key("tab-count").font(COUNT_FONT).color(count_color).a11y_hidden()))
+        .children(badge.map(|n| turn::digits_for("tab-count", &format!("menu-{chosen_key}"), n, COUNT_FONT, count_color)))
         .children((waiting_signins > 0).then(|| signin_overflow_dot(k)))
         .child(icon(&glyphs::CHEVRON_DOWN, 11.0).color(i.muted).group_color(i.text).a11y_hidden())
         .on_press_tx(move |_s: &mut App, tx: &mut Tx| open_home_tabs_popup(TABS_MENU_KEY, &entries, tx));

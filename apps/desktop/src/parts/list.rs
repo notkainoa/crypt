@@ -210,19 +210,20 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             // hover/keyboard-selection (`J`/`K`) pill reveal never serves stale hidden/visible UI.
             let triage = (crate::parts::rows::action_pill::stamp(t), crate::parts::rows::action_pill::gate(mail, t), crate::parts::rows::action_pill::tier(look));
             let faces_rev = crate::mail::faces::revision();
+            let arriving = crate::shell::turn::is_arriving(&key);
             let r = if look.needs {
                 // The day a deadline is read on, and whether its conversation reads beside the list.
                 let beside = mail.split_key() == Some(&t.key);
                 let state = if beside && state == RowState::Rest { RowState::Selected } else { state };
                 let step = (split_row::pane_width() / 24.0).round() as i32;
-                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, (room, step), mail.picking(), signin, triage, (faces_rev, mail.clock().today())), || needs_row::thread_row::<S>(k, mail, t, look, state))
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, (room, step), mail.picking(), signin, triage, (faces_rev, mail.clock().today(), arriving)), || crate::shell::turn::apply_row_arrival(needs_row::thread_row::<S>(k, mail, t, look, state), arriving))
             } else if look.split {
                 // Split view's row, and whether its conversation is the one beside the list.
                 let beside = mail.split_key() == Some(&t.key);
                 let split_step = (split_row::pane_width() / 24.0).round() as i32;
-                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, beside, mail.picking(), signin, triage, split_step, (faces_rev, ahead.clone())), || split_row::thread_row::<S>(k, mail, t, look, state, beside))
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, beside, mail.picking(), signin, triage, split_step, (faces_rev, ahead.clone(), arriving)), || crate::shell::turn::apply_row_arrival(split_row::thread_row::<S>(k, mail, t, look, state, beside), arriving))
             } else {
-                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, (mail.picking(), joined), signin, triage, (faces_rev, ahead.clone())), || column::thread_row::<S>(k, mail, t, look, state))
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, (mail.picking(), joined), signin, triage, (faces_rev, ahead.clone(), arriving)), || crate::shell::turn::apply_row_arrival(column::thread_row::<S>(k, mail, t, look, state), arriving))
             };
             column::set_joined(false, false);
             split_row::set_ahead(None);
@@ -247,8 +248,9 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
         }
         Row::Sender(st) => {
             let split_step = (split_row::pane_width() / 24.0).round() as i32;
-            let memo_key = (st.count.total, st.count.unread, st.newest, st.open, (st.name.clone(), st.subject.clone(), st.preview.len(), st.next_ahead().map(|c| (c.when, c.subject.clone())), st.rest().len(), mail.clock().today()), state, look, style, (mail.sender_picked(&st.id), split_step, crate::mail::faces::revision()));
-            memo(key, memo_key, || sender_row::sender_row::<S>(k, mail, st, look, state))
+            let arriving = crate::shell::turn::is_arriving(&key);
+            let memo_key = (st.count.total, st.count.unread, st.newest, st.open, (st.name.clone(), st.subject.clone(), st.preview.len(), st.next_ahead().map(|c| (c.when, c.subject.clone())), st.rest().len(), mail.clock().today()), state, look, style, (mail.sender_picked(&st.id), split_step, crate::mail::faces::revision(), arriving));
+            memo(key, memo_key, || crate::shell::turn::apply_row_arrival(sender_row::sender_row::<S>(k, mail, st, look, state), arriving))
         }
         Row::More { hidden, .. } => {
             let (n, unread) = (hidden.total, hidden.unread);
@@ -343,7 +345,7 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             row.on_drag(move |s: &mut S, d: &mut rune::Drag, tx: &mut rune::Tx| match d.phase {
                 // A press: a drag left from a row that went mid-drag is forgotten, and this
                 // press's release is a click unless it becomes a drag.
-                rune::Phase::Down => s.send(Event::RowPress, tx),
+                rune::Phase::Down => s.send(Event::RowPress(Some(Item::Thread(dragged.clone()))), tx),
                 rune::Phase::Move => {
                     if s.mail().row_drag().is_none() && d.dx.hypot(d.dy) < DRAG_START {
                         tx.live_only();
@@ -372,16 +374,23 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
                         } else {
                             s.send(Event::DropRows { cancelled: d.cancelled() }, tx);
                         }
+                    } else {
+                        s.send(Event::RowRelease, tx);
                     }
                 }
             })
         }
         Some(Item::Sender(id)) => {
-            let (here, pressed) = (Item::Sender(id.clone()), id.clone());
+            let (here, pressed, down_item) = (Item::Sender(id.clone()), id.clone(), Item::Sender(id.clone()));
             row.on_press_tx(move |s: &mut S, tx| {
                 let m = tx.mods();
                 let Some(item) = meant(s.mail(), &here, tx.clock()) else { return };
                 s.send(pressed_event(s.mail(), &item, m.shift, m.cmd), tx);
+            })
+            .on_drag(move |s: &mut S, d: &mut rune::Drag, tx: &mut rune::Tx| match d.phase {
+                rune::Phase::Down => s.send(Event::RowPress(Some(down_item.clone())), tx),
+                rune::Phase::Up => s.send(Event::RowRelease, tx),
+                rune::Phase::Move => tx.live_only(),
             })
             .on_secondary_press(move |s: &mut S, p, tx| {
                 s.send(Event::Point(Item::Sender(pressed.clone())), tx);
@@ -830,19 +839,34 @@ struct WheelGoal {
     at: f64,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct ScrollTrack {
     y: f32,
     max: f32,
+    last_scroll_at: f64,
     wheel_goal: Option<WheelGoal>,
     #[cfg(target_os = "macos")]
     pace_until: Option<std::time::Instant>,
+}
+
+impl Default for ScrollTrack {
+    fn default() -> Self {
+        Self {
+            y: 0.0,
+            max: 0.0,
+            last_scroll_at: f64::NEG_INFINITY,
+            wheel_goal: None,
+            #[cfg(target_os = "macos")]
+            pace_until: None,
+        }
+    }
 }
 
 thread_local! {
     static SCROLL: std::cell::Cell<ScrollTrack> = const { std::cell::Cell::new(ScrollTrack {
         y: 0.0,
         max: 0.0,
+        last_scroll_at: f64::NEG_INFINITY,
         wheel_goal: None,
         #[cfg(target_os = "macos")]
         pace_until: None,
@@ -852,6 +876,28 @@ thread_local! {
 /// How far the list is scrolled, as last drawn.
 pub fn scrolled() -> f32 {
     SCROLL.with(|s| s.get().y)
+}
+
+/// Quiet grace window after user scroll before incoming mail may animate into view.
+const SCROLL_QUIET_SECS: f64 = 0.45;
+
+/// Whether the list is scrolled away from its top or was scrolled by the user within the last
+/// `SCROLL_QUIET_SECS` (used to keep incoming-mail arrival motion off an actively scrolling list).
+pub fn recently_scrolled(now: f64) -> bool {
+    SCROLL.with(|s| {
+        let st = s.get();
+        st.y >= 1.0 || (now.is_finite() && (now - st.last_scroll_at) < SCROLL_QUIET_SECS)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn set_scroll_for_test(y: f32, last_scroll_at: f64) {
+    SCROLL.with(|s| {
+        let mut st = s.get();
+        st.y = y;
+        st.last_scroll_at = last_scroll_at;
+        s.set(st);
+    });
 }
 
 /// Whether the macOS display link should stay running for an active list scroll or momentum coast.
@@ -887,18 +933,49 @@ fn pressed_event(mail: &Mail, item: &Item, shift: bool, cmd: bool) -> Event {
 }
 
 /// The conversation a press on `row` is for (`Mail::meant`): the row itself once the list has
-/// been scrolled under the pointer, which the person sees happen.
+/// been scrolled under the pointer, which the person sees happen (unless an arrival glide is
+/// actively moving rows).
 pub fn meant(mail: &Mail, row: &Item, now: f64) -> Option<Item> {
-    if (SCROLL.with(|s| s.get().y) - HOVERED_AT.get()).abs() > 0.5 { Some(row.clone()) } else { mail.meant(row, now) }
+    if !crate::shell::turn::arrivals_active() && (SCROLL.with(|s| s.get().y) - HOVERED_AT.get()).abs() > 0.5 {
+        Some(row.clone())
+    } else {
+        mail.meant(row, now)
+    }
+}
+
+/// Returns whichever visible list row currently lies under window point `at` (O(visible)), used
+/// once an incoming-mail glide stands still so the highlight moves cleanly to what's under a
+/// resting pointer without flickering through intermediate rows.
+pub fn item_at(mail: &Mail, at: [f32; 2]) -> Option<Item> {
+    let list = mail.list();
+    let seen = mail.visible();
+    let end = seen.end.min(list.total());
+    for i in seen.start..end {
+        let Some(rect) = rune::memo::layout_with(list.vkey(i), |r| r) else { continue };
+        if at[0] >= rect[0] && at[0] < rect[0] + rect[2] && at[1] >= rect[1] && at[1] < rect[1] + rect[3] {
+            return match list.row(i)? {
+                Row::Thread(t) | Row::Member { row: t, .. } => Some(Item::Thread(t.key.clone())),
+                Row::Sender(s) => Some(Item::Sender(s.id.clone())),
+                Row::Stack(s) => Some(Item::Stack(s.id)),
+                Row::Heading { .. } | Row::More { .. } => None,
+            };
+        }
+    }
+    None
 }
 
 fn note_scroll_offset(at: rune::ScrollPos) {
-    let (scrolled, _instant, _now) = rune::scroll_watch_state();
+    let (scrolled, _instant, now) = rune::scroll_watch_state();
+    let mut user_scrolled = false;
     SCROLL.with(|s| {
         let mut st = s.get();
         let prev_y = st.y;
         st.y = at.offset[1];
         st.max = at.max[1];
+        if scrolled && (st.y - prev_y).abs() > 0.01 {
+            st.last_scroll_at = now;
+            user_scrolled = true;
+        }
         if let Some(g) = st.wheel_goal {
             let lo = g.start.min(g.target) - 2.0;
             let hi = g.start.max(g.target) + 2.0;
@@ -910,16 +987,26 @@ fn note_scroll_offset(at: rune::ScrollPos) {
         if scrolled && st.wheel_goal.is_none() && (st.y - prev_y).abs() > 0.01 {
             st.pace_until = Some(std::time::Instant::now() + SCROLL_PACE_TAIL);
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = (scrolled, prev_y);
         s.set(st);
     });
+    if user_scrolled {
+        crate::shell::turn::clear_arrivals();
+    }
 }
 
 /// Keeps macOS display-link pacing warm through trackpad gestures and momentum without altering
 /// precise 1:1 OS pixel deltas, and smooth-glides discrete notched mouse-wheel ticks at one row
 /// per line unit (matching `NSTableView`'s row-height `verticalLineScroll`).
 fn wheel_list<S: Host>(look: RowLook, _s: &mut S, ev: rune::WheelEvent, tx: &mut rune::Tx) -> bool {
+    let now = tx.clock();
+    if ev.dy.abs() > 0.0 || ev.precise {
+        SCROLL.with(|s| {
+            let mut st = s.get();
+            st.last_scroll_at = now;
+            s.set(st);
+        });
+        crate::shell::turn::clear_arrivals();
+    }
     if ev.precise {
         SCROLL.with(|s| {
             let mut st = s.get();
@@ -1188,6 +1275,12 @@ fn held_band<S: Host>(k: &Kit, label: &str, avatars: bool) -> El {
 /// and push-off from each frame's scroll offset as it paints, so it never trails the scroll and
 /// works identically in reverse when scrolling back up.
 fn held_copies<S: Host>(k: &Kit, mail: &Mail, avatars: bool) -> Vec<El> {
+    // At scroll_y = 0 during an incoming-mail arrival wave, no heading is stuck to the top edge;
+    // omit the static-y overlay copies so day headings below glide down smoothly inside `rows`
+    // without a duplicate ghost copy at the target position.
+    if crate::shell::turn::arrivals_active() {
+        return Vec::new();
+    }
     let list = mail.list();
     let days = held_days(mail);
     let (Some(column), Some(rows)) = (rune::memo::layout_with("list-column", |r| r[1]), rune::memo::layout_with(&rows_key(mail), |r| r[1] + r[3])) else { return Vec::new() };
@@ -1761,6 +1854,7 @@ fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
             ),
             crate::mail::faces::revision(),
             crate::shell::turn::rows_version(),
+            crate::shell::turn::arrivals_version(),
         ))
         .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {
             let cur = s.mail().receipts_snapshot();
@@ -2002,6 +2096,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             (mail.ai.triage_rev, mail.ai.actions_rev, mail.settings().ai_row_summaries, mail.settings().ai_row_actions, mail.reading_rev()),
             crate::mail::faces::revision(),
             crate::shell::turn::rows_version(),
+            crate::shell::turn::arrivals_version(),
         ))
         .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {
             let before = s.mail().list().version;

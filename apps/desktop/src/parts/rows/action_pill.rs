@@ -767,6 +767,7 @@ fn build<S: Host>(k: &Kit, key: &Key, p: &Pill, tier: Tier, height: f32, state: 
         b.border(1.0, i.rule)
     };
     let (key, action) = (key.clone(), p.action.clone());
+    let down_item = crate::mail::Item::Thread(key.clone());
     let b = b
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             let m = tx.mods();
@@ -784,8 +785,13 @@ fn build<S: Host>(k: &Kit, key: &Key, p: &Pill, tier: Tier, height: f32, state: 
                 dispatch_row_action(s, &key, &action, tx);
             }
         })
-        // A press that wobbles is still the pill's: it never starts the row's drag to the drawer.
-        .on_drag(|_: &mut S, _: &mut rune::Drag, _: &mut Tx| {});
+        // A press that wobbles is still the pill's: it never starts the row's drag to the drawer,
+        // and records press-down/release so an arrival glide never redirects a click to another row.
+        .on_drag(move |s: &mut S, d: &mut rune::Drag, tx: &mut Tx| match d.phase {
+            rune::Phase::Down => s.send(Event::RowPress(Some(down_item.clone())), tx),
+            rune::Phase::Up => s.send(Event::RowRelease, tx),
+            rune::Phase::Move => tx.live_only(),
+        });
     k.interactive(theme::craft::press(b))
 }
 
