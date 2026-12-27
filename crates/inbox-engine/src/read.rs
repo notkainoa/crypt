@@ -1047,10 +1047,16 @@ fn signin_facts(store: &Store, a: &str, c: &str, subject: &str, preview: &str, d
     let html = html.ok().flatten();
     let html = html.as_deref().map(|b| String::from_utf8_lossy(&b[..b.len().min(HTML_MAX)]));
     let in_html = html.as_deref().map(inbox_core::html_to_text);
-    if [Some(text), in_html.as_deref()].into_iter().flatten().any(|t| inbox_core::signin::asks_for_device_code(subject, t)) {
+    if [Some(text), in_html.as_deref()].into_iter().flatten().any(|t| {
+        inbox_core::signin::asks_for_device_code(subject, t)
+            || m.subject.as_deref().is_some_and(|s| inbox_core::signin::asks_for_device_code(s, t))
+    }) {
         return Ok(Some(SignInFacts { device_code: true, ..SignInFacts::default() }));
     }
-    let alert = [Some(text), in_html.as_deref()].into_iter().flatten().any(|t| inbox_core::signin::is_security_warning(subject, t));
+    let alert = [Some(text), in_html.as_deref()].into_iter().flatten().any(|t| {
+        inbox_core::signin::is_security_warning(subject, t)
+            || m.subject.as_deref().is_some_and(|s| inbox_core::signin::is_security_warning(s, t))
+    });
     let link = if alert { None } else { inbox_core::signin::link(html.as_deref(), text, m.from.address.as_deref()) };
     // Its HTML may say what its text leaves out.
     let life = inbox_core::signin::life(text);
@@ -1058,26 +1064,37 @@ fn signin_facts(store: &Store, a: &str, c: &str, subject: &str, preview: &str, d
         (inbox_core::signin::Stops::Unsaid, Some(html)) => inbox_core::signin::lasts(html),
         _ => life.told,
     };
-    let code_to_copy = completed_code(store, a, c, &m, subject, preview)?;
     // The card's, by stricter rules and from anywhere in it: a preview or a part that was cut can end in the
     // middle of one, and what isn't here yet can hold another or say that it's a device's.
     // Never of one that warns by its subject, as the notification has it: "New sign-in to Harbor".
     let warns = [Some(subject), m.subject.as_deref()].into_iter().flatten().any(inbox_core::signin::is_security_warning_subject);
     let proven = store.authenticated_domain(a, &m.id)?;
-    let code = m.text.as_deref().filter(|_| is_whole && !warns).and_then(|text| {
-        inbox_core::login_code::popup_code(&inbox_core::login_code::Input {
-            // Its own, or none: "Re: Your login code" stands under the title "Your login code", and is
-            // somebody's answer.
-            subject: m.subject.as_deref().unwrap_or_default(),
-            text,
-            html: html.as_deref(),
-            // The guard's verdict is the caller's: it doesn't ask about mail that's flagged.
-            impostor: false,
-            from_name: Some(&m.from.name),
-            from_addr: m.from.address.as_deref(),
-            authenticated_domain: proven.as_deref(),
+    let msg_subject = m.subject.as_deref().filter(|s| !s.trim().is_empty());
+    let code = (is_whole && !warns && (m.text.is_some() || html.is_some()))
+        .then(|| {
+            // Its own subject, or none: fail closed when missing so thread titles never hide "Re:" or vetoes.
+            let msg_subject = msg_subject?;
+            inbox_core::login_code::popup_code(&inbox_core::login_code::Input {
+                subject: msg_subject,
+                text: m.text.as_deref().unwrap_or_default(),
+                html: html.as_deref(),
+                // The guard's verdict is the caller's: it doesn't ask about mail that's flagged.
+                impostor: false,
+                from_name: Some(&m.from.name),
+                from_addr: m.from.address.as_deref(),
+                authenticated_domain: proven.as_deref(),
+            })
         })
-    });
+        .flatten();
+    let glance_subject = m.subject.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(subject);
+    let code_to_copy = if !warns {
+        match code.clone() {
+            Some(c) => Some(c),
+            None => completed_code(store, a, c, &m, glance_subject, preview)?,
+        }
+    } else {
+        None
+    };
     let security_alert = alert && code_to_copy.is_none() && code.is_none();
     let expires = (!security_alert).then_some(told).flatten().map(|ms| date + ms);
     let facts = SignInFacts { link, expires, security_alert, code_to_copy, code, ..SignInFacts::default() };
@@ -1099,8 +1116,49 @@ fn completed_code(store: &Store, a: &str, c: &str, m: &inbox_store::projection::
     Ok(whole_words(store, a, c, &m.id, m.text.as_deref())?.and_then(|(text, html)| crate::ai::glance::completed(subject, preview, &text, html.as_deref())))
 }
 /// The code an open message offers.
-fn open_code(store: &Store, a: &str, c: &str, id: &str, subject: &str, text: Option<&str>) -> inbox_store::Result<Option<String>> {
-    Ok(whole_words(store, a, c, id, text)?.and_then(|(text, html)| crate::ai::glance::code_to_copy(subject, &text, html.as_deref())))
+#[allow(clippy::too_many_arguments)]
+fn open_code(
+    store: &Store,
+    a: &str,
+    c: &str,
+    id: &str,
+    title: &str,
+    msg_subject: Option<&str>,
+    text: Option<&str>,
+    from_name: &str,
+    from_addr: Option<&str>,
+    authenticated_domain: Option<&str>,
+    impostor: bool,
+) -> inbox_store::Result<Option<String>> {
+    let warns = [Some(title), msg_subject].into_iter().flatten().any(inbox_core::signin::is_security_warning_subject);
+    if impostor || warns {
+        return Ok(None);
+    }
+    let Some((whole_text, html)) = whole_words(store, a, c, id, text)? else {
+        return Ok(None);
+    };
+    let in_html = html.as_deref().map(inbox_core::html_to_text);
+    if [Some(whole_text.as_str()), in_html.as_deref()].into_iter().flatten().any(|t| {
+        inbox_core::signin::asks_for_device_code(title, t)
+            || msg_subject.is_some_and(|s| inbox_core::signin::asks_for_device_code(s, t))
+    }) {
+        return Ok(None);
+    }
+    if let Some(msg_subject) = msg_subject.filter(|s| !s.trim().is_empty())
+        && let Some(code) = inbox_core::login_code::popup_code(&inbox_core::login_code::Input {
+            subject: msg_subject,
+            text: text.unwrap_or_default(),
+            html: html.as_deref(),
+            impostor: false,
+            from_name: Some(from_name),
+            from_addr,
+            authenticated_domain,
+        })
+    {
+        return Ok(Some(code));
+    }
+    let glance_subject = msg_subject.filter(|s| !s.trim().is_empty()).unwrap_or(title);
+    Ok(crate::ai::glance::code_to_copy(glance_subject, &whole_text, html.as_deref()))
 }
 /// A message's text and HTML, and only once it is whole: its start can end inside a number, and what isn't
 /// here yet can hold another, or say that it's a device's.
@@ -1170,27 +1228,53 @@ fn reader_page(
             let mut header = header;
             let from_raw = cleaned(&mut header);
             let headers = store.message_headers(&key.account, &header.id)?;
-            // The title can say it alone ("482913 is your Harbor login code"), or the HTML where the plain part
-            // is empty.
+            let from_me = !inbox_store::text::relayed(&from_raw)
+                && header
+                    .from
+                    .address
+                    .as_deref()
+                    .is_some_and(|a| owners.iter().any(|b| a.eq_ignore_ascii_case(b)));
+            // The title or message subject can say it alone ("482913 is your Harbor login code"),
+            // or the HTML where the plain part is empty, or an ordinary sign-in sentence without "code".
             let said = header.text.as_deref();
-            let speaks = crate::list::says_code(&title) || said.is_some_and(|t| crate::list::says_code(t) || t.trim().is_empty());
+            let msg_subject = headers.subject.as_deref();
+            let speaks = !headers.unsent
+                && !from_me
+                && (crate::list::says_code(&title)
+                    || msg_subject.is_some_and(crate::list::says_code)
+                    || said.is_some_and(|t| crate::list::says_code(t) || t.trim().is_empty())
+                    || inbox_core::signin::intent(&title, said.unwrap_or_default())
+                    || msg_subject.is_some_and(|s| inbox_core::signin::intent(s, said.unwrap_or_default()))
+                    || inbox_core::login_code::may_hold(&title, said.unwrap_or_default())
+                    || msg_subject.is_some_and(|s| inbox_core::login_code::may_hold(s, said.unwrap_or_default())));
             // One that can't be read is shown as it is, and nothing is said of it.
             let (impostor, code_to_copy) = inbox_core::caught::once(|| ("open", &key.account, &header.id, said), || {
                 crate::break_on_purpose("open", said.unwrap_or_default());
                 let impostor = crate::impostor::check(store, &key.account, &header, &from_raw, &owners);
-                let code = if speaks { open_code(store, &key.account, &key.id, &header.id, &title, said)? } else { None };
+                let code = if speaks {
+                    open_code(
+                        store,
+                        &key.account,
+                        &key.id,
+                        &header.id,
+                        &title,
+                        msg_subject,
+                        said,
+                        &header.from.name,
+                        header.from.address.as_deref(),
+                        authenticated_domain.as_deref(),
+                        impostor.is_some(),
+                    )?
+                } else {
+                    None
+                };
                 Ok::<_, inbox_store::Error>((impostor, code))
             }).unwrap_or(Ok((None, None)))?;
             Ok(ReaderMessage {
                 code_to_copy,
                 headers,
                 text,
-                from_me: !inbox_store::text::relayed(&from_raw)
-                    && header
-                        .from
-                        .address
-                        .as_deref()
-                        .is_some_and(|a| owners.iter().any(|b| a.eq_ignore_ascii_case(b))),
+                from_me,
                 header,
                 content,
                 from_raw,
@@ -1265,27 +1349,66 @@ pub(super) fn new_mail(st: &Store, after: i64, limit: usize) -> Result<ArrivalPa
             }
             let preview = inbox_store::text::preview(&v.preview, 200);
             // Asked as the row asks it: of mail that just came and could hold one, and with the guard.
-            let (held_back, code_to_copy, security_alert, body_incomplete) = if crate::list::may_hold_a_code(&v.subject, &v.preview, v.date_ms, now_ms) {
+            let (held_back, code_to_copy, code_verified, security_alert, body_incomplete) = if crate::list::may_hold_a_code(&v.subject, &v.preview, v.date_ms, now_ms) {
                 let read = || {
                     crate::break_on_purpose("notice", &v.preview);
                     let Some(m) = st.message_start(&v.account, v.entry.clone())? else {
-                        return Ok((false, None, inbox_core::signin::is_security_warning(&v.subject, &v.preview), false));
+                        return Ok((false, None, false, inbox_core::signin::is_security_warning(&v.subject, &v.preview), false));
                     };
-                    let code = completed_code(st, &v.account, &v.conversation, &m, &v.subject, &preview)?;
                     let text = m.text.as_deref().unwrap_or(&m.preview);
-                    let html = st.html_original(&v.account, &v.conversation, &m.id).ok().flatten();
-                    let in_html = html.as_deref().map(|b| inbox_core::html_to_text(&String::from_utf8_lossy(&b[..b.len().min(HTML_MAX)])));
-                    let alert = [Some(text), in_html.as_deref()].into_iter().flatten().any(|t| inbox_core::signin::is_security_warning(&v.subject, t));
+                    let html_res = st.html_original(&v.account, &v.conversation, &m.id);
+                    let whole = is_whole(st, &v.account, &m.id, &html_res)?;
+                    let html = html_res.ok().flatten();
+                    let html_str = html.as_deref().map(|b| String::from_utf8_lossy(&b[..b.len().min(HTML_MAX)]));
+                    let in_html = html_str.as_deref().map(inbox_core::html_to_text);
+                    let device = [Some(text), in_html.as_deref()].into_iter().flatten().any(|t| {
+                        inbox_core::signin::asks_for_device_code(&v.subject, t)
+                            || m.subject.as_deref().is_some_and(|s| inbox_core::signin::asks_for_device_code(s, t))
+                    });
+                    let alert = [Some(text), in_html.as_deref()].into_iter().flatten().any(|t| {
+                        inbox_core::signin::is_security_warning(&v.subject, t)
+                            || m.subject.as_deref().is_some_and(|s| inbox_core::signin::is_security_warning(s, t))
+                    });
+                    let warns = [Some(v.subject.as_str()), m.subject.as_deref()].into_iter().flatten().any(inbox_core::signin::is_security_warning_subject);
+                    let glance_subject = m.subject.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&v.subject);
+                    let mut code = if whole
+                        && !warns
+                        && !device
+                        && (m.text.is_some() || html_str.is_some())
+                        && let Some(msg_subject) = m.subject.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        let proven = st.authenticated_domain(&v.account, &m.id)?;
+                        inbox_core::login_code::popup_code(&inbox_core::login_code::Input {
+                            subject: msg_subject,
+                            text: m.text.as_deref().unwrap_or_default(),
+                            html: html_str.as_deref(),
+                            impostor: false,
+                            from_name: Some(&m.from.name),
+                            from_addr: m.from.address.as_deref(),
+                            authenticated_domain: proven.as_deref(),
+                        })
+                    } else {
+                        None
+                    };
+                    let mut code_verified = code.is_some();
+                    if code.is_none() && !warns && !device {
+                        code = completed_code(st, &v.account, &v.conversation, &m, glance_subject, &preview)?;
+                    }
                     let held_back = crate::list::guard_holds(st, &v.account, m, &v.subject, v.date_ms, now_ms, &own[&v.account]);
-                    Ok::<_, inbox_store::Error>((held_back, code.filter(|_| !held_back), alert, false))
+                    if held_back {
+                        code = None;
+                        code_verified = false;
+                    }
+                    Ok::<_, inbox_store::Error>((held_back, code, code_verified, alert, false))
                 };
                 // One that couldn't be read has no code, and no link either: not all of it was seen.
-                inbox_core::caught::once(|| ("notice", &v.account, &v.entry, &v.preview, seen(st, &v.account, &v.entry)), read).unwrap_or(Ok((true, None, false, true)))?
+                inbox_core::caught::once(|| ("notice", &v.account, &v.entry, &v.preview, seen(st, &v.account, &v.entry)), read).unwrap_or(Ok((true, None, false, false, true)))?
             } else {
-                (false, None, false, false)
+                (false, None, false, false, false)
             };
             items.push(Arrival {
                 code_to_copy,
+                code_verified,
                 held_back,
                 security_alert,
                 body_incomplete,

@@ -505,6 +505,10 @@ pub struct Arrival {
     /// conversation's last one, or be from before the text came.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_to_copy: Option<String>,
+    /// Whether `code_to_copy` came from the strict authenticated login-code reader
+    /// (`inbox_core::login_code::popup_code`) rather than the heuristic preview extractor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code_verified: bool,
     /// Post-HTML security-warning check (`signin::is_security_warning`), computed once arrival
     /// hydration finishes so notifications do not rely on a pre-HTML list row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

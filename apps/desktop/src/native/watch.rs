@@ -288,11 +288,15 @@ pub(crate) fn extract_signin_notice(arrival: &Arrival, row: Option<&PageRow>, no
     signin_notice(arrival, row, now_ms, |_, _| arrival.code_to_copy.clone())
 }
 
-/// Whether an arrival notifies as a sign-in, and comes through quiet hours: it has a link to offer, or its
-/// subject and preview have what looks like a code. That decides this alone; it can be half of one, and
-/// is never shown or offered. (`code_to_copy` is only ever the whole of such a one.)
+/// Whether an arrival notifies as a sign-in, and comes through quiet hours: it has a verified
+/// arrival code, a link to offer, or a subject and preview that look like a code. That decides this
+/// alone; a preview match can be half of one and is never shown or offered (`code_to_copy` is only
+/// ever the whole verified code).
 pub(crate) fn is_signin(arrival: &Arrival, row: Option<&PageRow>, now_ms: i64) -> bool {
-    signin_notice(arrival, row, now_ms, crate::mail::glance::code).is_some()
+    signin_notice(arrival, row, now_ms, |s, p| {
+        arrival.code_to_copy.clone().or_else(|| crate::mail::glance::code(s, p))
+    })
+    .is_some()
 }
 
 /// `code`: the arrival's, from its subject and preview.
@@ -321,7 +325,10 @@ fn signin_notice(arrival: &Arrival, row: Option<&PageRow>, now_ms: i64, code: im
         let fresh = inbox_core::signin::fresh(r.date_ms, expires, now_ms);
         return fresh.then(|| SignInNotice::Code { shown: inbox_core::signin::shown(&code), code });
     }
-    if !inbox_core::signin::intent(subject, preview) || inbox_core::signin::asks_for_device_code(subject, preview) {
+    let verified_arrival = arrival.code_verified && arrival.code_to_copy.is_some();
+    if (!verified_arrival && !inbox_core::signin::intent(subject, preview))
+        || inbox_core::signin::asks_for_device_code(subject, preview)
+    {
         return None;
     }
     let date_ms = row.map_or(arrival.date_ms, |r| r.date_ms);
@@ -1166,8 +1173,11 @@ mod tests {
     fn sample_arrival(subject: &str, preview: &str, address: Option<&str>, date_ms: i64) -> Arrival {
         Arrival {
             held_back: false,
-            // As the engine reads it, once all of the message is here.
-            code_to_copy: crate::mail::glance::code(subject, preview),
+            // As the engine reads it, once all of the message is here (glance only when sign-in intent holds).
+            code_to_copy: inbox_core::signin::intent(subject, preview)
+                .then(|| crate::mail::glance::code(subject, preview))
+                .flatten(),
+            code_verified: false,
             security_alert: false,
             body_incomplete: false,
             seq: 1,
@@ -1789,5 +1799,135 @@ mod tests {
             extract_signin_notice(&real_deep_html_alert, None, now),
             Some(SignInNotice::Code { code, .. }) if code == "482917"
         ));
+    }
+
+    #[test]
+    fn common_sign_in_sentences_notify_and_reject_discounts() {
+        let now = 1_780_000_000_000_i64;
+        for &(subject, text, expected) in inbox_core::login_code::COMMON_SENTENCES {
+            let mut a = sample_arrival(subject, text, Some("auth@harbor.example"), now - 20_000);
+            // Simulate engine arrival extraction: verified login_code reader first, then intent-gated glance.
+            let verified = inbox_core::login_code::popup_code(&inbox_core::login_code::Input {
+                subject,
+                text,
+                html: None,
+                impostor: false,
+                from_name: Some("Harbor"),
+                from_addr: Some("auth@harbor.example"),
+                authenticated_domain: Some("harbor.example"),
+            });
+            a.code_verified = verified.is_some();
+            a.code_to_copy = verified.or_else(|| {
+                inbox_core::signin::intent(subject, text)
+                    .then(|| crate::mail::glance::code(subject, text))
+                    .flatten()
+            });
+            assert_eq!(
+                is_signin(&a, None, now),
+                expected.is_some(),
+                "is_signin: {subject} / {text}"
+            );
+            let notice = extract_signin_notice(&a, None, now);
+            let got = match notice {
+                Some(SignInNotice::Code { code, .. }) => Some(code),
+                _ => None,
+            };
+            assert_eq!(got.as_deref(), expected, "extract_signin_notice: {subject} / {text}");
+        }
+    }
+
+    #[test]
+    fn verified_arrival_codes_align_is_signin_and_reject_non_signin_traps() {
+        let now = 1_780_000_000_000_i64;
+        // Grouped code and non-English verified arrival code agree across `is_signin` and
+        // `extract_signin_notice` even before the row is present.
+        for (subject, preview, code) in [
+            ("Your Harbor login code", "Your quick sign-in code is: 61 84", "6184"),
+            ("Anmeldung bei Harbor", "Ihr Code zur Anmeldung lautet 461920.", "461920"),
+        ] {
+            let mut a = sample_arrival(subject, preview, Some("auth@harbor.example"), now - 20_000);
+            a.code_to_copy = Some(code.to_owned());
+            a.code_verified = true;
+            assert!(is_signin(&a, None, now), "is_signin must accept verified arrival code: {subject}");
+            assert!(matches!(
+                extract_signin_notice(&a, None, now),
+                Some(SignInNotice::Code { code: ref got, .. }) if got == code
+            ), "extract_signin_notice must emit verified arrival code: {subject}");
+        }
+        // Promos, rewards, Wi-Fi, class, garage, building, recovery, delivery, and forwarded traps
+        // must never count as sign-ins or pierce quiet hours.
+        for (subject, preview) in [
+            ("Enjoy $20 on us", "Use code SPRING25 for $20 off any item."),
+            ("Your Harbor rewards code", "Log in and use code BONUS25 to claim $25 credit."),
+            ("Log in to claim your reward", "Log in and use code BONUS25 to claim $25 credit."),
+            ("Welcome to Harbor Wi-Fi", "Use code 482917 to connect to guest internet."),
+            ("Join Biology 101", "Enter code BIO2026 to join the class."),
+            ("Welcome to Pine Ridge", "482917 is your garage code."),
+            ("Your building info", "482917 is your building access code."),
+            ("Your Harbor backup", "482917 is your backup recovery code. Keep it safe for when you sign in."),
+            ("Confirm your delivery", "Enter 482913 to verify your identity with the driver."),
+            ("Fwd: Sign in to Harbor", "> Use 482 913 to sign in to Harbor."),
+            ("Your Harbor membership", "Your access code is 482917."),
+            ("Your conference badge", "Your code is 482917."),
+            ("Check-in instructions", "Access code: 482917"),
+            ("Sign in failed", "Status code A: 482917"),
+        ] {
+            let a = sample_arrival(subject, preview, Some("hello@harbor.example"), now - 20_000);
+            assert!(!is_signin(&a, None, now), "must not pierce quiet hours: {subject} / {preview}");
+            assert_eq!(extract_signin_notice(&a, None, now), None, "must not notify as sign-in: {subject} / {preview}");
+        }
+    }
+
+    #[test]
+    fn unverified_heuristic_codes_never_bypass_signin_intent() {
+        let now = 1_780_000_000_000_i64;
+        // 1. Authenticated German login code with a Berlin postal code distractor:
+        //    verified popup_code produces 529408 and notifies, whereas an unverified postal code
+        //    distractor (10117) must not bypass signin::intent.
+        let de_subj = "Ihr Einmalcode für Nordlicht Cloud";
+        let de_body = "Bitte geben Sie folgenden Bestätigungscode ein, um sich bei Nordlicht Cloud anzumelden:\n\n529-408\n\nDer Code ist 10 Minuten gültig.\n\nNordlicht Cloud GmbH, Lindenstraße 24, 10117 Berlin | Kundennummer 774910";
+        let verified = inbox_core::login_code::popup_code(&inbox_core::login_code::Input {
+            subject: de_subj,
+            text: de_body,
+            html: None,
+            impostor: false,
+            from_name: Some("Nordlicht Cloud"),
+            from_addr: Some("login@nordlicht.example"),
+            authenticated_domain: Some("nordlicht.example"),
+        });
+        assert_eq!(verified.as_deref(), Some("529408"));
+        let mut de_ok = sample_arrival(de_subj, de_body, Some("login@nordlicht.example"), now - 20_000);
+        de_ok.code_to_copy = verified;
+        de_ok.code_verified = true;
+        assert!(is_signin(&de_ok, None, now));
+        assert_eq!(
+            extract_signin_notice(&de_ok, None, now),
+            Some(SignInNotice::Code { code: "529408".into(), shown: "529 408".into() })
+        );
+        let mut de_unverified = sample_arrival(de_subj, de_body, Some("login@nordlicht.example"), now - 20_000);
+        de_unverified.code_to_copy = Some("10117".into());
+        de_unverified.code_verified = false;
+        assert!(!is_signin(&de_unverified, None, now));
+        assert_eq!(extract_signin_notice(&de_unverified, None, now), None);
+
+        // 2. Unverified heuristic codes on non-sign-in / non-English traps must never bypass
+        //    signin::intent or pierce quiet hours, even if `code_to_copy` is populated.
+        for (subject, preview, heuristic_code) in [
+            ("Release notes v4.2", "Improved authentication code reliability on TLS13 connections in 2026.", "TLS13"),
+            ("Ihr Bestätigungscode für Birkenwald Cloud", "Hallo Lukas, Bestätigungscode: 482916. Aus Sicherheitsgründen ist dieser Code bereits um 09:15 Uhr abgelaufen und wurde ungültig gemacht.", "482916"),
+            ("Bestätigungscode: 5920481", "Dein Bestätigungscode lautet 5920481. Er läuft in 10 Minuten ab.", "5920481"),
+            ("Your Harbor membership", "Your access code is 482917.", "482917"),
+            ("Your conference badge", "Your code is 482917.", "482917"),
+            ("Check-in instructions", "Access code: 482917", "482917"),
+        ] {
+            let mut a = sample_arrival(subject, preview, Some("hello@harbor.example"), now - 20_000);
+            a.code_to_copy = Some(heuristic_code.to_owned());
+            a.code_verified = false;
+            let row = sample_row("Updates", now - 20_000, false, None);
+            assert!(!is_signin(&a, None, now), "unverified code must not trigger is_signin (no row): {subject}");
+            assert!(!is_signin(&a, Some(&row), now), "unverified code must not trigger is_signin (with row): {subject}");
+            assert_eq!(extract_signin_notice(&a, None, now), None, "unverified code must not emit notice (no row): {subject}");
+            assert_eq!(extract_signin_notice(&a, Some(&row), now), None, "unverified code must not emit notice (with row): {subject}");
+        }
     }
 }

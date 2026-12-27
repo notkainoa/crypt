@@ -440,13 +440,35 @@ fn is_blank(c: char) -> bool {
 /// A code of whatever kind: for saying what a mail was, not for offering it.
 pub(crate) fn written_code(subject: &str, text: &str) -> Option<String> {
     let subj = subject.to_ascii_lowercase();
-    if VETO.iter().any(|word| has_word(&subj, word)) {
+    if is_reply_or_forward_subject(&subj) || VETO.iter().any(|word| has_word(&subj, word)) {
         return None;
     }
     // "Confirmation code" is a sign-in code only where the subject itself is about a code.
     let confirmation = has_word(&subj, "code");
     let text = &cut(text, TEXT_MAX).replace("\r\n", "\n");
+    if text.lines().any(|l| l.trim_start().starts_with('>')) {
+        return None;
+    }
     let low = text.to_ascii_lowercase();
+    const DEAD_CODE: &[&str] = &[
+        "was used", "already used", "already been used", "no longer valid", "no longer work",
+        "no longer be used", "cannot be used", "can't be used", "can’t be used",
+    ];
+    if DEAD_CODE.iter().any(|w| low.contains(w) || subj.contains(w)) || has_word(&subj, "expired") || has_word(&low, "expired") {
+        return None;
+    }
+    // Unconditional non-login codes (even if the mail also mentions signing in).
+    const NEVER_SIGNIN_CODE: &[&str] = &[
+        "backup code", "backup codes", "recovery code", "recovery codes", "backup recovery code",
+        "wi-fi", "wifi", "garage code", "building access code", "with the driver", "delivery driver",
+        "join the class", "join class",
+    ];
+    if NEVER_SIGNIN_CODE.iter().any(|w| has_word(&subj, w) || has_word(&low, w))
+        || has_currency_offer(&subj)
+        || has_currency_offer(&low)
+    {
+        return None;
+    }
     let mut found = codes_in(subject, &subj, confirmation);
     found.extend(codes_in(text, &low, confirmation));
     // Those that stand right after the word for a code count before one merely near it.
@@ -465,8 +487,129 @@ pub(crate) fn written_code(subject: &str, text: &str) -> Option<String> {
             _ => one = Some(f.code),
         }
     }
-    // "WOOLLY25", with 25% off: a shop's, to spend, not to sign in with.
-    one.filter(|c| !(c.contains(|c: char| c.is_ascii_alphabetic()) && ["% off", "discount", "checkout", "off your"].iter().any(|w| low.contains(w) || subj.contains(w))))
+    // "WOOLLY25", with 25% off, or "Use code 482910 at checkout for 15% off": a shop's, to spend, not to sign in with.
+    const DISCOUNT_CUES: &[&str] = &[
+        "% off", "discount", "at checkout", "during checkout", "in your cart", "off your", "off one", "off any", "free shipping", "first order", "next order", "full-price", "storewide", "sitewide",
+    ];
+    let has_discount = DISCOUNT_CUES.iter().any(|w| low.contains(w) || subj.contains(w));
+    let has_checkout = low.contains("checkout") || subj.contains("checkout");
+    one.filter(|c| !has_discount && !(c.contains(|c: char| c.is_ascii_alphabetic()) && has_checkout) && !has_alternative_code(text, &low, c))
+}
+
+/// Whether the text offers a different code as an alternative ("or enter 918274", "482913 or 918274", "482913 / 918274").
+fn has_alternative_code(orig: &str, low: &str, code: &str) -> bool {
+    const CUES: &[&str] = &["or enter ", "or use ", "or type ", "or try "];
+    for cue in CUES {
+        let mut from = 0;
+        while let Some(rel) = low[from..].find(cue) {
+            let at = from + rel;
+            let after = at + cue.len();
+            from = after;
+            if !word_at(low, at, cue.len() - 1) {
+                continue;
+            }
+            let start = after + orig[after..].bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+            if let Some((s, end, other)) = token_at(orig, start, false)
+                && code_ok(orig, low, s, end)
+                && other != code
+            {
+                return true;
+            }
+        }
+    }
+    let low_code = code.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = low[from..].find(&low_code) {
+        let at = from + rel;
+        let after = at + low_code.len();
+        from = after;
+        let rest = low[after..].trim_start_matches(is_blank);
+        if let Some(tail) = rest.strip_prefix('/').or_else(|| rest.strip_prefix("or ")) {
+            let start = low.len() - tail.trim_start_matches(is_blank).len();
+            if let Some((s, end, other)) = token_at(orig, start, false)
+                && code_ok(orig, low, s, end)
+                && other != code
+            {
+                return true;
+            }
+        }
+    }
+    // Numbered/labeled competing codes like "Code 2: 918274" or "Code #2 = 918274" reject a
+    // different primary code without ever producing a positive match on their own.
+    let mut from = 0;
+    while let Some(rel) = low[from..].find("code") {
+        let at = from + rel;
+        let after = at + 4;
+        from = after;
+        if !word_at(low, at, 4) {
+            continue;
+        }
+        let rest = low[after..].trim_start_matches(is_blank);
+        let rest = rest.strip_prefix('#').unwrap_or(rest);
+        let mut chars = rest.chars();
+        if chars.next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            let after_tag = chars.as_str().trim_start_matches(is_blank);
+            if after_tag.starts_with([':', '=']) {
+                let start = low.len() - after_tag.len() + 1;
+                let line_end = orig[start..].find('\n').map_or(orig.len(), |i| start + i);
+                if let Some((_, other)) = scan(orig, low, start..line_end)
+                    && other != code
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a lower-cased subject is a reply, forward, or quoted subject.
+fn is_reply_or_forward_subject(subj: &str) -> bool {
+    let mut s = subj.trim_start();
+    loop {
+        if s.starts_with('>') {
+            return true;
+        }
+        if let Some((inside, rest)) = s.strip_prefix('[').and_then(|r| r.split_once(']'))
+            .or_else(|| s.strip_prefix('(').and_then(|r| r.split_once(')')))
+        {
+            if is_reply_or_forward_subject(inside) {
+                return true;
+            }
+            s = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    let word_end = s.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(s.len());
+    let word = &s[..word_end];
+    if !matches!(word, "re" | "fwd" | "fw" | "aw" | "sv" | "tr" | "rv") {
+        return false;
+    }
+    let mut rest = &s[word_end..];
+    if let Some((_, after)) = rest.strip_prefix(['[', '(']).and_then(|r| r.split_once([']', ')'])) {
+        rest = after;
+    }
+    rest.trim_start().starts_with([':', '：'])
+}
+
+/// Whether a lower-cased text mentions a currency-off promo or credit ("$20 off", "$25 credit", "$20 on us").
+fn has_currency_offer(low: &str) -> bool {
+    for (at, ch) in low.char_indices() {
+        if !matches!(ch, '$' | '€' | '£') {
+            continue;
+        }
+        let after = &low[at + ch.len_utf8()..];
+        let digits = after.bytes().take_while(|b| b.is_ascii_digit() || matches!(b, b'.' | b',')).count();
+        if digits == 0 {
+            continue;
+        }
+        let tail = after[digits..].trim_start();
+        if ["off", "credit", "on us", "bonus"].iter().any(|w| tail.starts_with(w) && tail[w.len()..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric())) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the mail is about joining a meeting, or fetching something from a locker or a door.
@@ -505,9 +648,9 @@ const AFTER: usize = 80;
 const BEFORE: usize = 40;
 
 /// The subject words that say the mail is about something else: a booking, an order, a ticket.
-const VETO: &[&str] = &["booking", "reservation", "itinerary", "receipt", "invoice", "order", "ticket", "flight", "trip", "stay", "statement"];
+const VETO: &[&str] = &["booking", "reservation", "itinerary", "receipt", "invoice", "order", "ticket", "flight", "trip", "stay", "statement", "delivery", "backup", "recovery", "garage", "gym", "reward", "rewards", "bonus", "newsletter", "digest", "unsubscribe", "webinar"];
 /// The discount words that make what follows a promo, not a sign-in code.
-const PROMO: &[&str] = &["promo", "discount", "coupon", "gift", "referral", "offer", "voucher", "sale", "save", "use"];
+const PROMO: &[&str] = &["promo", "discount", "coupon", "gift", "referral", "reward", "rewards", "bonus", "offer", "voucher", "sale", "save", "use"];
 /// Phrases a sign-in code is written after. Each must keep "code" or "password" in it: the engine's list prefilter (inbox-engine list.rs, CODE_WORDS) reads no other words before it asks for the guard.
 const PHRASES: &[&str] = &[
     "verification code",
@@ -774,7 +917,7 @@ fn bank_before(low: &str, at: usize) -> bool {
 /// where a sign-in code is over in minutes.
 fn place_before(low: &str, at: usize) -> bool {
     let before = low[..at].trim_end();
-    ["pick-up", "pickup", "pick up", "collection", "locker", "parcel", "door", "gate", "entry", "entrance", "building", "key box", "lockbox", "alarm", "redemption", "ticket", "booking", "company", "card", "country", "area", "postal", "zip", "error", "product", "project", "cost", "dress", "qr", "bar", "tax", "vat", "source"].iter().any(|w| before.ends_with(w) && word_at(low, before.len() - w.len(), w.len()))
+    ["pick-up", "pickup", "pick up", "collection", "locker", "parcel", "door", "gate", "entry", "entrance", "building", "garage", "gym", "wifi", "wi-fi", "backup", "recovery", "reward", "rewards", "bonus", "class", "classroom", "guest", "delivery", "key box", "lockbox", "alarm", "redemption", "ticket", "booking", "company", "card", "country", "area", "postal", "zip", "error", "product", "project", "cost", "dress", "qr", "bar", "tax", "vat", "source"].iter().any(|w| before.ends_with(w) && word_at(low, before.len() - w.len(), w.len()))
 }
 
 /// Whether an account's number is given within a few lines of a place in low: a word for one, and
@@ -2787,5 +2930,58 @@ mod tests {
                 link: None,
             }
         );
+    }
+
+    #[test]
+    fn common_sign_in_sentences_and_discounts() {
+        // Explicit sign-in code phrases still match in glance.
+        assert_eq!(code("Your Harbor login code", "Your sign-in code is 482917.").as_deref(), Some("482917"));
+        assert_eq!(code_to_copy("Your Harbor login code", "Your sign-in code is 482917.", None).as_deref(), Some("482917"));
+        // Every negative counter-example in COMMON_SENTENCES must be rejected.
+        for &(subject, text, expected) in inbox_core::login_code::COMMON_SENTENCES {
+            if expected.is_none() {
+                assert_eq!(code(subject, text), None, "code: {subject} / {text}");
+                assert_eq!(code_to_copy(subject, text, None), None, "code_to_copy: {subject} / {text}");
+                assert_eq!(completed(subject, text, text, None), None, "completed: {subject} / {text}");
+                assert_eq!(written_code(subject, text), None, "written_code: {subject} / {text}");
+            }
+        }
+        // Promos, rewards, Wi-Fi, class, garage, building, recovery, phone numbers, permanent IDs,
+        // two-code mails, delivery codes, replies/forwards, quoted lines, and dead/used codes must all be None.
+        for (subject, text) in [
+            ("20% off", "Use code HARBOR20 at checkout."),
+            ("Save today", "Use HARBOR20 at checkout."),
+            ("Enjoy $20 on us", "Use code SPRING25 for $20 off any item."),
+            ("Enjoy $20 on us", "Use code HARBOR25 for $25 credit."),
+            ("Your Harbor rewards code", "Log in and use code BONUS25 to claim $25 credit."),
+            ("Log in to claim your reward", "Log in and use code BONUS25 to claim $25 credit."),
+            ("Welcome to Harbor Wi-Fi", "Use code 482917 to connect to guest internet."),
+            ("Join Biology 101", "Enter code BIO2026 to join the class."),
+            ("Welcome to Pine Ridge", "482917 is your garage code."),
+            ("Your building info", "482917 is your building access code."),
+            ("Your Harbor backup", "482917 is your backup recovery code."),
+            ("Your Harbor backup", "482917 is your backup recovery code. Keep it safe for when you sign in."),
+            ("Need help?", "At 555-0199 is your Harbor code support line."),
+            ("Security alert: New sign-in on Linux", "The verification code 482917 was used on a new device."),
+            ("Your Harbor login code", "Your verification code 482917 was already used."),
+            ("Your Harbor login code", "Your verification code 482917 has expired."),
+            ("Fwd: Sign in to Harbor", "> Use 482 913 to sign in to Harbor."),
+            ("Re: Your Harbor login code", "Your login code is 482917."),
+            ("Fwd: Your Harbor login code", "Your login code is 482917."),
+            ("Your Harbor login code", "> Your login code is 482917."),
+            ("Sign in to Harbor", "Your student ID is 482913. Use 482913 to sign in to Harbor."),
+            ("Sign in to Harbor", "Your member ID is 482913. Use code 482913 to sign in."),
+            ("Sign in to Harbor", "Use 482913 to sign in to Harbor. Or enter 918274."),
+            ("Sign in to Harbor", "Your verification code is 482913.\nCode 2: 918274"),
+            ("Sign in failed", "Status code A: 482917"),
+            ("Sign in failed", "Reason code 2: 482917"),
+            ("Your hotel check-in", "Room code 2: 482917"),
+            ("Confirm your delivery", "Enter 482913 to verify your identity with the driver."),
+        ] {
+            assert_eq!(code(subject, text), None, "code: {subject} / {text}");
+            assert_eq!(code_to_copy(subject, text, None), None, "code_to_copy: {subject} / {text}");
+            assert_eq!(completed(subject, text, text, None), None, "completed: {subject} / {text}");
+            assert_eq!(written_code(subject, text), None, "written_code: {subject} / {text}");
+        }
     }
 }

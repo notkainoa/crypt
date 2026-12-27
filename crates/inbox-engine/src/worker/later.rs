@@ -1604,6 +1604,353 @@ mod wishlist_tests {
         }
     }
 
+    /// Card, Copy button (row and open reader), and notification all agree on common sign-in
+    /// sentences and reject discount codes and permanent IDs.
+    #[test]
+    fn card_copy_and_notification_agree_on_common_sentences() {
+        let tmp = TempProfile::new("code-shared");
+        let now = LocalClock::now().now_ms;
+        let mut store = seed_demo(&tmp.0);
+        register_demo(&mut store);
+        store.arrivals_from("demo", now - 3_600_000).expect("caught up");
+        for (n, &(subject, text, expected)) in inbox_core::login_code::COMMON_SENTENCES.iter().enumerate() {
+            let (conv, entry) = (format!("c_shared{n}"), format!("e_shared{n}"));
+            let preview = inbox_store::text::preview(text, 200);
+            arrive_with(&mut store, &conv, &entry, subject, &preview, Some(text), now - 60_000);
+            let headers = inbox_source::MailHeaders {
+                unsubscribe: None,
+                unsubscribe_post: false,
+                bcc: vec![],
+                delivery_addresses: Default::default(),
+                mid: String::new(),
+                refs: vec![],
+                reply_to: vec![],
+                subject: subject.into(),
+                signals: Default::default(),
+                authenticated: Some("harbor.example".into()),
+            };
+            store.refresh_headers("demo", &entry, &headers).expect("headers");
+            let facts = crate::read::newest_signin(&store, "demo", &conv, subject, &preview, now - 60_000).expect("read");
+            let card = facts.as_ref().and_then(|f| f.code.as_deref());
+            let row_copy = facts.as_ref().and_then(|f| f.code_to_copy.as_deref());
+            let open_copy = crate::read::reader(&store, 1, &Default::default(), Key::new("demo", &conv), None)
+                .expect("read")
+                .messages
+                .remove(0)
+                .code_to_copy;
+            let arrival = crate::read::new_mail(&store, 0, 50)
+                .expect("new mail")
+                .items
+                .into_iter()
+                .find(|a| a.message == entry)
+                .expect("arrival");
+            assert_eq!(card, expected, "card: {subject} / {text}");
+            assert_eq!(row_copy, expected, "row copy: {subject} / {text}");
+            assert_eq!(open_copy.as_deref(), expected, "open copy: {subject} / {text}");
+            assert_eq!(arrival.code_to_copy.as_deref(), expected, "notification copy: {subject} / {text}");
+        }
+    }
+
+    /// Security warnings, replies/forwards inside a thread, unauthenticated forwards, missing
+    /// message subjects, own/impostor mail, device codes, and reward/backup promos must never
+    /// leak a Copy button, arrival code, or unread auto-archive.
+    #[test]
+    fn guards_block_leaks_across_row_reader_arrival_and_auto_archive() {
+        let tmp = TempProfile::new("code-guards");
+        let now = LocalClock::now().now_ms;
+        {
+            let mut store = seed_demo(&tmp.0);
+            register_demo(&mut store);
+            store.arrivals_from("demo", now - 3_600_000).expect("caught up");
+
+            let refresh = |store: &mut Store, entry: &str, subj: &str, auth: Option<&str>| {
+                let headers = inbox_source::MailHeaders {
+                    unsubscribe: None,
+                    unsubscribe_post: false,
+                    bcc: vec![],
+                    delivery_addresses: Default::default(),
+                    mid: String::new(),
+                    refs: vec![],
+                    reply_to: vec![],
+                    subject: subj.into(),
+                    signals: Default::default(),
+                    authenticated: auth.map(str::to_owned),
+                };
+                store.refresh_headers("demo", entry, &headers).expect("headers");
+            };
+
+            // 1. Reply/forward/security-alert inside a thread whose title is "Sign in to Harbor".
+            for (tag, msg_subj) in [
+                ("re", "Re: Sign in to Harbor"),
+                ("fwd", "Fwd: Sign in to Harbor"),
+                ("sec", "Security alert: New sign-in"),
+            ] {
+                let (c, e) = (format!("c_{tag}"), format!("e_{tag}"));
+                let body = "Use 482 913 to sign in to Harbor.";
+                arrive_with(&mut store, &c, &e, "Sign in to Harbor", body, Some(body), now - 60_000);
+                refresh(&mut store, &e, msg_subj, Some("harbor.example"));
+                let facts = crate::read::newest_signin(&store, "demo", &c, "Sign in to Harbor", body, now - 60_000).expect("read");
+                assert_eq!(facts.as_ref().and_then(|f| f.code.as_deref()), None, "{tag} card");
+                assert_eq!(facts.as_ref().and_then(|f| f.code_to_copy.as_deref()), None, "{tag} row");
+                let open = crate::read::reader(&store, 1, &Default::default(), Key::new("demo", &c), None)
+                    .expect("reader")
+                    .messages
+                    .remove(0);
+                assert_eq!(open.code_to_copy, None, "{tag} open");
+                let arr = crate::read::new_mail(&store, 0, 100).expect("arrivals").items.into_iter().find(|a| a.message == e).expect("arrival");
+                assert_eq!(arr.code_to_copy, None, "{tag} arrival");
+            }
+
+            // 2. Security warning email mentioning a used code: no code, security_alert = true.
+            let sec_subj = "Security alert: New sign-in on Linux";
+            let sec_body = "The verification code 482917 was used on a new device.";
+            arrive_with(&mut store, "c_sec_used", "e_sec_used", sec_subj, sec_body, Some(sec_body), now - 60_000);
+            refresh(&mut store, "e_sec_used", sec_subj, Some("harbor.example"));
+            let sec_facts = crate::read::newest_signin(&store, "demo", "c_sec_used", sec_subj, sec_body, now - 60_000)
+                .expect("read")
+                .expect("facts");
+            assert_eq!(sec_facts.code, None);
+            assert_eq!(sec_facts.code_to_copy, None);
+            assert!(sec_facts.security_alert, "security warning must keep security_alert = true");
+            let sec_open = crate::read::reader(&store, 1, &Default::default(), Key::new("demo", "c_sec_used"), None)
+                .expect("reader")
+                .messages
+                .remove(0);
+            assert_eq!(sec_open.code_to_copy, None);
+            let sec_arr = crate::read::new_mail(&store, 0, 100).expect("arrivals").items.into_iter().find(|a| a.message == "e_sec_used").expect("arrival");
+            assert_eq!(sec_arr.code_to_copy, None);
+
+            // 3. Unauthenticated forwarded plain sentence with quote.
+            let fwd_subj = "Fwd: Sign in to Harbor";
+            let fwd_body = "> Use 482 913 to sign in to Harbor.";
+            arrive_with(&mut store, "c_unauth_fwd", "e_unauth_fwd", fwd_subj, fwd_body, Some(fwd_body), now - 60_000);
+            refresh(&mut store, "e_unauth_fwd", fwd_subj, None);
+            let fwd_facts = crate::read::newest_signin(&store, "demo", "c_unauth_fwd", fwd_subj, fwd_body, now - 60_000).expect("read");
+            assert_eq!(fwd_facts.as_ref().and_then(|f| f.code_to_copy.as_deref()), None);
+            let fwd_open = crate::read::reader(&store, 1, &Default::default(), Key::new("demo", "c_unauth_fwd"), None)
+                .expect("reader")
+                .messages
+                .remove(0);
+            assert_eq!(fwd_open.code_to_copy, None);
+            let fwd_arr = crate::read::new_mail(&store, 0, 100).expect("arrivals").items.into_iter().find(|a| a.message == "e_unauth_fwd").expect("arrival");
+            assert_eq!(fwd_arr.code_to_copy, None);
+
+            // 4. Missing message subject (older profile) under a TV device-code thread subject.
+            let tv_subj = "Sign in on your TV";
+            let tv_body = "Use 482913 to sign in to Harbor.";
+            arrive_with(&mut store, "c_tv_missing", "e_tv_missing", tv_subj, tv_body, Some(tv_body), now - 60_000);
+            let tv_facts = crate::read::newest_signin(&store, "demo", "c_tv_missing", tv_subj, tv_body, now - 60_000).expect("read");
+            assert_eq!(tv_facts.as_ref().and_then(|f| f.code.as_deref()), None);
+            assert_eq!(tv_facts.as_ref().and_then(|f| f.code_to_copy.as_deref()), None);
+            let tv_open = crate::read::reader(&store, 1, &Default::default(), Key::new("demo", "c_tv_missing"), None)
+                .expect("reader")
+                .messages
+                .remove(0);
+            assert_eq!(tv_open.code_to_copy, None);
+            let tv_arr = crate::read::new_mail(&store, 0, 100).expect("arrivals").items.into_iter().find(|a| a.message == "e_tv_missing").expect("arrival");
+            assert_eq!(tv_arr.code_to_copy, None);
+
+            // 5. Own sent message (`from_me`) must never get `open_code`.
+            let own_body = "Your sign-in code is 482917.";
+            let mut own_mail = make_entry("demo", "c_from_me", "e_from_me", "Me", "me@demo.test", "other@harbor.example", "Your Harbor login code", own_body, now - 60_000, "Notifications");
+            for ch in &mut own_mail {
+                if let inbox_source::Change::Entry(e) = ch {
+                    e.parts = vec![inbox_source::Part { charset: Some("utf-8".into()), cid: None, key: "1".into(), media_type: "text/plain".into(), filename: None, bytes: own_body.len() as u64, size_estimated: false, downloadable: true }];
+                }
+            }
+            arrive(&mut store, own_mail);
+            store.cache_message_parts("demo", "e_from_me", None, vec![("1".into(), own_body.as_bytes().to_vec(), Some(own_body.into()))], None, false).expect("cache");
+            let own_open = crate::read::reader(&store, 1, &Default::default(), Key::new("demo", "c_from_me"), None)
+                .expect("reader")
+                .messages
+                .remove(0);
+            assert!(own_open.from_me);
+            assert_eq!(own_open.code_to_copy, None);
+
+            // 6. Impostor message must not leak `open_code` even when glance would match.
+            let mut sent = make_entry("demo", "c_known", "e_known", "Me", "me@demo.test", "ana@northwind.example", "Lunch", "Friday?", now - 86_400_000, "People");
+            for ch in &mut sent {
+                if let inbox_source::Change::Entry(e) = ch {
+                    e.to[0].name = "Ana Ruiz".into();
+                }
+            }
+            let imp_body = "Your sign-in code is 482917.";
+            sent.extend(make_entry("demo", "c_imp_open", "e_imp_open", "Ana Ruiz", "ana@quietpost.example", "me@demo.test", "Your Harbor login code", imp_body, now - 60_000, "Notifications"));
+            arrive(&mut store, sent);
+            store.cache_message_parts("demo", "e_imp_open", None, vec![("1".into(), imp_body.as_bytes().to_vec(), Some(imp_body.into()))], None, false).expect("cache");
+            refresh(&mut store, "e_imp_open", "Your Harbor login code", Some("quietpost.example"));
+            let imp_open = crate::read::reader(&store, 1, &Default::default(), Key::new("demo", "c_imp_open"), None)
+                .expect("reader")
+                .messages
+                .remove(0);
+            assert!(imp_open.impostor.is_some());
+            assert_eq!(imp_open.code_to_copy, None);
+
+            // 7. Reward promos and backup recovery codes older than 15 minutes must never auto-archive.
+            for (tag, subj, body) in [
+                ("reward", "Your Harbor rewards code", "Log in and use code BONUS25 to claim $25 credit."),
+                ("backup", "Your Harbor backup", "482917 is your backup recovery code. Keep it safe for when you sign in."),
+                ("promo", "Enjoy $20 on us", "Use code SPRING25 for $20 off any item."),
+            ] {
+                let (c, e) = (format!("c_keep_{tag}"), format!("e_keep_{tag}"));
+                arrive_with(&mut store, &c, &e, subj, body, Some(body), now - 25 * 60_000);
+                refresh(&mut store, &e, subj, Some("harbor.example"));
+                let open = crate::read::reader(&store, 1, &Default::default(), Key::new("demo", &c), None)
+                    .expect("reader")
+                    .messages
+                    .remove(0);
+                assert_eq!(open.code_to_copy, None, "{tag} open");
+            }
+
+            // 8. Unauthenticated non-sign-in emails with generic "code" phrases must never be
+            // marked `code_verified` or announce as sign-ins (so they cannot bypass quiet hours).
+            for (tag, subj, body) in [
+                ("member", "Your Harbor membership", "Your access code is 482917."),
+                ("badge", "Your conference badge", "Your code is 482917."),
+                ("checkin", "Check-in instructions", "Access code: 482917"),
+            ] {
+                let (c, e) = (format!("c_nonsignin_{tag}"), format!("e_nonsignin_{tag}"));
+                arrive_with(&mut store, &c, &e, subj, body, Some(body), now - 60_000);
+                let arr = crate::read::new_mail(&store, 0, 100)
+                    .expect("arrivals")
+                    .items
+                    .into_iter()
+                    .find(|a| a.message == e)
+                    .expect("arrival");
+                assert!(!arr.code_verified, "{tag} arrival must not be code_verified");
+                assert_eq!(
+                    crate::announced::sign_in(&arr, None, now, crate::ai::glance::code),
+                    None,
+                    "{tag} must not announce as sign-in"
+                );
+            }
+        }
+        let mut engine = start_engine(&tmp.0);
+        let _ = ask(&mut engine, Command::SweepExpiredSignin);
+        let query = ViewQuery { route: Route { all: true, ..Route::default() }, ..ViewQuery::new(PresetId::Splits) };
+        let Ok(Answer::View(page)) = ask(&mut engine, Command::View(query)) else { panic!("no list") };
+        let ids: Vec<&str> = page.rows.iter().filter_map(|r| match r { Row::Thread(t) => Some(t.key.id.as_str()), _ => None }).collect();
+        for keep in ["c_keep_reward", "c_keep_backup", "c_keep_promo"] {
+            assert!(ids.contains(&keep), "{keep} must stay in inbox and never auto-archive");
+        }
+    }
+
+    /// Authenticated `popup_code` runs before heuristic `glance` so postal codes cannot shadow
+    /// verified login codes, while unverified heuristic fallbacks stay `code_verified = false`
+    /// and never announce as sign-ins on release notes, expired non-English codes, or speaker pairing.
+    #[test]
+    fn verified_popup_code_precedes_glance_and_unverified_heuristics_do_not_announce() {
+        let tmp = TempProfile::new("code-order-verified");
+        let now = LocalClock::now().now_ms;
+        let mut store = seed_demo(&tmp.0);
+        register_demo(&mut store);
+        store.arrivals_from("demo", now - 3_600_000).expect("caught up");
+
+        let ingest_full = |store: &mut Store,
+                           conv: &str,
+                           entry: &str,
+                           from_name: &str,
+                           from_addr: &str,
+                           auth: &str,
+                           subject: &str,
+                           text: &str,
+                           html: &str| {
+            let preview = inbox_store::text::preview(text, 200);
+            arrive(
+                store,
+                make_html_entry(
+                    "demo",
+                    conv,
+                    entry,
+                    from_name,
+                    from_addr,
+                    "me@demo.test",
+                    subject,
+                    &preview,
+                    html.len().max(7),
+                    now - 60_000,
+                    "Notifications",
+                    true,
+                    false,
+                ),
+            );
+            store
+                .cache_message_parts("demo", entry, None, vec![("1".into(), html.as_bytes().to_vec(), Some(text.into()))], None, false)
+                .expect("cache parts");
+            let headers = inbox_source::MailHeaders {
+                unsubscribe: None,
+                unsubscribe_post: false,
+                bcc: vec![],
+                delivery_addresses: Default::default(),
+                mid: String::new(),
+                refs: vec![],
+                reply_to: vec![],
+                subject: subject.into(),
+                signals: Default::default(),
+                authenticated: Some(auth.into()),
+            };
+            store.refresh_headers("demo", entry, &headers).expect("headers");
+            preview
+        };
+
+        // 1. Authenticated German login code with a Berlin postal code distractor (10117):
+        //    verified popup_code must extract 529408 across arrival, row, and reader.
+        let de_subj = "Ihr Einmalcode für Nordlicht Cloud";
+        let de_text = "Bitte geben Sie folgenden Bestätigungscode ein, um sich bei Nordlicht Cloud anzumelden:\n\n529-408\n\nDer Code ist 10 Minuten gültig.\n\nNordlicht Cloud GmbH, Lindenstraße 24, 10117 Berlin | Kundennummer 774910";
+        let de_html = "<p>Bitte geben Sie folgenden Bestätigungscode ein, um sich bei Nordlicht Cloud anzumelden:</p><p>529-408</p><p>Der Code ist 10 Minuten gültig.</p><p>Nordlicht Cloud GmbH, Lindenstraße 24, 10117 Berlin | Kundennummer 774910</p>";
+        let de_prev = ingest_full(&mut store, "c_de_postal", "e_de_postal", "Nordlicht Cloud", "login@nordlicht.example", "nordlicht.example", de_subj, de_text, de_html);
+        let de_facts = crate::read::newest_signin(&store, "demo", "c_de_postal", de_subj, &de_prev, now - 60_000).expect("row").expect("facts");
+        assert_eq!(de_facts.code.as_deref(), Some("529408"));
+        assert_eq!(de_facts.code_to_copy.as_deref(), Some("529408"), "verified code must precede glance postal code");
+        let de_open = crate::read::reader(&store, 1, &Default::default(), Key::new("demo", "c_de_postal"), None).expect("reader").messages.remove(0);
+        assert_eq!(de_open.code_to_copy.as_deref(), Some("529408"));
+
+        // 2. Release notes mentioning authentication code and TLS13.
+        let rel_subj = "Release notes v4.2";
+        let rel_text = "Improved authentication code reliability on TLS13 connections in 2026.";
+        let rel_html = "<p>Improved authentication code reliability on TLS13 connections in 2026.</p>";
+        let rel_prev = ingest_full(&mut store, "c_release", "e_release", "Harbor", "release@harbor.example", "harbor.example", rel_subj, rel_text, rel_html);
+        let rel_facts = crate::read::newest_signin(&store, "demo", "c_release", rel_subj, &rel_prev, now - 60_000).expect("row");
+        assert_eq!(rel_facts.as_ref().and_then(|f| f.code.as_deref()), None);
+
+        // 3. German expired verification code.
+        let exp_subj = "Ihr Bestätigungscode für Birkenwald Cloud";
+        let exp_text = "Hallo Lukas,\n\nBestätigungscode: 482916\n\nAus Sicherheitsgründen ist dieser Code bereits um 09:15 Uhr abgelaufen und wurde ungültig gemacht.";
+        let exp_html = "<p>Hallo Lukas,</p><p>Bestätigungscode: 482916</p><p>Aus Sicherheitsgründen ist dieser Code bereits um 09:15 Uhr abgelaufen und wurde ungültig gemacht.</p>";
+        let exp_prev = ingest_full(&mut store, "c_de_exp", "e_de_exp", "Birkenwald Cloud", "login@birkenwald.example", "birkenwald.example", exp_subj, exp_text, exp_html);
+        let exp_facts = crate::read::newest_signin(&store, "demo", "c_de_exp", exp_subj, &exp_prev, now - 60_000).expect("row");
+        assert_eq!(exp_facts.as_ref().and_then(|f| f.code.as_deref()), None);
+
+        // 4. German smart-speaker pairing with HTML-only pairing cue.
+        let spk_subj = "Bestätigungscode: 5920481";
+        let spk_text = "Dein Bestätigungscode lautet 5920481. Er läuft in 10 Minuten ab.";
+        let spk_html = "<h3>Lautsprecher koppeln</h3><p>Dein Bestätigungscode lautet 5920481 für deinen Wohnzimmer-Lautsprecher. Er läuft in 10 Minuten ab.</p>";
+        let spk_prev = ingest_full(&mut store, "c_de_spk", "e_de_spk", "Klanghaus", "login@klanghaus.example", "klanghaus.example", spk_subj, spk_text, spk_html);
+        let spk_facts = crate::read::newest_signin(&store, "demo", "c_de_spk", spk_subj, &spk_prev, now - 60_000).expect("row");
+        assert_eq!(spk_facts.as_ref().and_then(|f| f.code.as_deref()), None);
+
+        let arrivals = crate::read::new_mail(&store, 0, 50).expect("arrivals").items;
+        let find = |entry: &str| arrivals.iter().find(|a| a.message == entry).unwrap_or_else(|| panic!("missing arrival {entry}"));
+
+        let de_arr = find("e_de_postal");
+        assert_eq!(de_arr.code_to_copy.as_deref(), Some("529408"));
+        assert!(de_arr.code_verified);
+        assert!(matches!(
+            crate::announced::sign_in(de_arr, None, now, crate::ai::glance::code),
+            Some(crate::announced::SignIn { offer: crate::announced::Offer::Code(ref c), .. }) if c == "529408"
+        ));
+
+        for entry in ["e_release", "e_de_exp", "e_de_spk"] {
+            let arr = find(entry);
+            assert!(!arr.code_verified, "{entry} must not set code_verified");
+            assert_eq!(
+                crate::announced::sign_in(arr, None, now, crate::ai::glance::code),
+                None,
+                "{entry} must not announce as sign-in"
+            );
+        }
+    }
+
     /// Only so many bytes of a text are read, and in a long mail that end can fall inside the number.
     #[test]
     fn a_code_at_the_end_of_what_is_read_is_none() {
