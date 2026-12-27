@@ -175,7 +175,7 @@ fn it_is_plain_who_sorts_the_mail() {
     let key_here = AiConfigView { provider: AiProviderId::Anthropic, key_source: KeySource::Keychain, ..AiConfigView::default() };
     for (config, front, page) in [
         (AiConfigView::default(), "No AI is on.", "No AI is on, so none reads your mail."),
-        (key_here.clone(), "Claude helps when you ask.", "Claude only helps when you ask, and what you ask about is sent to Anthropic."),
+        (key_here.clone(), "Claude helps when you ask.", "Claude only helps when you ask. Then your question goes to Anthropic, with several emails that may answer it."),
         (AiConfigView { auto_triage: true, ..key_here.clone() }, "Claude sorts new mail", "New mail, mail from the last 14 days (30 in the inbox) and older mail you scroll to are sent to Anthropic for sorting."),
         (AiConfigView { provider: AiProviderId::AppleIntelligence, ..AiConfigView::default() }, "Apple Intelligence writes drafts.", concat!("Apple Intelligence only writes drafts when you ask for one, on ", mac!(), " alone. It can't answer questions about your mail yet.")),
         // Turned off with everything still set up.

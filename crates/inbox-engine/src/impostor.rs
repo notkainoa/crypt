@@ -871,13 +871,17 @@ mod tests {
         let got = [
             Got { days: 1, name: "Ben Hart", address: "ben@boats.example", text: "The boat trip costs 40 dollars each.", unsubscribe: false, confirmed: Some("boats.example"), subject: "Hello", body: None },
             Got { days: 0, name: "Ana Ruiz", address: "ana@evil.example", text: "The boat trip and the museum need a wire transfer today.", unsubscribe: false, confirmed: Some("evil.example"), subject: "Hello", body: None },
+            Got { days: 0, name: "Ana Ruiz", address: "ana@evil.example", text: "Please send a wire transfer today.\nAmount due: $512.00", unsubscribe: false, confirmed: Some("evil.example"), subject: "Your sailing bill", body: None },
         ];
         with_mail("question", &[ANA], &got, |st, _| {
-            let ask = |q| crate::knowing::ask(st, q, 1_797_552_000_000).expect("asked");
+            let ask = |q| crate::knowing::ask(st, q, &inbox_api::LocalClock::new(1_797_552_000_000, 0), false).expect("asked");
             let trip = ask("What does the boat trip need?");
             assert_eq!(trip.sources.iter().map(|s| s.message.as_str()).collect::<Vec<_>>(), ["in0"]);
             let museum = ask("What does the museum need?");
             assert!(museum.sources.is_empty() && museum.answer.is_none() && museum.cites.is_empty() && !museum.can_write, "{museum:?}");
+            // Nor is its amount said as a fact.
+            let bill = ask("How much is the sailing bill?");
+            assert!(bill.answer.is_none() && bill.sources.is_empty(), "{bill:?}");
             assert_eq!(st.ask_passages("What does the museum need?", 1_797_552_000_000, 4).expect("search").len(), 1, "it is there");
         });
     }
@@ -891,7 +895,7 @@ mod tests {
             Got { days: 0, name: "Ana Ruiz", address: "ana@evil.example", text: "The harbor lunch needs a wire transfer today.", unsubscribe: false, confirmed: Some("evil.example"), subject: "Hello", body: None },
         ];
         with_mail("friend", &[ANA], &got, |st, _| {
-            let asked = crate::knowing::ask(st, "When is the harbor lunch?", 1_797_552_000_000).expect("asked");
+            let asked = crate::knowing::ask(st, "When is the harbor lunch?", &inbox_api::LocalClock::new(1_797_552_000_000, 0), false).expect("asked");
             assert_eq!(asked.sources.iter().map(|s| s.message.as_str()).collect::<Vec<_>>(), ["in0"]);
             let brief = crate::knowing::morning(st, 0).expect("a brief");
             assert_eq!(brief.overnight.iter().map(|n| n.key.id.as_str()).collect::<Vec<_>>(), ["c-in0"]);

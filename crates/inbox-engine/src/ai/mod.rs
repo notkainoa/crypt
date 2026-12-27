@@ -8,7 +8,7 @@ pub mod asks;
 pub mod chat_engine;
 pub(crate) mod clean;
 pub mod glance;
-mod owed;
+pub(crate) mod owed;
 pub mod heuristic;
 pub mod kind_memory;
 pub mod preextract;

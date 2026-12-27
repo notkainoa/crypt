@@ -398,31 +398,6 @@ pub fn best_passage(text: &str, words: &[String], want: Want, max: usize) -> Opt
     let passage = written(text, spans[i].start, spans[i + n - 1].end);
     Some((cut(&passage, max), top as f32 / 2.0))
 }
-/// The one sentence across passages that best answers a question: more hits, then the shape the
-/// question asks for, then a sentence right after one with a hit, the earlier of any tie. The
-/// sentence comes trimmed, at most 240 characters, cut at a word with "…".
-pub fn answer_sentence(passages: &[&str], words: &[String], want: Want) -> Option<(usize, String)> {
-    let mut pick: Option<(usize, String)> = None;
-    let mut top = 0u32; // twice the score
-    for (p, text) in passages.iter().enumerate() {
-        let spans = sentences(text);
-        let found: Vec<bool> = spans.iter().map(|r| hits(&text[r.clone()], words) > 0).collect();
-        for (i, r) in spans.iter().enumerate() {
-            let near = i > 0 && found[i - 1];
-            if !found[i] && !near {
-                continue;
-            }
-            let s = &text[r.clone()];
-            let halves = 2 * hits(s, words) as u32 + if shape(s, want) { 3 } else { 0 } + if near { 1 } else { 0 };
-            if pick.is_none() || halves > top {
-                top = halves;
-                pick = Some((p, cut(&written(text, r.start, r.end), 240)));
-            }
-        }
-    }
-    pick
-}
-
 /// Every way people ask for something: a question mark, or the words they ask with.
 const ASK_PHRASES: &[&str] = &[
     "can you", "could you", "would you", "will you", "can we", "shall we", "should we", "do you",
@@ -893,11 +868,6 @@ mod tests {
     #[test]
     fn the_best_answers() {
         let text = "Can you pick up the cake on Saturday morning? It's at the bakery on Mill Road, ready from 9. I've paid already, it's under Ellis.";
-        assert_eq!(
-            answer_sentence(&[text], &content_words("where is the cake?"), Want::Where),
-            Some((0, "It's at the bakery on Mill Road, ready from 9.".into()))
-        );
-        assert!(answer_sentence(&[text], &content_words("when is the cake ready?"), Want::When).is_some());
         let passage = best_passage(text, &content_words("who paid for the cake?"), Want::Who, 300);
         assert!(passage.as_ref().is_some_and(|(s, _)| s.contains("cake")));
         assert!(best_passage("Nothing relevant here.", &["cake".into()], Want::Where, 100).is_none());
@@ -942,7 +912,6 @@ mod tests {
             let _ = sentences(text);
             let _ = hits(text, &words);
             let _ = best_passage(text, &words, Want::When, 200);
-            let _ = answer_sentence(&[text], &words, Want::Where);
             let _ = asks(text);
             let _ = last_ask(text);
             let _ = facts(text);

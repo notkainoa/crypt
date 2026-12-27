@@ -270,7 +270,7 @@ fn facts_for_triage(s: &Source<'_>) -> Option<(Glance, bool)> {
         return Some((Glance::Package(package), true));
     }
     if let Some(total) = ld.total {
-        return Some((Glance::Total(total), true));
+        return (total.kind != TotalKind::Invoice || !super::owed::is_cancelled(s.subject, &own_words(s))).then_some((Glance::Total(total), true));
     }
     if let Some(package) = text_package(s, &ld.tracks).filter(told) {
         return Some((Glance::Package(package), false));
@@ -364,7 +364,7 @@ fn facts(s: &Source<'_>) -> Option<Glance> {
         return Some(Glance::Package(package));
     }
     if let Some(total) = ld.total {
-        return Some(Glance::Total(total));
+        return (total.kind != TotalKind::Invoice || !super::owed::is_cancelled(s.subject, &own_words(s))).then_some(Glance::Total(total));
     }
     if let Some(package) = text_package(s, &ld.tracks) {
         return Some(Glance::Package(package));
@@ -1545,7 +1545,7 @@ pub(super) fn money_at(s: &str, low: &str, at: usize) -> Option<(usize, Option<S
 }
 
 /// The order or invoice number: the subject first, then the head.
-fn reference_in(orig: &str, low: &str) -> Option<String> {
+pub(crate) fn reference_in(orig: &str, low: &str) -> Option<String> {
     let mut from = 0;
     while from < low.len() {
         let order = low[from..].find("order").map(|at| from + at);
@@ -1612,7 +1612,7 @@ fn worth(value: f64) -> bool {
 /// A number as a total is written: digits with thousands groups of exactly three and a fraction
 /// of exactly two digits, which must stand clear of any other digit or letter. Returns its end
 /// and its value.
-pub(super) fn number_at(s: &str, at: usize) -> Option<(usize, f64)> {
+pub(crate) fn number_at(s: &str, at: usize) -> Option<(usize, f64)> {
     let b = s.as_bytes();
     if !b.get(at).is_some_and(u8::is_ascii_digit) {
         return None;
@@ -1985,8 +1985,18 @@ fn label(value: &Value) -> Option<String> {
     text(value).or_else(|| value.get("@id").and_then(text)).or_else(|| value.get("name").and_then(text))
 }
 
+/// Whether a schema.org reservation has been cancelled.
+fn reservation_cancelled(map: &Map<String, Value>) -> bool {
+    map.get("reservationStatus")
+        .and_then(label)
+        .is_some_and(|status| status.to_ascii_lowercase().contains("cancel"))
+}
+
 /// A FlightReservation's flight.
 fn flight(map: &Map<String, Value>) -> Option<Flight> {
+    if reservation_cancelled(map) {
+        return None;
+    }
     let reservation = map.get("reservationFor").and_then(Value::as_object)?;
     let airline = reservation.get("airline");
     let iata = airline.and_then(|airline| airline.get("iataCode")).and_then(text)?.trim().to_ascii_uppercase();
@@ -2034,6 +2044,9 @@ fn booking_ref(s: &str) -> Option<String> {
 
 /// An event, a restaurant table or a hotel stay.
 fn booking(map: &Map<String, Value>, kind: BookingKind) -> Option<Booking> {
+    if reservation_cancelled(map) {
+        return None;
+    }
     let reservation = map.get("reservationFor").and_then(Value::as_object);
     let field = |key: &str| reservation.and_then(|reservation| reservation.get(key));
     let name = field("name").and_then(name_value).and_then(|name| clean(&name, 80));
@@ -2146,12 +2159,17 @@ fn order(map: &Map<String, Value>) -> Option<Total> {
     Some(Total { kind: TotalKind::Receipt, amount, due: None, reference: map.get("orderNumber").and_then(text).and_then(|number| reference_number(&number)) })
 }
 
-/// An Invoice: what is due, when, and its number; one already paid is a receipt.
+/// An Invoice: what is due, when, and its number; one already paid is a receipt, and one
+/// cancelled or voided is dropped.
 fn invoice(map: &Map<String, Value>) -> Option<Total> {
+    let status = map.get("paymentStatus").and_then(label).map(|s| s.to_ascii_lowercase());
+    if status.as_deref().is_some_and(|s| s.contains("cancel") || s.contains("void")) {
+        return None;
+    }
     let due = ["paymentDueDate", "paymentDue"].iter().find_map(|key| map.get(*key).and_then(text)).and_then(|time| wall(&time));
     let reference = map.get("confirmationNumber").and_then(text).and_then(|number| reference_number(&number));
     let amount = ["totalPaymentDue", "minimumPaymentDue"].iter().find_map(|key| map.get(*key).and_then(|due| amount(due, None)))?;
-    let paid = map.get("paymentStatus").and_then(label).is_some_and(|status| status.to_ascii_lowercase().contains("paymentcomplete"));
+    let paid = status.as_deref().is_some_and(|s| s.contains("paymentcomplete"));
     Some(Total { kind: if paid { TotalKind::Receipt } else { TotalKind::Invoice }, amount, due, reference })
 }
 
@@ -2576,6 +2594,19 @@ mod tests {
         let s = source("Invoice INV-2041 from Studio North", None, "Amount due: €1.204,00\nDue date: December 5, 2026", None);
         let total = Total { kind: TotalKind::Invoice, amount: "€1.204,00".to_owned(), due: Some(Wall { ms: at(2026, 12, 5, 0, 0), date_only: true }), reference: Some("INV-2041".to_owned()) };
         assert_eq!(read(&s), Some(Glance::Total(total)));
+        // Cancelled or voided invoices produce no total card.
+        assert_eq!(read(&source("Invoice INV-7 cancelled", Some("billing@harbor.example"), "Invoice cancelled, original amount due $84.20", None)), None);
+        assert_eq!(read(&source("Void invoice #8", Some("billing@harbor.example"), "This invoice has been voided. Amount due: $84.20", None)), None);
+        let ld_void = r#"<script type="application/ld+json">{"@context":"https://schema.org","@type":"Invoice","confirmationNumber":"INV-7","paymentStatus":"http://schema.org/PaymentCancelled","totalPaymentDue":{"@type":"PriceSpecification","price":84.20,"priceCurrency":"USD"}}</script>"#;
+        assert_eq!(read(&source("Invoice INV-7", Some("billing@harbor.example"), "", Some(ld_void))), None);
+    }
+
+    #[test]
+    fn cancelled_reservations_are_dropped() {
+        let flight_html = r#"<script type="application/ld+json">{"@context":"http://schema.org","@type":"FlightReservation","reservationNumber":"K7Q2MX","reservationStatus":"http://schema.org/ReservationCancelled","reservationFor":{"@type":"Flight","flightNumber":"214","airline":{"@type":"Airline","name":"Northwind","iataCode":"NW"},"departureAirport":{"@type":"Airport","iataCode":"SFO"},"departureTime":"2026-12-27T09:30:00-08:00","arrivalAirport":{"@type":"Airport","iataCode":"DEN"},"arrivalTime":"2026-12-27T13:05:00-07:00"}}</script>"#;
+        assert_eq!(read(&source("Flight cancelled", Some("reservations@northwind.example"), "", Some(flight_html))), None);
+        let booking_html = r#"<script type="application/ld+json">{"@context":"https://schema.org","@type":"FoodEstablishmentReservation","reservationNumber":"TBL-9","reservationStatus":"https://schema.org/ReservationCancelled","reservationFor":{"@type":"FoodEstablishment","name":"The Pier Room"},"startTime":"2026-12-27T19:00:00-08:00"}</script>"#;
+        assert_eq!(read(&source("Reservation cancelled", Some("desk@pierroom.example"), "", Some(booking_html))), None);
     }
 
     #[test]

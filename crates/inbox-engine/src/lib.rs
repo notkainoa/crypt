@@ -4,6 +4,7 @@ pub mod ai;
 mod api;
 pub mod hooks;
 mod knowing;
+mod known;
 mod list;
 mod log;
 pub mod mesh;

@@ -532,7 +532,7 @@ pub(super) fn run(
                         crate::break_on_purpose("question", &text);
                         Answer::SearchPage(list::search_page(st, &mut snaps, &mut people, &text, &scope, limit, after.as_deref(), LocalClock::now(), rev)?)
                     }
-                    Command::Know(k) => Answer::Know(crate::knowing::read(st, k)?),
+                    Command::Know(k) => Answer::Know(crate::knowing::read(st, k, meta.path.load(std::sync::atomic::Ordering::Relaxed) == path_code(NetworkPath::Offline))?),
                     // Aplos: the unified sidebar's live search (mail search plus the triage index).
                     Command::AiUnifiedSearch { query, limit } => {
                         let mut people = meta.people.lock().unwrap_or_else(|p| p.into_inner());

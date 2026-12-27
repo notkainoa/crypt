@@ -13,7 +13,7 @@ pub use inbox_core::{promise, tender, time::days_from_civil};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Know {
     /// A question about the person's mail, answered from the mail alone (the read pool): the
-    /// passages found and the sentence that answers best. Answers `KnowAnswer::Asked`.
+    /// passages found and what Aplos has recognised in them. Answers `KnowAnswer::Asked`.
     Ask { question: String },
     /// That answer written by the model of the OpenCode server this one is connected to, from its
     /// question and passages alone (nothing else is read): answers it back with `answer`,
@@ -110,13 +110,20 @@ pub struct Asked {
     /// The conversations the answer is drawn from, best first (at most four), each with the
     /// passage of its message that was read.
     pub sources: Vec<Source>,
-    /// One or two sentences that answer it: the model's (`written`) or the mail's own best
-    /// sentence. None when nothing found answers it.
+    /// What answers it: the model's sentences (`written`), or what Aplos has recognised in the mail
+    /// (`known`), one line for each email it's from. None when there's neither: then the sources may
+    /// have it, newest first.
     pub answer: Option<String>,
     /// The sources the answer draws on, as indexes into `sources`, in the order it names them.
     pub cites: Vec<usize>,
-    /// Written by the model, rather than a sentence of the mail.
+    /// Written by the model.
     pub written: bool,
+    /// Said by Aplos as a fact, in its own words. (Neither: an older service's, a sentence of the mail.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub known: bool,
+    /// With no answer: why no AI read the sources, to say under them. None where one could be asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_ai: Option<String>,
     /// A model could write it (OpenCode is connected here): ask again with `write`.
     pub can_write: bool,
 }

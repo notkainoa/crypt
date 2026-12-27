@@ -414,7 +414,8 @@ fn who_sorts(c: &Ctx) -> (String, String) {
         (true, _) => (format!("{name} sorts your mail."), format!("{} What you move yourself stays where you put it.", sorting_sends(c.mail))),
         _ if !p.answers_questions() => (here, format!("{name} only writes drafts when you ask for one, on {on} alone. It can't answer questions about your mail yet.")),
         (false, None) => (here, format!("{name} only helps when you ask, on {on} alone.")),
-        (false, Some(who)) => (here, format!("{name} only helps when you ask, and what you ask about is sent to {who}.")),
+        // (More of them than the one that has the answer: which one that is, only the AI can tell.)
+        (false, Some(who)) => (here, format!("{name} only helps when you ask. Then your question goes to {who}, with several emails that may answer it.")),
     }
 }
 

@@ -1,22 +1,21 @@
 //! Knowing the mail, the engine's part: a question answered from the store (the read pool's and
 //! the worker's), and what of it goes to a model when the person connected OpenCode.
-use crate::list;
+use crate::{known, list};
 use inbox_api::know::{Asked, Know, KnowAnswer, Morning, Named, Source};
 use inbox_api::{Fault, Key, LocalClock};
 use inbox_store::Store;
-use inbox_api::know::text as know_text;
 
 /// Conversations an answer is drawn from, at most.
 const SOURCES: usize = 4;
 /// The longest question asked, in bytes.
-const QUESTION: usize = 1024;
+pub(crate) const QUESTION: usize = 1024;
 /// The longest written answer kept, in characters: a longer one isn't the answer asked for.
 const WRITTEN: usize = 600;
 
-/// A read-only request, from the read pool.
-pub(crate) fn read(st: &Store, k: Know) -> Result<KnowAnswer, Fault> {
+/// A read-only request, from the read pool. `offline`: there is no network now.
+pub(crate) fn read(st: &Store, k: Know, offline: bool) -> Result<KnowAnswer, Fault> {
     match k {
-        Know::Ask { question } => Ok(KnowAnswer::Asked(ask(st, &question, inbox_core::time::now_ms())?)),
+        Know::Ask { question } => Ok(KnowAnswer::Asked(ask(st, &question, &LocalClock::now(), offline)?)),
         // The worker's (a model writes it); a read gives the answer back as it came.
         Know::Write { mut asked } => {
             asked.can_write = false;
@@ -64,44 +63,86 @@ fn promise(p: inbox_store::promises::Standing) -> inbox_api::know::Promise {
     }
 }
 
-/// A question answered from the mail alone: the conversations whose messages hold most of its
-/// words, and the one sentence of them that answers best. None that carries a warning: its words would be said in the app's voice, and an AI asked to write them out. A
-/// search still finds it, with its warning.
-pub(crate) fn ask(st: &Store, question: &str, now_ms: i64) -> Result<Asked, Fault> {
+/// A question answered from the mail alone: the conversations whose messages hold most of its words, and
+/// what Aplos has recognised in them (`known`). With nothing recognised there is no answer, and the emails
+/// that may have it come newest first. None that carries a warning: its words would be said in the app's
+/// voice, and an AI asked to write them out. A search still finds it, with its warning.
+pub(crate) fn ask(st: &Store, question: &str, clock: &LocalClock, offline: bool) -> Result<Asked, Fault> {
+    // Only where a model was picked for it: without one nothing is written, and nothing to wait for.
+    let writes = !offline && st.opencode().is_ok_and(|l| l.on) && st.ai_config().is_ok_and(|c| crate::worker::opencode::writer(&c).is_some());
+    let (mut sources, facts) = found(st, question, clock, writes, |_, _| true)?;
+    if facts.is_empty() {
+        sources.sort_by_key(|s| std::cmp::Reverse(s.date_ms));
+    }
+    let (cites, lines): (Vec<usize>, Vec<String>) = facts.into_iter().unzip();
+    let answer = match lines.as_slice() {
+        [] => None,
+        [one] => Some(format!("{one}.")),
+        more => Some(more.join("\n")),
+    };
+    let can_write = !sources.is_empty() && writes;
+    let no_ai = if answer.is_some() || sources.is_empty() || can_write { None } else { known::nobody(st, offline, clock.now_ms).map(|why| known::no_ai(why).to_owned()) };
+    Ok(Asked { question: question.trim().to_owned(), sources, known: answer.is_some(), answer, cites, written: false, can_write, no_ai })
+}
+
+/// The facts that answer a question, each with the place of its email, among the conversations that `may` be
+/// (account, id). With none, or `more` for a model to read, also those that the question's words find.
+pub(crate) fn found(st: &Store, question: &str, clock: &LocalClock, more: bool, may: impl Fn(&str, &str) -> bool) -> Result<(Vec<Source>, Vec<(usize, String)>), Fault> {
     let q = question.trim();
     if q.is_empty() || q.len() > QUESTION {
         return Err(Fault::Invalid);
     }
-    let mut owners = std::collections::HashMap::new();
-    // (Where that can't be read, the mail answers nothing either.)
-    let warned = |p: &inbox_store::know::Passage| {
-        let read = || warns(st, &mut owners, &p.account, &p.entry, &p.author, p.endpoint.as_deref(), &p.text) || has_warning(st, &p.account, &p.conversation);
-        inbox_core::caught::once(|| ("answer", &p.account, &p.entry, &p.text), read).unwrap_or(true)
-    };
-    let (found, _) = st.ask_passages_but(q, now_ms, SOURCES, warned)?;
-    let keys: Vec<Key> = found.iter().map(|p| Key::new(p.account.clone(), p.conversation.clone())).collect();
+    let (mut sources, mut facts) = (vec![], vec![]);
+    // Among more emails than are shown: a bill is no worse for a letter that has more of the words.
+    if let Some(words) = known::looks_for(q, clock) {
+        let (passages, _) = st.ask_passages_but(&words, clock.now_ms, known::LOOKED_AT, known::LOOKED_AT, |p| !may(&p.account, &p.conversation))?;
+        let known = known::facts(st, q, passages.iter().map(|p| Key::new(p.account.clone(), p.conversation.clone())).collect(), clock, |k| unwarned(st, k));
+        (sources, facts) = told(st, known, |k| passages.iter().find(|p| p.account == k.account && p.conversation == k.id).map(|p| p.text.clone()).unwrap_or_default())?;
+    }
+    if facts.is_empty() || more {
+        let mut owners = Owners::new();
+        // (Where that can't be read, the mail answers nothing either.)
+        let leave_out = |p: &inbox_store::know::Passage| {
+            let read = || warns(st, &mut owners, &p.account, &p.entry, &p.author, p.endpoint.as_deref(), &p.text) || has_warning(st, &p.account, &p.conversation);
+            !may(&p.account, &p.conversation) || inbox_core::caught::once(|| ("answer", &p.account, &p.entry, &p.text), read).unwrap_or(true)
+        };
+        let (passages, _) = st.ask_passages_but(q, clock.now_ms, SOURCES, 0, leave_out)?;
+        let keys: Vec<Key> = passages.iter().map(|p| Key::new(p.account.clone(), p.conversation.clone())).collect();
+        let rows = list::summaries(st, "@live", &keys)?;
+        for p in passages {
+            if let Some(row) = rows.iter().find(|r| r.key.account == p.account && r.key.id == p.conversation)
+                && sources.len() < SOURCES
+                && !sources.iter().any(|had: &Source| had.row.key == row.key)
+            {
+                sources.push(Source { row: row.clone(), message: p.entry, from: inbox_store::text::best_name(&p.author, p.endpoint.as_deref()), date_ms: p.date_ms, passage: p.text });
+            }
+        }
+    }
+    Ok((sources, facts))
+}
+
+/// Whether nothing warns about a conversation. One that can't be read says nothing in the app's voice.
+fn unwarned(st: &Store, key: &Key) -> bool {
+    inbox_core::caught::once(|| ("known", &key.account, &key.id, crate::read::seen_newest(st, &key.account, &key.id)), || !has_warning(st, &key.account, &key.id)).unwrap_or(false)
+}
+
+/// The facts with their emails as sources, in the same order. `passage`: what was read of one.
+fn told(st: &Store, known: Vec<known::Known>, passage: impl Fn(&Key) -> String) -> Result<(Vec<Source>, Vec<(usize, String)>), Fault> {
+    let keys: Vec<Key> = known.iter().map(|f| f.key.clone()).collect();
     let rows = list::summaries(st, "@live", &keys)?;
-    let sources: Vec<Source> = found
-        .into_iter()
-        .filter_map(|p| {
-            let row = rows.iter().find(|r| r.key.account == p.account && r.key.id == p.conversation)?.clone();
-            Some(Source { row, message: p.entry, from: inbox_store::text::best_name(&p.author, p.endpoint.as_deref()), date_ms: p.date_ms, passage: p.text })
-        })
-        .collect();
-    let words = know_text::content_words(q);
-    let texts: Vec<&str> = sources.iter().map(|s| s.passage.as_str()).collect();
-    // The best source's own sentence first; another's only when it has none.
-    let want = know_text::want(q);
-    // (A sentence that can't be found leaves the sources, which are shown all the same.)
-    let sentence = |texts: &[&str]| inbox_core::caught::caught(|| know_text::answer_sentence(texts, &words, want)).flatten();
-    let best = sentence(&texts[..texts.len().min(1)]).or_else(|| sentence(&texts));
-    let (answer, cites) = match best {
-        Some((i, s)) => (Some(s), vec![i]),
-        None => (None, vec![]),
-    };
-    // Only where a model was picked for it: without one nothing is written, and nothing to wait for.
-    let can_write = !sources.is_empty() && st.opencode().is_ok_and(|l| l.on) && st.ai_config().is_ok_and(|c| crate::worker::opencode::writer(&c).is_some());
-    Ok(Asked { question: q.to_owned(), sources, answer, cites, written: false, can_write })
+    let (mut sources, mut facts) = (vec![], vec![]);
+    for f in known {
+        if let Some(row) = rows.iter().find(|r| r.key == f.key) {
+            facts.push((sources.len(), f.said));
+            sources.push(Source { row: row.clone(), message: f.message, from: f.from, date_ms: f.date_ms, passage: passage(&f.key) });
+        }
+    }
+    Ok((sources, facts))
+}
+
+/// The facts of the one conversation a question is asked beside.
+pub(crate) fn found_in(st: &Store, question: &str, key: &Key, clock: &LocalClock) -> Result<(Vec<Source>, Vec<(usize, String)>), Fault> {
+    told(st, known::facts(st, question, vec![key.clone()], clock, |k| unwarned(st, k)), |_| String::new())
 }
 
 /// What goes to the model for a written answer: the question, today's date, and each source's
