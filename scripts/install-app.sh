@@ -64,7 +64,7 @@ swap_in() {
         die 'The new build could not be put in place; the old one is back.'
     fi
     if [ -d "$aside" ]; then rm -rf "$previous"; mv "$aside" "$previous"; fi
-    if [ "$was_open" = yes ]; then open -g "$app"; echo "$name is open again."; else echo "Open it with: open -a \"$name\""; fi
+    if [ "$was_open" = yes ]; then open -g "$app"; echo "$name is open again."; else echo "Open it with: open \"$app\""; fi
 }
 
 stage=$(mktemp -d "/Applications/.aplos-install.XXXXXX")
