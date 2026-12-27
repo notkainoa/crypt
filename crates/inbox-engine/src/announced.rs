@@ -46,7 +46,8 @@ pub fn sign_in(arrival: &Arrival, row: Option<&Listed<'_>>, now_ms: i64, code: i
     if signin::is_security_warning(subject, preview) || row.is_some_and(|r| signin::is_security_warning(r.subject, r.preview)) {
         return None;
     }
-    if !signin::intent(subject, preview) || signin::asks_for_device_code(subject, preview) {
+    let verified_arrival = arrival.code_verified && arrival.code_to_copy.is_some();
+    if (!verified_arrival && !signin::intent(subject, preview)) || signin::asks_for_device_code(subject, preview) {
         return None;
     }
     let date_ms = row.map_or(arrival.date_ms, |r| r.date_ms);
@@ -64,7 +65,14 @@ pub fn sign_in(arrival: &Arrival, row: Option<&Listed<'_>>, now_ms: i64, code: i
         }
         facts.and_then(|f| f.link.clone()).or_else(|| signin::link(None, preview, arrival.address.as_deref()))
     };
-    let offer = code(subject, preview).map(Offer::Code).or_else(|| link().filter(|url| signin::is_safe_url(url)).map(Offer::Link))?;
+    let offer = arrival
+        .code_to_copy
+        .as_ref()
+        .filter(|_| arrival.code_verified)
+        .cloned()
+        .or_else(|| code(subject, preview))
+        .map(Offer::Code)
+        .or_else(|| link().filter(|url| signin::is_safe_url(url)).map(Offer::Link))?;
     Some(SignIn { offer, ends: signin::ends(date_ms, expires) })
 }
 
@@ -76,7 +84,7 @@ mod tests {
     const NOW: i64 = 1_798_140_000_000;
 
     fn mail(subject: &str, preview: &str) -> Arrival {
-        Arrival { seq: 1, key: Key::new("a", "t1"), message: "m1".into(), from: "Harbor".into(), address: Some("login@harbor.example".into()), subject: subject.into(), preview: preview.into(), arrived_ms: NOW, date_ms: NOW, watched: false, code_to_copy: None, security_alert: false, body_incomplete: false, held_back: false }
+        Arrival { seq: 1, key: Key::new("a", "t1"), message: "m1".into(), from: "Harbor".into(), address: Some("login@harbor.example".into()), subject: subject.into(), preview: preview.into(), arrived_ms: NOW, date_ms: NOW, watched: false, code_to_copy: None, code_verified: false, security_alert: false, body_incomplete: false, held_back: false }
     }
     fn listed<'a>(a: &'a Arrival, facts: Option<&'a SignInFacts>) -> Listed<'a> {
         Listed { impostor: false, subject: &a.subject, preview: &a.preview, date_ms: a.date_ms, facts }

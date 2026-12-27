@@ -192,7 +192,8 @@ fn impostor_of(st: &Store, c: &Card, now_ms: i64, owners: &Owners) -> Result<Opt
     Ok(crate::read::newest_impostor(st, &c.account, &c.id, &own)?.filter(|i| code || i.warns()))
 }
 fn could_show_a_code(subject: &str, preview: &str, date_ms: i64, now_ms: i64) -> bool {
-    CODE_FRESH.contains(&now_ms.saturating_sub(date_ms)) && (says_code(subject) || says_code(preview))
+    CODE_FRESH.contains(&now_ms.saturating_sub(date_ms))
+        && (says_code(subject) || says_code(preview) || inbox_core::signin::intent(subject, preview) || inbox_core::login_code::may_hold(subject, preview))
 }
 /// `impostor_of` for one message that just came, whatever its conversation's newest is: whether nothing of a
 /// sign-in in it may be offered.
@@ -206,11 +207,12 @@ const SIGNIN_FRESH: Range<i64> = -inbox_core::signin::AHEAD_MS..inbox_core::sign
 /// Whether a message is read for a code or a sign-in: it just came, and its subject or preview speaks of
 /// one. The row and the notification ask the same.
 pub(crate) fn may_hold_a_code(subject: &str, preview: &str, date_ms: i64, now_ms: i64) -> bool {
-    SIGNIN_FRESH.contains(&(now_ms - date_ms)) && (says_code(subject) || says_code(preview) || inbox_core::signin::intent(subject, preview))
+    SIGNIN_FRESH.contains(&(now_ms - date_ms))
+        && (says_code(subject) || says_code(preview) || inbox_core::signin::intent(subject, preview) || inbox_core::login_code::may_hold(subject, preview))
 }
 /// Whether a row is read for a sign-in at all: for its own code and link, or for a card's code.
 fn may_sign_in(c: &Card, now_ms: i64) -> bool {
-    may_hold_a_code(&c.subject, &c.preview, c.date, now_ms) || SIGNIN_FRESH.contains(&(now_ms - c.date)) && inbox_core::login_code::may_hold(&c.subject, &c.preview)
+    may_hold_a_code(&c.subject, &c.preview, c.date, now_ms)
 }
 /// What a row's newest message holds of a sign-in beyond the row's own words (its link, when it
 /// stops working, its codes): read only while it's fresh and its subject or preview says sign in or

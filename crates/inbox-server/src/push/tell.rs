@@ -245,7 +245,7 @@ mod tests {
         Apple { token: "0a".repeat(32), topic: "a.b.c".into(), sandbox: true, key, show: Show::Words, badge: false, shown: vec![], held: vec![], owed: false, summed: 0, summed_at: 0, gone: vec![], trouble: None }
     }
     fn mail(seq: i64, conversation: &str, age: i64) -> Come {
-        let arrival = Arrival { seq, key: Key::new("a", conversation), message: format!("m{seq}"), from: "Ben".into(), address: None, subject: String::new(), preview: String::new(), arrived_ms: NOW - age, date_ms: NOW - age, watched: false, code_to_copy: None, security_alert: false, body_incomplete: false, held_back: false };
+        let arrival = Arrival { seq, key: Key::new("a", conversation), message: format!("m{seq}"), from: "Ben".into(), address: None, subject: String::new(), preview: String::new(), arrived_ms: NOW - age, date_ms: NOW - age, watched: false, code_to_copy: None, code_verified: false, security_alert: false, body_incomplete: false, held_back: false };
         Come { arrival, signin: None, late: false, outside: false }
     }
     fn code(seq: i64, age: i64, ends: i64) -> Come {

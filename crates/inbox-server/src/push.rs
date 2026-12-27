@@ -473,11 +473,17 @@ fn signin(a: &Arrival, row: &Summary, now_ms: i64) -> Option<tell::SignIn> {
     let link = matches!(found.offer, Offer::Link(_));
     // Only one that was read from all of this mail is shown: what its start has (`found`) can be
     // half of one, and a row older than this arrival still holds the previous message's code.
-    let code = a
-        .code_to_copy
-        .clone()
-        .or_else(|| (row.facts.date >= a.date_ms).then(|| row.signin.as_ref()?.code.clone()).flatten())
-        .filter(|_| !link);
+    // Prefer a verified login code (`a.code_verified` or `row.signin.code`) over any unverified
+    // heuristic `a.code_to_copy`.
+    let row_code = (row.facts.date >= a.date_ms)
+        .then(|| row.signin.as_ref()?.code.clone())
+        .flatten();
+    let code = if a.code_verified {
+        a.code_to_copy.clone().or(row_code)
+    } else {
+        row_code.or_else(|| a.code_to_copy.clone())
+    }
+    .filter(|_| !link);
     Some(tell::SignIn { link, code, ends: found.ends })
 }
 
@@ -1983,7 +1989,7 @@ mod tests {
     }
 
     fn came(seq: i64) -> Arrival {
-        Arrival { seq, key: Key::new("a", format!("t{seq}")), message: format!("m{seq}"), from: "Ben".into(), address: None, subject: String::new(), preview: String::new(), arrived_ms: 0, date_ms: 0, watched: false, code_to_copy: None, security_alert: false, body_incomplete: false, held_back: false }
+        Arrival { seq, key: Key::new("a", format!("t{seq}")), message: format!("m{seq}"), from: "Ben".into(), address: None, subject: String::new(), preview: String::new(), arrived_ms: 0, date_ms: 0, watched: false, code_to_copy: None, code_verified: false, security_alert: false, body_incomplete: false, held_back: false }
     }
     /// The row of `came(1)`: unread, sorted for good, and not in Needs you.
     fn row() -> Summary {
@@ -2080,6 +2086,33 @@ mod tests {
         assert_eq!(said(&a, &Summary { impostor: Some(inbox_api::Impostor::Name { usual: "ana@work.example".into(), asks: None }), ..listed(&a) }, NOW), None);
         // Somebody who wants no codes, and a browser's phone, hears of none.
         assert_eq!(place(&phone("a", ""), &a, Some(&listed(&a)), NOW), Place::Elsewhere);
+
+        // Unverified heuristic codes on non-sign-in / non-English mail never announce on iPhone,
+        // while a verified arrival code announces with its exact verified code.
+        for (subject, preview, unverified_code) in [
+            ("Release notes v4.2", "Improved authentication code reliability on TLS13 connections in 2026.", "TLS13"),
+            ("Ihr Bestätigungscode für Birkenwald Cloud", "Bestätigungscode: 482916. Dieser Code ist bereits abgelaufen und wurde ungültig gemacht.", "482916"),
+            ("Bestätigungscode: 5920481", "Dein Bestätigungscode lautet 5920481. Er läuft in 10 Minuten ab.", "5920481"),
+        ] {
+            let bad = mail(subject, preview, Some(unverified_code));
+            assert_eq!(signin(&bad, &listed(&bad), NOW), None, "{subject}");
+            assert_eq!(place(&codes, &bad, Some(&listed(&bad)), NOW), Place::Elsewhere, "{subject}");
+        }
+        let verified_de = Arrival {
+            code_verified: true,
+            ..mail(
+                "Ihr Einmalcode für Nordlicht Cloud",
+                "Bitte geben Sie folgenden Bestätigungscode ein, um sich bei Nordlicht Cloud anzumelden: 529-408. 10117 Berlin",
+                Some("529408"),
+            )
+        };
+        assert_eq!(said(&verified_de, &listed(&verified_de), NOW), Some(Some("529408".into())));
+        assert_eq!(place(&codes, &verified_de, Some(&listed(&verified_de)), NOW), Place::Wanted);
+        // Even if an unverified heuristic code is present alongside a verified row code, the verified code wins.
+        let unverified_distractor = mail("Ihr Einmalcode für Nordlicht Cloud", "Bestätigungscode: 529-408. 10117 Berlin", Some("10117"));
+        let mut with_verified_row = listed(&unverified_distractor);
+        with_verified_row.signin = Some(inbox_api::SignInFacts { code: Some("529408".into()), ..Default::default() });
+        assert_eq!(said(&unverified_distractor, &with_verified_row, NOW), Some(Some("529408".into())));
     }
 
     #[test]
@@ -3203,6 +3236,7 @@ mod tests {
             date_ms: now_ms(),
             watched: false,
             code_to_copy: None,
+            code_verified: false,
             security_alert: false,
             body_incomplete: false,
             held_back: false,
@@ -3230,6 +3264,7 @@ mod tests {
             date_ms: now_ms(),
             watched: true,
             code_to_copy: None,
+            code_verified: false,
             security_alert: false,
             body_incomplete: false,
             held_back: false,
@@ -3247,6 +3282,7 @@ mod tests {
             date_ms: link_date,
             watched: false,
             code_to_copy: None,
+            code_verified: false,
             security_alert: false,
             body_incomplete: false,
             held_back: false,

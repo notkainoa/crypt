@@ -720,7 +720,7 @@ mod tests {
 
     #[test]
     fn it_says_as_much_as_the_person_chose_and_less_of_painful_mail() {
-        let arrival = Arrival { seq: 1, key: Key::new("a", "t"), message: "m".into(), from: "Dr. Imani Osei".into(), address: None, subject: "Your biopsy".into(), preview: "The result is".into(), arrived_ms: 1, date_ms: 1, watched: false, code_to_copy: None, security_alert: false, body_incomplete: false, held_back: false };
+        let arrival = Arrival { seq: 1, key: Key::new("a", "t"), message: "m".into(), from: "Dr. Imani Osei".into(), address: None, subject: "Your biopsy".into(), preview: "The result is".into(), arrived_ms: 1, date_ms: 1, watched: false, code_to_copy: None, code_verified: false, security_alert: false, body_incomplete: false, held_back: false };
         let mut apple: Apple = serde_json::from_value(serde_json::json!({ "token": "", "topic": "", "sandbox": true, "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8", "badge": false })).unwrap();
         // A phone that never said shows nothing.
         assert_eq!(apple.show, Show::Nothing);
@@ -796,6 +796,7 @@ mod tests {
             date_ms: NOW,
             watched: false,
             code_to_copy: code_to_copy.map(Into::into),
+            code_verified: false,
             security_alert: false,
             body_incomplete: false,
             held_back: false,
@@ -857,7 +858,7 @@ mod tests {
         };
         let mail = Arrival {
             seq: 1, key: Key::new("a", "t"), message: "m".into(), from: "Harbor Clinic".into(), address: Some("post@harbor.example".into()), subject: "Your results are here: sign in".into(), preview: "Sign in: https://harbor.example/s/abc".into(),
-            arrived_ms: NOW, date_ms: NOW, watched: false, code_to_copy: None, security_alert: false, body_incomplete: false, held_back: false,
+            arrived_ms: NOW, date_ms: NOW, watched: false, code_to_copy: None, code_verified: false, security_alert: false, body_incomplete: false, held_back: false,
         };
         let row: Summary = serde_json::from_value(serde_json::json!({
             "key": mail.key, "participants": "Harbor", "people": [], "lead": "Harbor", "mailboxes": [], "fresh": false,
@@ -915,6 +916,7 @@ mod tests {
             date_ms: NOW,
             watched: false,
             code_to_copy: Some("482913".into()),
+            code_verified: false,
             security_alert: false,
             body_incomplete: false,
             held_back: false,
@@ -931,6 +933,7 @@ mod tests {
             date_ms: NOW,
             watched: false,
             code_to_copy: None,
+            code_verified: false,
             security_alert: false,
             body_incomplete: false,
             held_back: false,
@@ -991,6 +994,7 @@ mod tests {
             date_ms: NOW,
             watched: false,
             code_to_copy: None,
+            code_verified: false,
             security_alert: false,
             body_incomplete: false,
             held_back: false,
