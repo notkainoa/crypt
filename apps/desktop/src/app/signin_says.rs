@@ -194,7 +194,7 @@ fn a_renamed_account_is_signed_in_again_by_its_name() {
 #[test]
 fn of_two_accounts_of_one_name_the_one_meant_is_signed_in() {
     let mut ran = Ran::new("one-name");
-    let ids: Vec<String> = {
+    let set_two = |ran: &mut Ran| -> Vec<String> {
         let two = &mut ran.rt.state.mail.directory_mut().accounts[..2];
         for (n, a) in two.iter_mut().enumerate() {
             a.info.kind = "imap".into();
@@ -204,6 +204,7 @@ fn of_two_accounts_of_one_name_the_one_meant_is_signed_in() {
         }
         two.iter().map(|a| a.info.id.clone()).collect()
     };
+    let ids = set_two(&mut ran);
     for (id, server) in ids.iter().zip(["imap.first.example", "imap.second.example"]) {
         ran.rt.update(|s, tx| s.account(Action::SignInAgain(id.clone()), tx));
         let s = &ran.rt.state;
@@ -212,7 +213,11 @@ fn of_two_accounts_of_one_name_the_one_meant_is_signed_in() {
     }
     assert!(ran.rt.state.mail.directory().called("Work").is_none(), "nobody can tell which");
     // Asked for by the name alone: no sheet of Google's, and nothing is signed in.
+    // CloseOverlay settles the engine, which may deliver a fresh demo directory; re-apply the
+    // two same-named accounts before testing ambiguous lookup by name.
     ran.rt.state.step(Event::CloseOverlay);
+    set_two(&mut ran);
+    assert!(ran.rt.state.mail.directory().called("Work").is_none(), "nobody can tell which");
     for ask in [Action::SignInAgain("Work".into()), Action::ChooseClientFor("Work".into())] {
         ran.rt.update(|s, tx| s.account(ask, tx));
         let s = &ran.rt.state;

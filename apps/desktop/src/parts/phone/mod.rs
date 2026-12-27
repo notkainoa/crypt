@@ -169,6 +169,11 @@ fn whole(digits: &str) -> String {
 const MARKS: &str = "This Mac can't connect any more devices. It has disconnected too many.";
 const NO_ROOM: &str = "There's no room for another device in the list your Macs share.";
 
+/// Whether this Mac can still connect another device from the Your iPhone page.
+fn may_connect(problem: Option<Problem>) -> bool {
+    !matches!(problem, Some(Problem::Marks | Problem::NoRoom))
+}
+
 /// A press that came to nothing, and what to do.
 fn problem(p: Problem) -> &'static str {
     match p {
@@ -527,7 +532,10 @@ impl Page<'_> {
             iphone: iphone(self.k, "first", self.first_screen()),
             link: 0,
             small: Small::Iphone,
-            buttons: vec![button::<S>(self.k, "phone-connect", "Connect your iPhone", Kind::Primary, Act::Connect)],
+            buttons: may_connect(self.phone.problem)
+                .then(|| button::<S>(self.k, "phone-connect", "Connect your iPhone", Kind::Primary, Act::Connect))
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -795,7 +803,10 @@ impl Page<'_> {
             None => (
                 list_title(&self.phone.now.phones).to_owned(),
                 self.phone.last().map(|d| format!("{}. {}.", d.called(), last_here(d, self.mail))).unwrap_or_default(),
-                vec![if phones { button::<S>(k, "phone-connect", "Connect another", Kind::Key, Act::Connect) } else { button::<S>(k, "phone-connect", "Connect your iPhone", Kind::Primary, Act::Connect) }],
+                may_connect(self.phone.problem)
+                    .then(|| if phones { button::<S>(k, "phone-connect", "Connect another", Kind::Key, Act::Connect) } else { button::<S>(k, "phone-connect", "Connect your iPhone", Kind::Primary, Act::Connect) })
+                    .into_iter()
+                    .collect(),
             ),
         };
         let gone = sure.is_some() || cut.is_some();
@@ -1035,6 +1046,27 @@ mod tests {
         assert_eq!((phone_or_pad(&here), list_title(&[pro.clone(), here.clone()]), list_title(&[here])), (None, "Your iPhone", "Where your mail is read"), "a program on this Mac is no device");
         for mixed in [vec![pro.clone(), safari.clone()], vec![safari], vec![pro, pad], vec![chrome]] {
             assert_eq!(list_title(&mixed), "Where your mail is read");
+        }
+    }
+
+    #[test]
+    fn connect_button_is_hidden_when_no_more_devices_can_connect() {
+        let k = Kit::neutral(true);
+        let mail = Mail::new(Default::default(), inbox_core::LocalClock::now(), &std::collections::HashMap::new());
+        for (sample, problem, expect_button) in [
+            ("phones", None, true),
+            ("phones", Some(Problem::Full), true),
+            ("phones", Some(Problem::Marks), false),
+            ("phones", Some(Problem::NoRoom), false),
+            ("start", None, true),
+            ("start", Some(Problem::Marks), false),
+            ("start", Some(Problem::NoRoom), false),
+        ] {
+            let mut phone = Phone::sample(sample);
+            phone.problem = problem;
+            let page = Page { k: &k, mail: &mail, phone: &phone, both: true, w: 960.0, h: 720.0 };
+            let scene = if sample == "start" { page.start::<crate::app::App>() } else { page.phones::<crate::app::App>(None) };
+            assert_eq!(!scene.buttons.is_empty(), expect_button, "{sample} / {problem:?}");
         }
     }
 }

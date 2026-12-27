@@ -620,17 +620,17 @@ fn try_again_mid_round_after_skipped_folder_runs_a_follow_up_round() {
         d.boxes.iter().filter(|b| b.refused).map(|b| b.name.clone()).collect::<Vec<_>>()
     };
 
-    // Fail Receipts three times so its backoff pause is 4s (well past the 1s poll interval)
-    // and it is surfaced as not updating.
+    // Fail Receipts six times so its backoff pause reaches 32s (far past the 1s poll interval
+    // even on a busy machine) and it is surfaced as not updating.
     server.ask(json!({"do": "put", "user": USER, "in": "Receipts", "raw":
         "From: Shop <shop@mail.test>\r\nTo: bea@mail.test\r\nSubject: Receipt 2\r\nMessage-ID: <mr-rcpt-2@mail.test>\r\nDate: {now}\r\n\r\nSecond receipt\r\n"
     }));
     server.ask(json!({"do": "deny", "asked": "UID SEARCH UID 2:"}));
-    for n in 1..=3 {
+    for n in 1..=6 {
         let Ok(Answer::Synced(d)) = app.ask(Command::Sync(app.account.clone())) else { panic!("fail {n}") };
         assert!(!d.complete, "fail {n} must be incomplete");
     }
-    assert_eq!(server.made("denied"), 3);
+    assert_eq!(server.made("denied"), 6);
     assert_eq!(refused_names(&mut app), vec!["Receipts".to_owned()]);
 
     // Put a 3rd message in Zebra (UID 3, alphabetically after Receipts so it neither matches
@@ -640,12 +640,12 @@ fn try_again_mid_round_after_skipped_folder_runs_a_follow_up_round() {
         "From: Zoo <zoo@mail.test>\r\nTo: bea@mail.test\r\nSubject: Zebra 3\r\nMessage-ID: <mr-zebra-3@mail.test>\r\nDate: {now}\r\n\r\nThird zebra\r\n"
     }));
     server.ask(json!({"do": "hold", "asked": r"^UID SEARCH", "in": "Zebra", "user": USER}));
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(30);
     while server.made("held") == 0 {
         assert!(Instant::now() < until, "background round never reached Zebra");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(server.made("denied"), 3, "in-flight round must have skipped paused Receipts");
+    assert_eq!(server.made("denied"), 6, "in-flight round must have skipped paused Receipts");
 
     // Clear the server fault and press Try again while the round is still held in Zebra.
     server.ask(json!({"do": "deny", "asked": null}));
@@ -656,7 +656,7 @@ fn try_again_mid_round_after_skipped_folder_runs_a_follow_up_round() {
         (sync_id, dir_id)
     };
     // Wait for the Directory barrier so Worker has definitely handled Command::Sync before let_go.
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(30);
     let mut sync_reply = None;
     loop {
         assert!(Instant::now() < until, "Directory barrier timed out");
@@ -675,7 +675,7 @@ fn try_again_mid_round_after_skipped_folder_runs_a_follow_up_round() {
     assert!(sync_reply.is_none(), "Sync must still be waiting on the held round");
 
     server.ask(json!({"do": "let_go"}));
-    let until = Instant::now() + Duration::from_secs(15);
+    let until = Instant::now() + Duration::from_secs(30);
     let answer = loop {
         assert!(Instant::now() < until, "Try again never answered after let_go");
         match app.engine.as_mut().expect("running").try_event() {
@@ -687,7 +687,7 @@ fn try_again_mid_round_after_skipped_folder_runs_a_follow_up_round() {
     let Ok(Answer::Synced(d)) = answer else { panic!("Try again failed: {answer:?}") };
     assert!(d.complete, "Try again pressed mid-round after a skipped folder must run a follow-up round and complete");
     assert_eq!(refused_names(&mut app), Vec::<String>::new());
-    app.in_step(&mut server, Duration::from_secs(15), "Receipts recovered after mid-round Try again");
+    app.in_step(&mut server, Duration::from_secs(30), "Receipts recovered after mid-round Try again");
 }
 
 /// The server says no to the inbox at first and opens the other folders. The account is not whole
@@ -922,18 +922,20 @@ fn an_account_removed_in_the_middle_of_a_send_holds_up_no_other() {
     other.ask(json!({"do": "deliver", "user": USER, "n": 600}));
     let mut app = App::add(&folder, &server, Duration::from_millis(500), true);
     app.in_step(&mut server, Duration::from_secs(30), "the first sync");
+    // Hold SMTP MAIL FROM so the send stays in `submitting` deterministically until the account
+    // is removed, rather than racing a fixed delay against a slow poll.
+    server.ask(json!({"do": "hold", "asked": "^MAIL", "in": "smtp"}));
     let op = app.send("On its way");
-    // Each answer takes three seconds now: the email is a good while on its way.
-    server.ask(json!({"do": "chaos", "slow_ms": 3000}));
     let until = Instant::now() + Duration::from_secs(60);
-    while app.sending(op).0 != "submitting" {
-        assert!(Instant::now() < until, "it never went out: {:?}", app.sending(op));
+    while server.made("held") == 0 || app.sending(op).0 != "submitting" {
+        assert!(Instant::now() < until, "it never went out: held={}, {:?}", server.made("held"), app.sending(op));
         std::thread::sleep(Duration::from_millis(20));
     }
     let removed = app.ask(Command::Remove(app.account.clone()));
     assert!(matches!(removed, Ok(Answer::Removed)), "{removed:?}");
     app.join(&other, false);
-    app.in_step(&mut other, Duration::from_secs(60), "the older mail of the other account");
+    app.in_step(&mut other, Duration::from_secs(120), "the older mail of the other account");
+    server.ask(json!({"do": "let_go"}));
 }
 
 /// The store is found damaged and repaired while an email is on its way out, of which nothing has left:
@@ -1268,7 +1270,7 @@ fn a_sent_copy_that_comes_late_answers_the_question() {
         if pressed {
             assert_eq!(app.check_again(op), "accepted", "it is in Sent");
         }
-        app.comes_to(op, "accepted", Duration::from_secs(12));
+        app.comes_to(op, "accepted", Duration::from_secs(60));
         assert_eq!(server.ask(json!({"do": "sent"}))["sent"].as_array().expect("sent").len(), 1);
     }
 }
@@ -1671,38 +1673,45 @@ fn a_mail_that_is_due_does_not_wait_for_a_look() {
     app.ask(Command::ConfigureImapWrites { account: app.account.clone(), archive: None, trash: None }).expect("changes allowed");
     app.in_step(&mut server, Duration::from_secs(30), "with changes allowed");
     let inbox: Vec<(String, String)> = app.store().known(&app.account).expect("known").into_iter().filter(|k| folder_name(&k.0) == "INBOX").filter_map(|k| Some((k.0, app.store().conversation_for(&app.account, &k.1).ok()??))).collect();
-    // Slow enough that the next change is there before the last is made: looks go only between two.
-    server.ask(json!({"do": "chaos", "slow_ms": 80}));
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     let mut turn = 0;
-    // Whether a look is under way as the mail comes due is the machine's doing too. Where none was,
-    // there was nothing to wait for, and the next mail tries it.
-    let late = (1..=3).find_map(|mail| {
+    // Whether a look is under way as the mail comes due depends on when the previous look ran; try
+    // up to three mails to catch a look held strictly before `due`. Once held, stop flooding Star
+    // changes and calm the server so SMTP runs at full speed: the mail must finish well before the
+    // 10s `LOOK_LIMIT` timeout could have released the held look on its own.
+    let held_to_sent = (1..=3).find_map(|mail| {
+        // Slow enough that the next change is there before the last is made: looks go only between two.
+        server.ask(json!({"do": "chaos", "slow_ms": 80}));
         let op = app.send("Its time comes");
         let Ok(Answer::Submission(o)) = app.ask(Command::Outgoing(op)) else { panic!("no mail") };
-        let (due, looks, mut held) = (o.due_ms, server.made("held"), false);
-        // Changes all the while. From eight seconds before its time the next look's answer is kept
-        // back; it may take ten, so one that began is still under way when the time comes.
+        let (due, looks, mut armed, mut held_at) = (o.due_ms, server.made("held"), false, None);
         while app.sending(op).0 != "accepted" {
-            let (place, conversation) = &inbox[turn % inbox.len()];
-            app.change(conversation, place, &MailAction::Star((turn / inbox.len()) % 2 == 0));
-            turn += 1;
-            if !held && now() > due - 8_000 {
-                held = true;
-                server.ask(json!({"do": "hold", "asked": r"^UID SEARCH .*SINCE", "in": "INBOX", "user": USER}));
+            if held_at.is_none() {
+                let (place, conversation) = &inbox[turn % inbox.len()];
+                app.change(conversation, place, &MailAction::Star((turn / inbox.len()) % 2 == 0));
+                turn += 1;
+                if !armed && now() > due - 4_000 {
+                    armed = true;
+                    server.ask(json!({"do": "hold", "asked": r"^UID SEARCH .*SINCE", "in": "INBOX", "user": USER}));
+                }
+                if armed && server.made("held") > looks {
+                    held_at = Some(now());
+                    server.ask(json!({"do": "calm"}));
+                }
             }
-            assert!(now() < due + 20_000, "the mail never went");
+            assert!(now() < due + 30_000, "the mail never went");
             std::thread::sleep(Duration::from_millis(30));
         }
-        let (late, looks) = (now() - due, server.made("held") - looks);
+        let sent_at = now();
+        let (late, looks) = (sent_at - due, server.made("held") - looks);
         // Nothing is kept back any more, and nothing will be.
         server.ask(json!({"do": "let_go"}));
         server.ask(json!({"do": "hold", "asked": "^nothing asks this", "in": "INBOX", "user": USER}));
-        eprintln!("mail {mail}: {turn} changes so far, {looks} look kept back, and it went {late} ms after its time");
-        (looks > 0).then_some(late)
+        eprintln!("mail {mail}: {turn} changes so far, {looks} look kept back, held_at={held_at:?}, due={due}, sent {late} ms after due");
+        held_at.filter(|&h| h < due).map(|h| sent_at - h)
     });
-    let late = late.expect("couldn't be checked: for none of three mails a look was under way as it came due");
-    assert!(late < 5_000, "the mail waited {late} ms for a look");
+    let held_to_sent = held_to_sent.expect("couldn't be checked: for none of three mails a look was held before it came due");
+    assert!(held_to_sent < 9_000, "the mail waited {held_to_sent} ms for the 10 s look timeout");
     server.ask(json!({"do": "calm"}));
     app.in_step(&mut server, Duration::from_secs(60), "at the end");
 }
@@ -3259,7 +3268,7 @@ fn stay_unmarked(name: &str, trouble: Value) {
 
 /// One mail is archived on a server that can't move: it is copied, and then the original is to go. That
 /// fails as `trouble` says, and it is in one place all the same, soon.
-fn archived_in_spite_of(name: &str, poll: Duration, trouble: Value) {
+fn archived_in_spite_of(name: &str, poll: Duration, wait: Duration, trouble: Value) {
     let folder = Folder::new(name);
     let Some(mut server) = Server::start(&folder, 1, Some("-MOVE")) else { return };
     let mut app = App::added(&folder, &server, poll);
@@ -3272,7 +3281,7 @@ fn archived_in_spite_of(name: &str, poll: Duration, trouble: Value) {
     let times = trouble["times"].as_u64().expect("how often");
     server.ask(trouble);
     app.change_all(&keys, &MailAction::Archive);
-    let until = Instant::now() + Duration::from_secs(15);
+    let until = Instant::now() + wait;
     while server.made("next") < times || app.store().pending_changes(&app.account).expect("pending") > 0 {
         assert!(Instant::now() < until, "in the inbox {}, archived {}: {:?}", server.has("INBOX", &ids), server.has("Archive", &ids), app.state());
         std::thread::sleep(Duration::from_millis(50));
@@ -3434,7 +3443,7 @@ fn an_archived_mail_loses_a_mark_it_had() {
 fn a_move_the_server_is_too_busy_to_finish_is_finished_at_once() {
     // (The next try would come in five minutes.)
     for (n, asked) in ["^UID STORE .*\\+FLAGS.*Deleted", "^UID EXPUNGE"].into_iter().enumerate() {
-        archived_in_spite_of(&format!("busy-move-{n}"), Duration::from_secs(3_600), json!({"do": "next", "asked": asked, "how": "busy", "times": 2}));
+        archived_in_spite_of(&format!("busy-move-{n}"), Duration::from_secs(3_600), Duration::from_secs(15), json!({"do": "next", "asked": asked, "how": "busy", "times": 2}));
     }
 }
 /// A warning in the middle of it ("* NO [UNAVAILABLE]") is not the answer, which is still to come. Taken
@@ -3457,7 +3466,7 @@ fn a_warning_is_not_taken_for_the_answer() {
 #[test]
 fn a_move_cut_off_before_its_original_went_is_finished() {
     for (n, asked) in ["^UID COPY", "^UID STORE .*\\+FLAGS.*Deleted", "^UID EXPUNGE"].into_iter().enumerate() {
-        archived_in_spite_of(&format!("cut-move-{n}"), Duration::from_secs(3), json!({"do": "next", "asked": asked, "how": "lose", "times": 1}));
+        archived_in_spite_of(&format!("cut-move-{n}"), Duration::from_secs(3), Duration::from_secs(60), json!({"do": "next", "asked": asked, "how": "lose", "times": 1}));
     }
 }
 

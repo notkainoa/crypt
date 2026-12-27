@@ -190,6 +190,17 @@ impl Deck {
         self.cards.iter().chain(&self.waiting).any(|c| c.same(card))
     }
 
+    /// Brings cards from over other apps into this window without discarding cards already shown here.
+    pub fn merge(&mut self, incoming: Deck, now: Instant) {
+        if self.is_empty() && self.waiting.is_empty() {
+            *self = incoming;
+            return;
+        }
+        for card in incoming.cards.into_iter().rev().chain(incoming.waiting) {
+            let _ = self.arrive(card, now);
+        }
+    }
+
     /// A code came. False where it goes on no card: it's there already, or its sender's keep coming.
     pub fn arrive(&mut self, card: Card, now: Instant) -> bool {
         if self.shows(&card) {
@@ -597,5 +608,18 @@ mod tests {
         assert!(d.warned && !d.menu && !d.cards()[0].copied());
         assert!(d.press(Press::Copy(d.newest()), t).is_empty() && !d.cards()[0].copied(), "nor by its key");
         assert!(matches!(d.press(Press::Close, t).as_slice(), [Do::Closed(_)]) && !d.warned);
+    }
+
+    #[test]
+    fn merging_incoming_cards_keeps_existing_window_cards() {
+        let (mut existing, mut incoming, t) = (Deck::default(), Deck::default(), Instant::now());
+        existing.arrive(card("a", "1111"), t);
+        incoming.arrive(card("b", "2222"), t);
+        existing.merge(incoming, t);
+        assert_eq!(names(&existing), ["b", "a"], "both existing and incoming cards stay");
+        let (mut empty, mut one) = (Deck::default(), Deck::default());
+        one.arrive(card("c", "3333"), t);
+        empty.merge(one, t);
+        assert_eq!(names(&empty), ["c"]);
     }
 }

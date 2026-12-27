@@ -344,6 +344,8 @@ mod tests {
             ("notificatons", "notify"),
             ("signture", "signatures"),
             ("claude thinking", "ai-thinking"),
+            ("flag", "shortcuts"),
+            ("flagged", "shortcuts"),
         ] {
             assert_eq!(find(q).ids.first(), Some(&id), "{q}: {:?}", find(q));
         }

@@ -334,6 +334,8 @@ fn no_ai_asks_nobody_until_one_is_chosen_again() {
     app.settled();
     assert_eq!(provider.sorted(), 1);
     app.set(AiConfigPatch { off: Some(true), ..AiConfigPatch::default() });
+    let Answer::TriageRun(catchup) = app.ask(Command::TriageRunInbox { mode: inbox_api::TriageRunMode::CatchUp, scope: None }) else { panic!("no triage run") };
+    assert_eq!(catchup.summary.as_deref(), Some("AI is off"), "catch-up under No AI must say AI is off");
     let again = || Command::TriageRunInbox { mode: inbox_api::TriageRunMode::RetriageAll, scope: None };
     app.ask(again());
     app.settled();

@@ -970,7 +970,12 @@ mod wishlist_tests {
     #[test]
     fn pin_orders_above_today_and_undo_restores() {
         let tmp = TempProfile::new("pin");
-        let now = LocalClock::now().now_ms;
+        let seed_clock = LocalClock::now();
+        let now = seed_clock.now_ms;
+        // Clamp to local midnight so a run in the first minute after midnight still seeds `c_today`
+        // on today's calendar day rather than yesterday.
+        let today_ms = (now - 60_000).max(seed_clock.day_start(now, 0));
+        assert_eq!(inbox_core::list::date_heading(&seed_clock, today_ms), "Today");
         {
             let mut store = seed_demo(&tmp.0);
             register_demo(&mut store);
@@ -995,7 +1000,7 @@ mod wishlist_tests {
                 "me@demo.test",
                 "Today thread",
                 "Latest update",
-                now - 60_000,
+                today_ms,
                 "People",
             ));
             changes.extend(make_entry(
@@ -1034,16 +1039,18 @@ mod wishlist_tests {
             other => panic!("expected Action, got {other:?}"),
         };
 
-        // List page in Splits preset shows "Pinned" heading ABOVE "Today" with no duplicates
+        // List page in Splits preset shows "Pinned" heading ABOVE the date heading with no duplicates
         let mut q = ViewQuery::new(PresetId::Splits);
         q.route = Route {
             tab: Some(inbox_domain::statics::Text::from("important")),
             ..Route::default()
         };
+        let before_view = LocalClock::now();
         let page = match ask(&mut engine, Command::View(q.clone())) {
             Ok(Answer::View(v)) => v,
             other => panic!("expected View, got {other:?}"),
         };
+        let after_view = LocalClock::now();
         assert_eq!(page.count.total, 2);
         let labels: Vec<String> = page
             .rows
@@ -1054,14 +1061,23 @@ mod wishlist_tests {
                 _ => "OTHER".into(),
             })
             .collect();
-        assert_eq!(
-            labels,
-            vec![
-                "H:Pinned(1)",
-                "T:c_old:pinned=true",
-                "H:Today(1)",
-                "T:c_today:pinned=false",
-            ]
+        // Normally "Today"; if local midnight crossed between seeding and View, `c_today` legitimately
+        // moves into "Yesterday" while Pinned still orders above it.
+        let valid_headings = [
+            inbox_core::list::date_heading(&before_view, today_ms),
+            inbox_core::list::date_heading(&after_view, today_ms),
+        ];
+        assert!(
+            valid_headings.iter().any(|heading| {
+                labels
+                    == vec![
+                        "H:Pinned(1)".to_owned(),
+                        "T:c_old:pinned=true".to_owned(),
+                        format!("H:{heading}(1)"),
+                        "T:c_today:pinned=false".to_owned(),
+                    ]
+            }),
+            "unexpected rows {labels:?}; expected date heading in {valid_headings:?}"
         );
 
         // Undo via UndoMail(op) (same path used by Z and MCP undo) restores normal order!
