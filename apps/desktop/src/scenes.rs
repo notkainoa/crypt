@@ -483,6 +483,31 @@ pub const SCENES: &[Scene] = &[
     // Needs you as a usual day has it (nothing, one, three): made by marking the demo's others done.
     ("needs-0", |s| needs(s, &[])),
     ("needs-1", |s| needs(s, &["INV-2026-0941"])),
+    // Nothing left, or one left, without the strip of sign-ins (parts/peace.rs; APLOS_PLACE names
+    // the painted place).
+    ("peace", |s| peace(s, &[])),
+    ("peace-large", |s| {
+        peace(s, &[]);
+        s.step(Event::SetTextSize(inbox_core::settings::TextSize::Largest));
+    }),
+    ("peace-last", |s| peace(s, &["INV-2026-0941"])),
+    // Nothing left, and at 3.4 s two emails arrive.
+    ("peace-mail", |s| {
+        peace(s, &["INV-2026-0941"]);
+        let like = s.mail.list().held().iter().find_map(|r| if let Row::Thread(t) = r { Some(t.clone()) } else { None });
+        peace(s, &[]);
+        s.arrivals_demo = Some(crate::app::ArrivalsDemo { stage: 1, like });
+    }),
+    // Empty here, but no mail can come in: said, and never as peace.
+    ("peace-unreachable", |s| {
+        peace(s, &[]);
+        trouble(s, inbox_api::TroubleKind::Unavailable, Some("serverUnreachable"));
+    }),
+    ("peace-offline", |s| {
+        peace(s, &[]);
+        let now = s.mail.clock().now_ms;
+        s.mail.show_offline(now - 3 * 3_600_000);
+    }),
     ("needs-3", |s| needs(s, USUAL)),
     ("needs-3-keys", |s| {
         needs(s, USUAL);
@@ -1590,7 +1615,7 @@ pub const SCENES: &[Scene] = &[
     ("arrivals-demo", |s| {
         preset(s, PresetId::Column);
         s.step(Event::DismissNotice);
-        s.arrivals_demo = Some(crate::app::ArrivalsDemo { stage: 0 });
+        s.arrivals_demo = Some(crate::app::ArrivalsDemo { stage: 0, like: None });
     }),
 ];
 
@@ -1650,6 +1675,14 @@ fn needs(s: &mut App, keep: &[&str]) {
         s.step(Event::DismissNotice);
     }
     s.step(Event::DismissNotice);
+}
+
+fn peace(s: &mut App, keep: &[&str]) {
+    needs(s, keep);
+    let away: Vec<Key> = s.mail.signins().iter().map(|f| f.key.clone()).collect();
+    s.step(Event::Glance(crate::mail::smart::Act::PutAway(away)));
+    // (Its tab goes with the sign-ins, and the next one would come up.)
+    s.step(Event::SetTab(inbox_core::views::HOME_NEEDS_YOU));
 }
 
 /// Everything with an address.

@@ -225,7 +225,7 @@ impl Watch {
 }
 
 /// Whether the app's window is in front.
-pub(super) fn in_front(s: &App) -> bool {
+pub(crate) fn in_front(s: &App) -> bool {
     #[cfg(target_os = "macos")]
     let front = mac_notify::app_focused();
     #[cfg(target_os = "linux")]

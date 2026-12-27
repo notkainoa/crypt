@@ -268,8 +268,8 @@ fn behind(name: &str, sign_in: bool, trouble: Option<&inbox_api::Trouble>, synce
     Some(match (t.kind, synced_ms) {
         (TroubleKind::Offline, _) => crate::words::OFFLINE_LINE.to_owned(),
         (TroubleKind::Certificate, _) => format!("{name}'s server isn't trusted, so new mail isn't coming in."),
-        (_, Some(ms)) => format!("Nothing here as of {}. {name} hasn't synced since then.", clock.list_date(ms)),
-        _ => format!("{name} isn't syncing, so new mail may be missing here."),
+        (_, Some(ms)) => crate::words::nothing_since(name, &clock.list_date(ms)),
+        _ => crate::words::isnt_syncing(name),
     })
 }
 

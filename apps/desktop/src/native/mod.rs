@@ -27,6 +27,7 @@ mod quiet;
 mod session;
 mod status;
 mod watch;
+pub(crate) use watch::in_front;
 #[cfg(any(windows, target_os = "linux"))]
 mod window_chrome;
 pub(crate) mod away;
@@ -1041,6 +1042,7 @@ fn wake(s: &mut App, tx: &mut Tx) {
     }
     crate::host::Host::send(s, crate::mail::Event::CheckMail, tx);
     code_card::woke(s);
+    crate::parts::peace::woke(inbox_core::time::LocalClock::now().today());
     tx.wake_after(Duration::ZERO);
 }
 
