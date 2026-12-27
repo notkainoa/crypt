@@ -193,8 +193,10 @@ pub fn back_glyph<S: Host>(k: &Kit, place: &str) -> El {
     k.interactive(theme::craft::press(theme::craft::key(b, k.dark))).on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::Back, tx))
 }
 
-fn quick<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, keyname: &str, events: Vec<Event>) -> El {
+fn quick<S: Host>(k: &Kit, item: &Item, key: &str, glyph: &'static Icon, label: &str, keyname: &str, events: Vec<Event>) -> El {
     let i = theme::ink(k.dark);
+    let here = item.clone();
+    let down_item = item.clone();
     let b = row()
         .key(key.to_owned())
         .role("button")
@@ -207,9 +209,18 @@ fn quick<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, keyname
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
         .child(icon(glyph, 15.0).color(i.muted).a11y_hidden())
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            // Another row's quick button, slid under the pointer mid-glide: not what was pressed.
+            if crate::parts::list::meant(s.mail(), &here, tx.clock()).as_ref() != Some(&here) {
+                return;
+            }
             for e in &events {
                 s.send(e.clone(), tx);
             }
+        })
+        .on_drag(move |s: &mut S, d: &mut rune::Drag, tx: &mut Tx| match d.phase {
+            rune::Phase::Down => s.send(Event::RowPress(Some(down_item.clone())), tx),
+            rune::Phase::Up => s.send(Event::RowRelease, tx),
+            rune::Phase::Move => tx.live_only(),
         });
     k.interactive(b)
 }
@@ -220,10 +231,10 @@ fn quick<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, keyname
 pub fn hover_actions<S: Host>(k: &Kit, item: &Item, done: bool, remind: bool) -> El {
     let mut r = row().key("quick").center_y();
     if done {
-        r = r.child(quick::<S>(k, "quick-archive", &icons::ARCHIVE, crate::words::ARCHIVE, "E", vec![Event::ArchiveItem(item.clone())]));
+        r = r.child(quick::<S>(k, item, "quick-archive", &icons::ARCHIVE, crate::words::ARCHIVE, "E", vec![Event::ArchiveItem(item.clone())]));
     }
     if remind {
-        r = r.child(quick::<S>(k, "quick-remind", &icons::CLOCK, crate::words::REMIND, "H", vec![Event::Point(item.clone()), Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())]));
+        r = r.child(quick::<S>(k, item, "quick-remind", &icons::CLOCK, crate::words::REMIND, "H", vec![Event::Point(item.clone()), Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())]));
     }
     r
 }

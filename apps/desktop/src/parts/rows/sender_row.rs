@@ -103,6 +103,14 @@ fn act<S: Host>(k: &Kit, s: &SenderFold, words: &'static str, what: Act) -> El {
                 if crate::parts::list::meant(st.mail(), &here, tx.clock()).as_ref() == Some(&here) {
                     st.send(Event::Sender(id.clone(), what), tx);
                 }
+            })
+            .on_drag({
+                let down_item = Item::Sender(s.id.clone());
+                move |st: &mut S, d: &mut rune::Drag, tx: &mut Tx| match d.phase {
+                    rune::Phase::Down => st.send(Event::RowPress(Some(down_item.clone())), tx),
+                    rune::Phase::Up => st.send(Event::RowRelease, tx),
+                    rune::Phase::Move => tx.live_only(),
+                }
             }),
     )
 }

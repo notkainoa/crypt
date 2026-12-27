@@ -137,6 +137,8 @@ const WENT_ON_SECS: f64 = 10.0;
 /// How long a change waits to be shown while the pointer is on one of the list's rows, from its
 /// last move, and at most from when it came. "1 new" says it is there.
 const HAND_RESTS: f64 = 10.0;
+/// Pointer movement within this window counts as actively in use and skips arrival glide.
+const POINTER_ACTIVE_SECS: f64 = 0.55;
 /// Reloads for changes during a sync come at most this often (the engine's ask).
 const RELOAD_GAP: f64 = 0.5;
 /// How long an empty list gathers a first download's first rows before it reads them (first_gather),
@@ -1048,8 +1050,10 @@ pub enum Event {
     DragRows { key: Key, at: [f32; 2], over: Option<usize> },
     /// The drag ended: dropped where it was (unless `cancelled`: Escape, or the pointer lost).
     DropRows { cancelled: bool },
-    /// A row was pressed (the start of a click or a drag).
-    RowPress,
+    /// A row or row button was pressed down (the start of a click or a drag).
+    RowPress(Option<Item>),
+    /// The pointer button went back up after a row or row button press.
+    RowRelease,
     /// OK on what a store repair couldn't keep.
     DismissRepair,
     DownloadAnyway(bool),
@@ -3495,6 +3499,12 @@ pub struct Mail {
     /// The row it was over then, and when.
     under: Option<Item>,
     moved_at: f64,
+    /// True while a pointer button is held down on a list row or one of its buttons.
+    pointer_down: bool,
+    /// The row `meant` resolved at pointer-down (`Phase::Down`) and when, so a click during an
+    /// arrival glide hits the row that was under the pointer on press-down (or nothing), never one
+    /// that slid underneath before release.
+    pressed_at_down: Option<(Option<Item>, f64)>,
     /// When the person last did anything here: a key, a press, the pointer moving, a scroll. What typed
     /// words changed stays up until then (`typed_unseen`).
     stirred_at: f64,
@@ -3961,6 +3971,8 @@ impl Mail {
             hover_at: None,
             under: None,
             moved_at: f64::NEG_INFINITY,
+            pointer_down: false,
+            pressed_at_down: None,
             stirred_at: 0.0,
             rises: false,
             away: false,
@@ -7258,14 +7270,58 @@ impl Mail {
         matches!(item, Item::Thread(k) if self.own_leaving.get(k).is_some_and(|t| now - t < 30.0))
     }
 
-    /// The conversation a press on `row` is for: the one the pointer moved onto, when the list has
-    /// just been read again and slid another under it, sooner than anyone could have seen. None
-    /// when that one has gone: the press is for nothing that is there. (One the person took out
-    /// themselves hasn't gone from under them: the next row is what they're pressing.)
+    /// The conversation a press on `row` is for: the one the pointer was on when pressed down or
+    /// before a list change slid another under it, sooner than anyone could have seen. None when
+    /// that one has gone, or when a newly arriving row slid under an unhovered pointer mid-glide.
     pub fn meant(&self, row: &Item, now: f64) -> Option<Item> {
+        let gliding = crate::shell::turn::arrivals_active();
+        if let Some((ref target, down_at)) = self.pressed_at_down
+            && now - down_at < JUST_LANDED
+            && (gliding || now - self.landed_at < JUST_LANDED)
+        {
+            return target.as_ref().filter(|it| self.list.position(it).is_some()).cloned();
+        }
+        self.meant_live(row, now)
+    }
+
+    fn meant_live(&self, row: &Item, now: f64) -> Option<Item> {
+        let gliding = crate::shell::turn::arrivals_active();
         match &self.under {
-            Some(under) if under != row && now - self.landed_at < JUST_LANDED && !self.took_out(under, now) => self.list.position(under).map(|_| under.clone()),
+            Some(under) if under != row && (gliding || now - self.landed_at < JUST_LANDED) && !self.took_out(under, now) => {
+                self.list.position(under).map(|_| under.clone())
+            }
+            None if gliding && self.list.position(row).is_some_and(|i| crate::shell::turn::is_arriving(self.list.vkey(i))) => {
+                None
+            }
             _ => Some(row.clone()),
+        }
+    }
+
+    /// Moves the pointer highlight once to whatever row rests under the still pointer after an
+    /// incoming-mail glide finishes, without flickering across intermediate rows or resetting
+    /// `moved_at`.
+    pub fn settle_hover_at(&mut self, item: Option<Item>) {
+        if !self.pointed || self.keys_driving || self.pointer_down || !self.list_shown() || self.overlay != Overlay::None {
+            return;
+        }
+        match item {
+            Some(now_under) => {
+                let changed = self.under.as_ref() != Some(&now_under) || self.cursor().as_ref() != Some(&now_under);
+                self.under = Some(now_under.clone());
+                if changed {
+                    self.hovering = true;
+                    self.point(now_under);
+                    self.hovering = false;
+                    self.revs.list += 1;
+                }
+            }
+            None => {
+                if self.pointed || self.under.is_some() {
+                    self.pointed = false;
+                    self.under = None;
+                    self.revs.list += 1;
+                }
+            }
         }
     }
 
@@ -10908,6 +10964,7 @@ impl Mail {
         // At exactly the list's top, what arrives shows there (the list stays at its top); off
         // it by any amount, what's on screen holds and "N new" counts what's above (3R6).
         let at_top = crate::parts::list::scrolled() < 1.0;
+        let mut kept = true;
         if same_place && !to_top && let Some(first) = old_items.first() {
             let had: std::collections::HashSet<&Item> = old_items.iter().collect();
             let new_items = list.items();
@@ -10928,12 +10985,45 @@ impl Mail {
                 (Some(_), None) => list.total() > old_total,
                 _ => false,
             };
-            let kept = !seen || !pushed;
+            kept = !seen || !pushed;
             self.follow |= !kept;
             if above > 0 && at_top && kept {
                 self.stick_top = true;
             } else if above > 0 {
                 self.arrived += above;
+            }
+        }
+        // Calm incoming-mail arrival animation: glides even under a resting pointer or keyboard
+        // cursor (which rides down on its row), while staying still at startup, on tab/place
+        // switches, while the pointer is actively moving/pressed/dragging, while picking,
+        // scrolling, reading, or after Undo and other user-initiated moves.
+        if !same_place {
+            crate::shell::turn::clear_arrivals();
+        } else if self.can_animate_arrival(first_download, to_top, kept, &old_items, undoing, now) {
+            let had: std::collections::HashSet<&Item> = old_items.iter().collect();
+            let scan_end = list.held.len().min(crate::shell::turn::MAX_ANIMATED_ARRIVALS + 6);
+            let mut arrived_vkeys = Vec::new();
+            for offset in 0..scan_end {
+                let row_idx = list.lo() + offset;
+                let Some(row) = list.held.get(offset) else { break };
+                let Some(item) = row_item(row) else { continue };
+                if had.contains(&item) {
+                    continue;
+                }
+                let is_new = match row {
+                    Row::Thread(t) | Row::Member { row: t, .. } => self.just_came(t),
+                    Row::Sender(s) => s.members.first().is_some_and(|m| self.just_came_at(&m.key.account, s.newest)),
+                    _ => false,
+                };
+                if is_new {
+                    arrived_vkeys.push(list.vkey(row_idx).to_owned());
+                    if arrived_vkeys.len() >= crate::shell::turn::MAX_ANIMATED_ARRIVALS {
+                        break;
+                    }
+                }
+            }
+            if !arrived_vkeys.is_empty() {
+                crate::shell::turn::start_arrivals(arrived_vkeys);
             }
         }
         // A row counts as gone only where the new list covers its old place: a reload reads the
@@ -12212,6 +12302,7 @@ impl Mail {
             Event::Hover(item, at) => {
                 self.under = Some(item.clone());
                 self.moved_at = now;
+                self.pressed_at_down = None;
                 self.hover(item, at, now);
             }
             Event::Unhover => {
@@ -12221,6 +12312,8 @@ impl Mail {
                 }
                 self.hover_at = None;
                 self.under = None;
+                self.pointer_down = false;
+                self.pressed_at_down = None;
                 fx.extend(self.show_waiting(now));
             }
             Event::Activate(item) => self.activate(item, Focus::List, &mut fx),
@@ -12806,12 +12899,21 @@ impl Mail {
                 }
                 self.revs.list += 1;
             }
-            // A press on a row: what the last drag left is gone, and this one isn't a drag yet.
-            Event::RowPress => {
+            // A press on a row or row button: what the last drag left is gone, and remember what
+            // row was meant under the pointer at press-down so a mid-glide shift can never redirect
+            // the click to a row that slid underneath.
+            Event::RowPress(item) => {
                 self.row_drag = None;
                 self.dragged = false;
+                self.pointer_down = true;
+                self.pressed_at_down = item.map(|it| (self.meant_live(&it, now), now));
+            }
+            Event::RowRelease => {
+                self.pointer_down = false;
             }
             Event::DropRows { cancelled } => {
+                self.pointer_down = false;
+                self.pressed_at_down = None;
                 if let Some(d) = self.row_drag.take() {
                     self.revs.list += 1;
                     if !cancelled && let Some(e) = d.over.and_then(|n| self.drop_event(&d, n)) {
@@ -17052,7 +17154,128 @@ impl Mail {
     /// Whether a conversation is newer than all its account's mail seen here, so it has just arrived.
     /// Of an account not seen yet, than all there is here.
     fn just_came(&self, s: &Summary) -> bool {
-        self.newest.get(&s.key.account).copied().or_else(|| self.newest.values().copied().max()).is_none_or(|newest| s.facts.date > newest)
+        self.just_came_at(&s.key.account, s.facts.date)
+    }
+
+    fn just_came_at(&self, account: &str, date: i64) -> bool {
+        self.newest.get(account).copied().or_else(|| self.newest.values().copied().max()).is_none_or(|newest| date > newest)
+    }
+
+    /// Strict safety gate for incoming-mail arrival motion: returns `true` when the list is
+    /// resting at its top (including under a resting pointer or keyboard cursor whose row stays in
+    /// sight), while blocking startup, tab/place switches, active pointer movement (within ~0.55 s),
+    /// button-down, drags, multi-select picking, scroll/recent scroll, reader, compose, overlay,
+    /// Reduce Motion, or user-initiated actions (Undo, Archive, Delete, Move).
+    fn can_animate_arrival(&self, first_download: bool, to_top: bool, kept: bool, old_items: &[Item], undoing: bool, now: f64) -> bool {
+        if first_download || to_top || !kept || old_items.is_empty() {
+            return false;
+        }
+        if self.finder.is_some() || self.away || *self.overlay() != Overlay::None {
+            return false;
+        }
+        if !self.list_shown() || self.open_key().is_some() || self.split_key().is_some() || self.composing_new() {
+            return false;
+        }
+        if self.picking() || self.hand().is_some() || self.row_drag().is_some() || self.pointer_down {
+            return false;
+        }
+        if self.under.is_some() && now - self.moved_at < POINTER_ACTIVE_SECS {
+            return false;
+        }
+        if crate::parts::list::recently_scrolled(now) {
+            return false;
+        }
+        if undoing || !self.local.is_empty() || self.asked || crate::shell::turn::rows_moving(now) {
+            return false;
+        }
+        if crate::shell::turn::reduced() || self.settings().reduce_motion {
+            return false;
+        }
+        true
+    }
+
+    /// Injects synthetic newly arrived conversations through the real `bring` -> `land` path for
+    /// deterministic headless showcase scenes (`arrivals-demo`) and arrival motion tests.
+    pub(crate) fn deliver_demo_arrivals(&mut self, incoming: Vec<(Summary, bool)>, extra_updates_unread: usize, now: f64) -> Effects {
+        self.last_now = self.last_now.max(now);
+        let mut fx = Effects::new();
+        let mut rows: Vec<Row> = Vec::with_capacity(self.list.held.len() + incoming.len());
+        let mut urgent: Vec<Summary> = Vec::new();
+        let mut regular: Vec<Summary> = Vec::new();
+        for (s, is_urgent) in incoming {
+            if is_urgent {
+                urgent.push(s);
+            } else {
+                regular.push(s);
+            }
+        }
+        let added = urgent.len() + regular.len();
+        // Rebuild the pre-`do_now` row list (stripping synthetic `Do now` heading so `land` runs
+        // the real `do_now::apply` pass identically to an engine page).
+        let mut inserted_urgent = false;
+        let mut inserted_regular = false;
+        for r in &self.list.held {
+            if matches!(r, Row::Heading { label, .. } if label == "Do now") {
+                continue;
+            }
+            if !inserted_urgent && !urgent.is_empty() && matches!(r, Row::Thread(_) | Row::Member { .. }) {
+                for s in urgent.drain(..) {
+                    rows.push(Row::Thread(s));
+                }
+                inserted_urgent = true;
+            }
+            if !inserted_regular && !regular.is_empty() && matches!(r, Row::Heading { label, .. } if label == "Today") {
+                rows.push(r.clone());
+                for s in regular.drain(..) {
+                    rows.push(Row::Thread(s));
+                }
+                inserted_regular = true;
+                continue;
+            }
+            rows.push(r.clone());
+        }
+        if !urgent.is_empty() {
+            for s in urgent.into_iter().rev() {
+                rows.insert(0, Row::Thread(s));
+            }
+        }
+        if !regular.is_empty() {
+            for s in regular.into_iter().rev() {
+                rows.insert(0, Row::Thread(s));
+            }
+        }
+        let mut sections = self.list.sections.clone();
+        for sec in &mut sections {
+            if sec.id == inbox_core::views::HOME_NEEDS_YOU {
+                sec.count.total += added;
+                sec.count.unread += added;
+            } else if sec.id == inbox_core::views::HOME_UPDATES {
+                sec.count.total += extra_updates_unread;
+                sec.count.unread += extra_updates_unread;
+            }
+        }
+        let mut count = self.list.count.clone();
+        count.total += added;
+        count.unread += added;
+        let page = ListPage {
+            first_ordinal: 0,
+            first_conversation: 0,
+            revision: self.list.revision + 1,
+            epoch: self.list.epoch,
+            clock: self.clock,
+            title: self.list.title.clone(),
+            rows_total: rows.len(),
+            count,
+            rows,
+            next: None,
+            sections,
+            tabs: self.list.tabs.clone(),
+            active_tab: self.list.active_tab,
+        };
+        let mut list = List::from_page(page);
+        list.epoch = self.list.epoch;
+        self.bring(list, &mut fx);
+        fx
     }
 
     /// How many conversations have arrived in `new` that aren't on screen: each once, behind a
@@ -17834,5 +18057,404 @@ fn mark_sent_files(rows: &mut [Row], keys: &[Key]) {
         {
             s.facts.attachment = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod arrival_motion_tests {
+    use super::*;
+    use crate::shell::turn;
+
+    fn sample_summary(id: &str, date_ms: i64) -> Summary {
+        Summary {
+            key: Key::new("work", id),
+            facts: inbox_api::Card {
+                account: "work".to_owned(),
+                id: id.to_owned(),
+                sender: "Maya Lin".to_owned(),
+                sender_address: Some("maya@studio-north.example".to_owned()),
+                subject: format!("Subject {id}"),
+                preview: format!("Preview {id}"),
+                date: date_ms,
+                unread: true,
+                unread_count: 1,
+                messages: 1,
+                starred: false,
+                attachment: false,
+                draft: false,
+                invite: false,
+                team: false,
+                category: "People".to_owned(),
+                basis: String::new(),
+                arrived_at: None,
+            },
+            participants: "Maya Lin".to_owned(),
+            people: vec![inbox_api::Participant {
+                name: "Maya Lin".to_owned(),
+                address: Some("maya@studio-north.example".to_owned()),
+                me: false,
+                sender: true,
+            }],
+            lead: "Maya Lin".to_owned(),
+            mailboxes: vec!["inbox".to_owned()],
+            triage: None,
+            fresh: true,
+            warning: None,
+            impostor: None,
+            signin: None,
+            pinned: false,
+            watched: false,
+            reply_all: false,
+        }
+    }
+
+    fn seeded_mail(base_ms: i64) -> Mail {
+        crate::parts::list::set_scroll_for_test(0.0, f64::NEG_INFINITY);
+        turn::clear_arrivals();
+        let mut mail = Mail::new(
+            inbox_core::Settings::default(),
+            inbox_core::LocalClock::new(base_ms, 0),
+            &HashMap::new(),
+        );
+        let initial = ListPage {
+            first_ordinal: 0,
+            first_conversation: 0,
+            revision: 1,
+            epoch: 1,
+            clock: mail.clock,
+            title: "Inbox".to_owned(),
+            rows_total: 2,
+            count: inbox_api::Count { total: 2, unread: 2 },
+            rows: vec![
+                Row::Thread(sample_summary("old-1", base_ms - 60_000)),
+                Row::Thread(sample_summary("old-2", base_ms - 120_000)),
+            ],
+            next: None,
+            sections: Vec::new(),
+            tabs: Vec::new(),
+            active_tab: None,
+        };
+        let mut fx = Effects::new();
+        mail.bring(List::from_page(initial), &mut fx);
+        // Startup landing never animates.
+        assert!(!turn::arrivals_active(), "initial startup load must not animate");
+        mail
+    }
+
+    #[test]
+    fn arrival_motion_blocks_all_interactive_states_and_caps_50_email_burst() {
+        let base_ms = 1_700_000_000_000i64;
+        let mut mail = seeded_mail(base_ms);
+        let old_items = mail.list.items();
+        let old1 = Item::Thread(Key::new("work", "old-1"));
+
+        // Calm resting list at scroll_y = 0 passes the gate.
+        assert!(mail.can_animate_arrival(false, false, true, &old_items, false, 100.0));
+
+        // 1. Startup / to_top / !kept / empty list / undo
+        assert!(!mail.can_animate_arrival(true, false, true, &old_items, false, 100.0));
+        assert!(!mail.can_animate_arrival(false, true, true, &old_items, false, 100.0));
+        assert!(!mail.can_animate_arrival(false, false, false, &old_items, false, 100.0));
+        assert!(!mail.can_animate_arrival(false, false, true, &[], false, 100.0));
+        assert!(!mail.can_animate_arrival(false, false, true, &old_items, true, 100.0));
+
+        // 2. Resting pointer glides; active pointer (recent move, button down, hand, drag) blocks.
+        mail.last_now = 100.0;
+        mail.under = Some(old1.clone());
+        mail.pointed = true;
+        mail.moved_at = 10.0; // rested well past HAND_RESTS and POINTER_ACTIVE_SECS
+        assert!(mail.can_animate_arrival(false, false, true, &old_items, false, 100.0), "resting pointer should glide");
+
+        // Moved within the last ~0.55 s: active pointer blocks motion.
+        mail.moved_at = 99.8;
+        assert!(!mail.can_animate_arrival(false, false, true, &old_items, false, 100.0), "recently moved pointer must not glide");
+        mail.moved_at = 10.0;
+
+        // Pointer button held down blocks motion.
+        mail.step(Event::RowPress(Some(old1.clone())), 100.0);
+        assert!(!mail.can_animate_arrival(false, false, true, &old_items, false, 100.0), "button-down must not glide");
+        mail.step(Event::RowRelease, 100.0);
+        assert!(mail.can_animate_arrival(false, false, true, &old_items, false, 100.0));
+        mail.under = None;
+        mail.pointed = false;
+
+        // 3. Keyboard cursor glides with its row (as long as `kept` keeps it in sight).
+        mail.keys_driving = true;
+        mail.set_selection(Selection::Cursor(old1.clone()));
+        assert!(mail.can_animate_arrival(false, false, true, &old_items, false, 100.0), "keyboard cursor should glide on its row");
+        assert!(!mail.can_animate_arrival(false, false, false, &old_items, false, 100.0), "pushed-out cursor must not glide");
+        mail.keys_driving = false;
+
+        // 4. Picking, scrolled, away, reduce_motion all block motion.
+        mail.picked.push(Key::new("work", "old-1"));
+        assert!(!mail.can_animate_arrival(false, false, true, &old_items, false, 100.0));
+        mail.picked.clear();
+
+        crate::parts::list::set_scroll_for_test(12.0, 99.9);
+        assert!(!mail.can_animate_arrival(false, false, true, &old_items, false, 100.0));
+        crate::parts::list::set_scroll_for_test(0.0, f64::NEG_INFINITY);
+
+        mail.away = true;
+        assert!(!mail.can_animate_arrival(false, false, true, &old_items, false, 100.0));
+        mail.away = false;
+
+        mail.settings.reduce_motion = true;
+        assert!(!mail.can_animate_arrival(false, false, true, &old_items, false, 100.0));
+        mail.settings.reduce_motion = false;
+
+        // 5. A 50-email arrival round runs fast and animates at most MAX_ANIMATED_ARRIVALS (12) rows.
+        let batch: Vec<(Summary, bool)> = (0..50)
+            .map(|i| (sample_summary(&format!("bulk-{i:02}"), base_ms + 1_000 + (50 - i) as i64 * 1_000), false))
+            .collect();
+        let t0 = std::time::Instant::now();
+        let _fx = mail.deliver_demo_arrivals(batch, 0, 100.0);
+        let elapsed = t0.elapsed();
+        assert!(turn::arrivals_active(), "calm 50-email arrival should start one unified wave");
+        assert!(turn::is_arriving("work:bulk-00"));
+        assert!(turn::is_arriving("work:bulk-11"));
+        assert!(!turn::is_arriving("work:bulk-12"), "rows beyond cap must stay static");
+        assert!(!turn::is_arriving("work:bulk-49"));
+        assert!(elapsed.as_millis() < 250, "50-email arrival land took too long: {elapsed:?}");
+
+        turn::clear_arrivals();
+    }
+
+    #[test]
+    fn resting_pointer_glides_settles_highlight_once_and_protects_mid_glide_clicks_and_row_buttons() {
+        let base_ms = 1_700_000_000_000i64;
+        let mut mail = seeded_mail(base_ms);
+        let old1_key = Key::new("work", "old-1");
+        let new1_key = Key::new("work", "new-1");
+        let old1 = Item::Thread(old1_key.clone());
+        let new1 = Item::Thread(new1_key.clone());
+
+        // Pointer moved onto old-1 at t = 10.0 and has rested there calmly (past HAND_RESTS).
+        mail.step(Event::Hover(old1.clone(), [420.0, 120.0]), 10.0);
+        assert_eq!(mail.cursor(), Some(old1.clone()));
+        assert!(mail.pointed());
+
+        // At t = 100.0, new-1 arrives at the top: glides even under the resting pointer.
+        let _fx = mail.deliver_demo_arrivals(vec![(sample_summary("new-1", base_ms + 10_000), false)], 0, 100.0);
+        assert!(turn::arrivals_active(), "resting pointer must allow the arrival glide");
+        assert!(turn::is_arriving("work:new-1"));
+
+        // During the 200 ms glide, highlight stays on old-1 without flickering to new-1.
+        assert_eq!(mail.cursor(), Some(old1.clone()));
+        assert_eq!(mail.under, Some(old1.clone()));
+
+        // Mid-glide click safety (Case 1: new-1 slid under resting pointer; click lands at t = 100.08):
+        // - Row click resolves to old-1 (never new-1).
+        // - Row buttons (Done, Reply, Pay) on new-1 require `meant == Some(new-1)` -> blocked!
+        mail.step(Event::RowPress(Some(new1.clone())), 100.08);
+        mail.step(Event::RowRelease, 100.12);
+        assert_eq!(crate::parts::list::meant(&mail, &new1, 100.12), Some(old1.clone()));
+        assert_ne!(crate::parts::list::meant(&mail, &new1, 100.12), Some(new1.clone()));
+
+        // Mid-glide click safety (Case 2: press-down on old-1 at t = 100.04, then new-1 slides under
+        // before release at t = 100.14): press-down target wins for row click and blocks new-1 buttons.
+        mail.step(Event::RowPress(Some(old1.clone())), 100.04);
+        mail.step(Event::RowRelease, 100.14);
+        assert_eq!(crate::parts::list::meant(&mail, &new1, 100.14), Some(old1.clone()));
+
+        // Real UI verification: pressing Done (`quick-archive`), Reply, and Pay pills on `new-1`
+        // during the active 200 ms glide must dispatch ZERO events.
+        struct TestHost {
+            mail: Mail,
+            accounts: crate::accounts::Accounts,
+            sent: Vec<Event>,
+            summary: Summary,
+            item: Item,
+        }
+        impl crate::host::Host for TestHost {
+            fn mail(&self) -> &Mail { &self.mail }
+            fn send(&mut self, event: Event, _tx: &mut rune::Tx) { self.sent.push(event); }
+            fn send_quiet(&mut self, event: Event) { self.sent.push(event); }
+            fn reply_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn thread_find(&self) -> &rune::TextEdit { unreachable!() }
+            fn thread_find_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn query_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn visible_rows(&mut self, _: std::ops::Range<usize>) {}
+            fn receipts_visible_rows(&mut self, _: std::ops::Range<usize>) {}
+            fn accounts(&self) -> &crate::accounts::Accounts { &self.accounts }
+            fn mac(&self) -> crate::native::MacState { unreachable!() }
+            fn send_when_read(&mut self, _: Key, _: Event, _: &mut rune::Tx) {}
+            fn set_mac(&mut self, _: crate::native::MacChange, _: &mut rune::Tx) {}
+            fn remote_act(&mut self, _: crate::remote::Act, _: &mut rune::Tx) {}
+            fn remote_back(&mut self) -> bool { false }
+            fn servers_act(&mut self, _: crate::servers::Act, _: &mut rune::Tx) {}
+            fn invite_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn mac_name_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn form_edit(&mut self, _: crate::accounts::Field) -> &mut rune::TextEdit { unreachable!() }
+            fn rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn client_rename_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn account(&mut self, _: crate::accounts::Action, _: &mut rune::Tx) {}
+            fn html(&self) -> &crate::html::Html { unreachable!() }
+            fn html_mut(&mut self) -> &mut crate::html::Html { unreachable!() }
+            fn html_event(&mut self, _: inbox_html_rune::HtmlViewEvent, _: &mut rune::Tx) {}
+            fn composer(&self) -> &crate::compose::Composer { unreachable!() }
+            fn compose_mut(&mut self) -> &mut crate::compose::Composer { unreachable!() }
+            fn compose_edit(&mut self, _: crate::compose::Field) -> &mut rune::TextEdit { unreachable!() }
+            fn compose_edited(&mut self, _: crate::compose::Field, _: &mut rune::Tx) {}
+            fn compose_enter(&mut self, _: crate::compose::Field) {}
+            fn compose_suggest(&mut self, _: crate::compose::Field, _: i32) -> bool { false }
+            fn compose_accept(&mut self, _: crate::compose::Field) -> bool { false }
+            fn compose_hide_people(&mut self) {}
+            fn compose_pick(&mut self, _: crate::compose::Field, _: String) {}
+            fn compose_remove(&mut self, _: crate::compose::Field, _: usize) {}
+            fn compose_toggle(&mut self, _: bool) {}
+            fn compose_show_bcc(&mut self) {}
+            fn compose_keep_this(&mut self) {}
+            fn compose_open_other(&mut self, _: &mut rune::Tx) {}
+            fn compose_paste(&mut self, _: crate::compose::Field, _: &str) {}
+            fn compose_line(&mut self, _: &str) {}
+            fn compose_attach(&mut self, _: &[std::path::PathBuf], _: &mut rune::Tx) {}
+            fn compose_attach_picture(&mut self, _: &[u8], _: &mut rune::Tx) {}
+            fn compose_unattach(&mut self, _: usize, _: &mut rune::Tx) {}
+            fn compose_all_files(&mut self) {}
+            fn opener_blocks(&mut self, _: &rune::KeyEvent, _: &rune::Tx) -> bool { false }
+            fn cancel_remove(&mut self) -> bool { false }
+            fn signature_edit(&mut self, _: &str) -> &mut rune::TextEdit { unreachable!() }
+            fn signature_changed(&mut self, _: &str, _: &mut rune::Tx) {}
+            fn signature_open(&mut self, _: Option<String>, _: &mut rune::Tx) {}
+            fn set_default_from(&mut self, _: &str, _: &str, _: &mut rune::Tx) {}
+            fn opencode_edit(&mut self) -> &mut crate::mail::OpenCodeState { unreachable!() }
+            fn compose_moving(&mut self, _: f64) {}
+            fn compose_from_open(&mut self) {}
+            fn compose_from_typed(&mut self, _: &str) -> String { String::new() }
+            fn compose_later_open(&mut self, _: bool) {}
+            fn compose_later(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn compose_later_unread(&mut self) {}
+            fn compose_from(&mut self, _: String, _: String) {}
+            fn writer_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+            fn snippet_edit(&mut self, _: bool) -> &mut rune::TextEdit { unreachable!() }
+            fn rule_edit(&mut self, _: crate::mail::rules::Field) -> &mut rune::TextEdit { unreachable!() }
+            fn agents_act(&mut self, _: crate::agents::Act, _: &mut rune::Tx) {}
+            fn settings_section(&self) -> crate::parts::settings::Section { unreachable!() }
+            fn set_settings_section(&mut self, _: crate::parts::settings::Section) {}
+            fn settings_search(&self) -> &rune::TextEdit { unreachable!() }
+            fn settings_search_edit(&mut self) -> &mut rune::TextEdit { unreachable!() }
+        }
+
+        let pay_action = inbox_api::SuggestedAction::new(
+            "pay-1",
+            inbox_api::ActionKind::PayInvoice,
+            inbox_api::ActionSlot::RowPrimary,
+            "Pay $42",
+        );
+        let mut new1_summary = sample_summary("new-1", base_ms + 10_000);
+        new1_summary.triage = Some(inbox_api::ThreadTriageRow {
+            state: inbox_api::TriageState::Ready,
+            short_summary: Some("Invoice due".to_owned()),
+            row_actions: vec![pay_action],
+            triage_rev: 1,
+            ..Default::default()
+        });
+        fn view_buttons(h: &TestHost, _: &mut rune::Cx<TestHost>) -> rune::El {
+            let k = rune_kit::Kit::neutral(false);
+            let look = crate::parts::rows::RowLook {
+                layout: crate::layout::Layout::Column,
+                density: inbox_core::Density::Default,
+                template: inbox_core::RowTemplate::TwoLines,
+                marks: false,
+                headings: true,
+                narrow: false,
+                split: false,
+                needs: true,
+                avatars: true,
+            };
+            let plan = crate::parts::rows::action_pill::Plan {
+                pills: vec![
+                    crate::parts::rows::action_pill::Pill {
+                        id: "reply".to_owned(),
+                        label: "Reply".to_owned(),
+                        detail: None,
+                        glyph: Some(&crate::icons::REPLY),
+                        primary: false,
+                        shortcut: None,
+                        action: crate::parts::rows::action_pill::PillAction::Reply,
+                        visibility: crate::parts::rows::action_pill::Visibility::AlwaysVisible,
+                    },
+                    crate::parts::rows::action_pill::Pill {
+                        id: "pay-1".to_owned(),
+                        label: "Pay $42".to_owned(),
+                        detail: None,
+                        glyph: Some(&crate::icons::CREDIT_CARD),
+                        primary: true,
+                        shortcut: None,
+                        action: crate::parts::rows::action_pill::PillAction::Suggested(
+                            h.summary.triage.as_ref().unwrap().row_actions[0].clone(),
+                        ),
+                        visibility: crate::parts::rows::action_pill::Visibility::AlwaysVisible,
+                    },
+                ],
+            };
+            rune::row()
+                .w(400.0)
+                .h(40.0)
+                .gap(8.0)
+                .child(crate::parts::actions::hover_actions::<TestHost>(&k, &h.item, true, false))
+                .children(crate::parts::rows::action_pill::cluster::<TestHost>(&k, &h.summary, look, crate::parts::rows::RowState::Focused, &plan))
+        }
+        let mut rt = rune::Runtime::new(
+            TestHost {
+                mail,
+                accounts: crate::accounts::Accounts::default(),
+                sent: Vec::new(),
+                summary: new1_summary,
+                item: new1.clone(),
+            },
+            view_buttons,
+            (400.0, 40.0),
+            rune::Env { scale: 1.0, system_dark: false },
+        );
+        rt.frame(100.12);
+        // Click Done (`quick-archive`), Reply, and Pay on `new-1` while gliding: NONE may fire!
+        for btn_label in [crate::words::ARCHIVE, "Reply", "Pay $42"] {
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some(btn_label))
+                .unwrap_or_else(|| panic!("missing button {btn_label}"))
+                .rect;
+            let cx = rect[0] + rect[2] * 0.5;
+            let cy = rect[1] + rect[3] * 0.5;
+            rt.pointer_down(cx, cy);
+            rt.pointer_up(cx, cy);
+        }
+        let fired_actions: Vec<&Event> = rt
+            .state
+            .sent
+            .iter()
+            .filter(|e| !matches!(e, Event::RowPress(_) | Event::RowRelease))
+            .collect();
+        assert!(
+            fired_actions.is_empty(),
+            "mid-glide clicks on slid-in row's Done/Reply/Pay must fire nothing, got {fired_actions:?}"
+        );
+
+        // Mid-glide click safety (Case 3: unhovered pointer clicks a newly arriving row mid-glide):
+        // returns None (nothing fires).
+        let mut mail = rt.state.mail;
+        mail.step(Event::Unhover, 100.13);
+        assert_eq!(crate::parts::list::meant(&mail, &new1, 100.15), None);
+
+        // Once the glide stands still, highlight settles cleanly ONCE onto new-1 without bumping moved_at.
+        mail.step(Event::Hover(old1.clone(), [420.0, 120.0]), 10.0);
+        turn::clear_arrivals();
+        mail.settle_hover_at(Some(new1.clone()));
+        assert_eq!(mail.cursor(), Some(new1.clone()));
+        assert_eq!(mail.under, Some(new1.clone()));
+        assert!(mail.pointed());
+        assert_eq!(mail.moved_at, 10.0, "settling hover must not reset moved_at");
+
+        // Keyboard cursor stays glued to old-1 when another email arrives above it.
+        mail.keys_driving = true;
+        mail.pointed = false;
+        mail.set_selection(Selection::Cursor(old1.clone()));
+        let _fx = mail.deliver_demo_arrivals(vec![(sample_summary("new-2", base_ms + 20_000), false)], 0, 105.0);
+        assert!(turn::arrivals_active(), "keyboard cursor row should glide with the others");
+        assert_eq!(mail.cursor(), Some(old1), "keyboard cursor must stay on its own email");
+
+        turn::clear_arrivals();
     }
 }
