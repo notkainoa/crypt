@@ -249,14 +249,15 @@ impl Imap {
         Ok(format!("{}:{first}:{sig}", generation(&r)?))
     }
     /// Where a move that was cut off has left its message. With an answer after which nobody looks again
-    /// the original stays, and not with our mark "deleted" on it: the next program that tidies up would
-    /// take it away, which nobody would see coming. If the connection goes just then, the move is looked
-    /// into once more, and so is this.
+    /// (or where the message is still only in its original folder, e.g. its copy was removed elsewhere
+    /// before an Undo) the original stays, and not with our mark "deleted" on it: the next program that
+    /// tidies up would take it away, which nobody would see coming. If the connection goes just then,
+    /// the move is looked into once more, and so is this.
     pub(super) async fn recover_move(&self, key: &str, dest: &str, witness: &str) -> Result<s::MoveLocation> {
         use s::FailureKind::{InvalidRequest, Permission, Refused};
         let found = self.find_moved(key, dest, witness).await;
         let given_up = match &found {
-            Ok(at) => matches!(at, s::MoveLocation::Ambiguous),
+            Ok(at) => matches!(at, s::MoveLocation::Ambiguous | s::MoveLocation::Original),
             Err(Error::Provider(p)) => matches!(p.kind, Permission | InvalidRequest | Refused),
             Err(e) => matches!(e, Error::Gone | Error::InvalidCheckpoint | Error::Refused | Error::Unsupported),
         };

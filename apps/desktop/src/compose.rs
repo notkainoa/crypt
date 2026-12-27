@@ -1712,6 +1712,9 @@ pub struct Outbox {
     refused_at: HashMap<String, i64>,
     /// What a message that wasn't open has to say when it's opened: that its original can't be had.
     untold: HashMap<String, String>,
+    /// Pairs of drafts that belong together after a failed removal (the other device's taken-back
+    /// version and the newer words typed here): draft id -> (partner id, is_written_here).
+    twins: HashMap<String, (String, bool)>,
     /// Words the last run left that the engine may not have (`Kept`), until they are taken up.
     kept: Vec<Kept>,
     /// What of this run is written there now, and since when (ms) a save has gone unanswered.
@@ -1941,7 +1944,7 @@ impl Outbox {
         let kept: Vec<Kept> = serde_json::from_slice(&kept_now).unwrap_or_default();
         let named: Vec<Draft> = drafts.iter().chain(kept.iter().map(|k| &k.draft)).cloned().collect();
         tidy_pasted(dir.as_deref(), &files, &named);
-        Outbox { relays: HashMap::new(), file, dir, files, drafts, outgoing: Vec::new(), answers: HashMap::new(), sent_files: Vec::new(), discarded: None, seq: 0, queue: Vec::new(), comes_back: false, carry: HashSet::new(), copies: HashMap::new(), on: String::new(), held: HashMap::new(), sent_said: HashMap::new(), reread: HashSet::new(), known: HashMap::new(), confirmed: HashMap::new(), saving: HashSet::new(), again: HashSet::new(), keep: HashSet::new(), drop: HashSet::new(), subs: HashMap::new(), gone_out: HashMap::new(), sending_elsewhere: HashMap::new(), waits: HashSet::new(), unbegun: HashSet::new(), untold: HashMap::new(), refused_at: HashMap::new(), kept, kept_now, unanswered: None, slow: false, begun: HashMap::new(), brought: HashSet::new(), crashed: None, came_back: HashMap::new(), unsent: HashSet::new(), asked_back: HashMap::new(), settled_for: HashSet::new(), lists: HashMap::new(), listed: HashSet::new(), retried: HashSet::new(), happened: Vec::new(), people: Vec::new(), people_query: String::new(), people_doubt: Vec::new(), named: Vec::new(), write_failed: std::cell::Cell::new(false), image_senders: None, images_changed: false, sent_counts: std::collections::BTreeMap::new(), flush_wanted: HashSet::new(), countdown: None, file_ops: Vec::new(), cancelled: HashSet::new(), files_done: HashSet::new(), told_sign_in: HashSet::new(), told_unfiled: HashSet::new(), told_unclear: HashSet::new(), told_refused: HashSet::new(), refusals, asked: Vec::new(), asked_before, asking_answers: HashSet::new(), token: 0 }
+        Outbox { relays: HashMap::new(), file, dir, files, drafts, outgoing: Vec::new(), answers: HashMap::new(), sent_files: Vec::new(), discarded: None, seq: 0, queue: Vec::new(), comes_back: false, carry: HashSet::new(), copies: HashMap::new(), on: String::new(), held: HashMap::new(), sent_said: HashMap::new(), reread: HashSet::new(), known: HashMap::new(), confirmed: HashMap::new(), saving: HashSet::new(), again: HashSet::new(), keep: HashSet::new(), drop: HashSet::new(), subs: HashMap::new(), gone_out: HashMap::new(), sending_elsewhere: HashMap::new(), waits: HashSet::new(), unbegun: HashSet::new(), untold: HashMap::new(), twins: HashMap::new(), refused_at: HashMap::new(), kept, kept_now, unanswered: None, slow: false, begun: HashMap::new(), brought: HashSet::new(), crashed: None, came_back: HashMap::new(), unsent: HashSet::new(), asked_back: HashMap::new(), settled_for: HashSet::new(), lists: HashMap::new(), listed: HashSet::new(), retried: HashSet::new(), happened: Vec::new(), people: Vec::new(), people_query: String::new(), people_doubt: Vec::new(), named: Vec::new(), write_failed: std::cell::Cell::new(false), image_senders: None, images_changed: false, sent_counts: std::collections::BTreeMap::new(), flush_wanted: HashSet::new(), countdown: None, file_ops: Vec::new(), cancelled: HashSet::new(), files_done: HashSet::new(), told_sign_in: HashSet::new(), told_unfiled: HashSet::new(), told_unclear: HashSet::new(), told_refused: HashSet::new(), refusals, asked: Vec::new(), asked_before, asking_answers: HashSet::new(), token: 0 }
     }
 
     /// The profile folder, where pasted pictures go.
@@ -2832,6 +2835,33 @@ impl Outbox {
         true
     }
 
+    /// Marks pairs of drafts that belong together after a failed removal so Drafts and the
+    /// composer tell which has the newer words typed here and which came back from another device.
+    pub fn note_twins(&mut self, pairs: Vec<(String, String)>) {
+        for (ours, theirs) in pairs {
+            self.twins.insert(ours.clone(), (theirs.clone(), true));
+            self.twins.insert(theirs.clone(), (ours.clone(), false));
+            self.tell_too(ours, crate::words::DRAFT_TWIN_HERE);
+            self.tell_too(theirs, crate::words::DRAFT_TWIN_OTHER);
+        }
+    }
+
+    /// Short Drafts-row mark for one half of a twin pair, saying which version it is.
+    pub fn twin_mark(&self, id: &str) -> Option<&'static str> {
+        self.twins.get(id).map(|(_, here)| if *here { crate::words::DRAFT_ROW_TWIN_HERE } else { crate::words::DRAFT_ROW_TWIN_OTHER })
+    }
+
+    fn untwin(&mut self, id: &str) {
+        if let Some((other, _)) = self.twins.remove(id) {
+            self.twins.remove(&other);
+            for key in [id, other.as_str()] {
+                if self.untold.get(key).is_some_and(|w| w == crate::words::DRAFT_TWIN_HERE || w == crate::words::DRAFT_TWIN_OTHER) {
+                    self.untold.remove(key);
+                }
+            }
+        }
+    }
+
     /// What `id` has to say on being opened, once.
     pub fn tell(&mut self, id: &str) -> Option<String> {
         self.untold.remove(id)
@@ -3057,6 +3087,7 @@ impl Outbox {
         self.forget_files(id);
         self.file_ops.retain(|(d, _)| d != id);
         self.sending_elsewhere.remove(id);
+        self.untwin(id);
         self.again.remove(id);
         self.reread.remove(id);
         self.saving.remove(id);
@@ -3400,6 +3431,7 @@ impl Outbox {
         let Some(at) = self.drafts.iter().position(|d| d.id == id) else { return };
         let d = self.drafts.remove(at);
         self.forget_files(&d.id);
+        self.untwin(&d.id);
         if !d.engine {
             self.write();
         } else if d.pending() {
@@ -3438,6 +3470,7 @@ impl Outbox {
         if let Some((d, _)) = self.discarded.take() {
             self.forget_files(&d.id);
             self.sending_elsewhere.remove(&d.id);
+            self.untwin(&d.id);
         }
     }
 
@@ -3710,6 +3743,7 @@ impl Outbox {
         let due_ms = now_ms + (HOLD_SECS * 1000.0) as i64;
         self.settled_for.insert(id.to_owned());
         self.came_back.remove(id);
+        self.untwin(id);
         self.outgoing.push(Outgoing { id: self.seq, engine: None, draft, state: SendState::Held { due_ms }, at_ms: now_ms, waiting: engine, undo: false, claimed: false, asking: false, next_ms: 0, why: None, progress: None, later: None, quiet: false, away: None, after: 0, sooner: None });
         if engine {
             self.begin_after_all(id);
@@ -3729,6 +3763,7 @@ impl Outbox {
         self.seq += 1;
         self.settled_for.insert(id.to_owned());
         self.came_back.remove(id);
+        self.untwin(id);
         self.outgoing.push(Outgoing { id: self.seq, engine: None, draft, state: SendState::Scheduled { at_ms }, at_ms: now_ms, waiting: true, undo: false, claimed: false, asking: false, next_ms: 0, why: None, progress: None, later: Some(at_ms), quiet: false, away: None, after: 0, sooner: None });
         self.begin_after_all(id);
         self.try_send(self.seq);
@@ -4490,7 +4525,13 @@ impl Outbox {
                     self.say_unsent(new.clone());
                 }
                 if let Some(words) = self.untold.remove(&local) {
-                    self.untold.insert(id, words);
+                    self.untold.insert(id.clone(), words);
+                }
+                if let Some((partner, here)) = self.twins.remove(&local) {
+                    if let Some((back_ref, _)) = self.twins.get_mut(&partner) {
+                        *back_ref = id.clone();
+                    }
+                    self.twins.insert(id, (partner, here));
                 }
                 // Its files follow it to the engine's id.
                 self.forget_files(&local);
@@ -4938,6 +4979,13 @@ impl Outbox {
                 self.happened.push(Happened::Note(crate::words::STILL_SCHEDULED.to_owned()));
                 // The service gone with it: what it made of it is asked.
                 self.queue.push((Command::Outgoing(op), Ask::Poll { out }));
+            }
+            (Ask::Retry { out }, Err(Fault::Full)) => {
+                if let Some(o) = self.outgoing.iter_mut().find(|o| o.id == out) {
+                    o.asking = false;
+                    o.next_ms = 0;
+                    self.happened.push(Happened::Note(crate::words::SEND_AGAIN_BUSY.to_owned()));
+                }
             }
             (Ask::Poll { out } | Ask::Drive { out } | Ask::Retry { out }, _) => {
                 if let Some(o) = self.outgoing.iter_mut().find(|o| o.id == out) {
@@ -8923,5 +8971,32 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn send_again_while_account_is_checking_says_so() {
+        let mut o = Outbox::open(None);
+        o.comes_back = true;
+        let mut sub = listed("unconfirmed", serde_json::Value::Null);
+        sub.id = 91;
+        o.answer(Ask::ListOut, Ok(Answer::OutgoingList(vec![sub])), 500);
+        let out = o.outgoing.iter().find(|x| x.state == SendState::NotFound).expect("unconfirmed").id;
+        let _ = o.take_happened();
+
+        assert_eq!(o.send_again(out, 600), None);
+        let ask = o
+            .take_queue()
+            .into_iter()
+            .find_map(|(c, a)| matches!(c, Command::RetrySend(91)).then_some(a))
+            .expect("RetrySend queued");
+        o.answer(ask, Err(Fault::Full), 700);
+
+        assert!(!o.outgoing.iter().find(|x| x.id == out).expect("still there").asking);
+        assert!(
+            o.take_happened()
+                .iter()
+                .any(|h| matches!(h, Happened::Note(words) if words == crate::words::SEND_AGAIN_BUSY)),
+            "Send again while account is checking must tell the user instead of failing silently"
+        );
     }
 }

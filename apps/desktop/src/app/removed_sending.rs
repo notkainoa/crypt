@@ -737,8 +737,36 @@ fn scheduled_elsewhere_taken_back_then_failed_or_succeeded_removal() {
             .drafts()
             .iter()
             .find(|d| d.fields.body == "Newer Mac words on planned mail")
-            .expect("newer Mac words must stay in Drafts");
+            .expect("newer Mac words must stay in Drafts")
+            .clone();
         assert!(!kept.went, "taken-back scheduled draft must not count as sent");
+        // Both halves of the pair (our newer detached draft and the other device's taken-back draft
+        // "x") say which version they are in Drafts and when opened, even after BeginDraft renames
+        // ours to an engine id; removing one clears the mark on both.
+        assert_eq!(app.composer.outbox.twin_mark(&kept.id), Some(crate::words::DRAFT_ROW_TWIN_HERE));
+        assert_eq!(app.composer.outbox.twin_mark("x"), Some(crate::words::DRAFT_ROW_TWIN_OTHER));
+        let begin_ask = app
+            .composer
+            .outbox
+            .take_queue()
+            .into_iter()
+            .find_map(|(c, a)| matches!(c, Command::BeginDraft { .. }).then_some(a))
+            .expect("BeginDraft for detached draft");
+        let new_engine: inbox_api::Draft = serde_json::from_value(serde_json::json!({
+            "server": "Local", "other_version": null, "quote": "", "from": "me@work.test", "id": "d-new-here", "account": "work",
+            "revision": 1, "mode": "New",
+            "fields": { "to": [], "cc": [], "bcc": [], "subject": "", "body": "" },
+            "thread": null, "parent_id": null, "refs": [], "attachments": []
+        }))
+        .expect("new engine draft");
+        app.composer.outbox.answer(begin_ask, Ok(Answer::Draft(new_engine)), now);
+        assert_eq!(app.composer.outbox.twin_mark("d-new-here"), Some(crate::words::DRAFT_ROW_TWIN_HERE));
+        assert_eq!(app.composer.outbox.twin_mark("x"), Some(crate::words::DRAFT_ROW_TWIN_OTHER));
+        assert_eq!(app.composer.outbox.tell("d-new-here").as_deref(), Some(crate::words::DRAFT_TWIN_HERE));
+        assert_eq!(app.composer.outbox.tell("x").as_deref(), Some(crate::words::DRAFT_TWIN_OTHER));
+        app.composer.outbox.drop_draft("d-new-here");
+        assert_eq!(app.composer.outbox.twin_mark("d-new-here"), None);
+        assert_eq!(app.composer.outbox.twin_mark("x"), None);
     }
 
     // 2. Taken back in time, then removal SUCCEEDS: in home's Drafts, !went, true notice (no "may already have been sent").

@@ -278,6 +278,10 @@ pub struct App {
     /// What was in doubt in the engine (`NotFound`, `Unclear`, `Maybe`): kept as a draft with
     /// `went: true` if the account goes, left to `ListOutgoing` if the removal fails.
     unsure_left: Vec<crate::compose::Draft>,
+    /// Pairs `(detached_here_id, engine_taken_back_id)` collected when `UndoSend` succeeds during
+    /// account removal: if removal fails, both end up in Drafts and are marked so each says which
+    /// version it is.
+    taken_back_twins: Vec<(String, String)>,
     /// And what it may have: on its way out, and too late to take back.
     may_have_left: Vec<crate::compose::Draft>,
     /// And whether an answer to an invitation was taken back.
@@ -629,6 +633,7 @@ impl App {
             typed_run: typing::Run::default(),
             unsent: Vec::new(),
             unsure_left: Vec::new(),
+            taken_back_twins: Vec::new(),
             may_have_left: Vec::new(),
             answer_unsent: false,
             asked_back: 0,
@@ -2379,12 +2384,16 @@ impl App {
         self.unsure_left.clear();
         self.may_have_left.clear();
         let unsent = std::mem::take(&mut self.unsent);
+        let twins = std::mem::take(&mut self.taken_back_twins);
         let taken_back = unsent.iter().any(|d| !(d.went && d.pending()));
         let mut then = if taken_back { crate::words::TAKEN_BACK_IN_DRAFTS.to_owned() } else { String::new() };
         if std::mem::take(&mut self.answer_unsent) {
             then = format!("{then} {}", crate::words::ANSWER_NOT_SENT).trim_start().to_owned();
         }
         self.composer.outbox.keep_unsent(&account, unsent);
+        if !twins.is_empty() {
+            self.composer.outbox.note_twins(twins);
+        }
         self.not_done_and(account, crate::words::NOT_REMOVED, f, &then);
     }
     fn may_remove(&self) -> bool {
@@ -2989,6 +2998,7 @@ impl App {
         let (sending, left) = self.composer.outbox.take_sending(&account, crate::compose::now_ms());
         (self.unsent, self.unsure_left, self.may_have_left, self.asked_back, self.answer_unsent) =
             (Vec::new(), Vec::new(), left, 0, false);
+        self.taken_back_twins.clear();
         self.accounts.removing.push(account.clone());
         // Separate in-doubt sends (`NotFound`, `Unclear`, `Maybe`: never UndoSend'd, kept as drafts
         // with `went: true` if removed, left to ListOutgoing if removal fails), then what the engine
@@ -5180,6 +5190,7 @@ impl App {
         let other = self.other_account(account);
         let mut unsent = std::mem::take(&mut self.unsent);
         unsent.extend(std::mem::take(&mut self.unsure_left));
+        self.taken_back_twins.clear();
         let mut left = std::mem::take(&mut self.may_have_left);
         // (Removed by another program: nobody asked the engine, and what may have gone says so.)
         let (sending, gone) = self.composer.outbox.take_sending(account, crate::compose::now_ms());
@@ -6353,7 +6364,12 @@ impl App {
             Pending::TakenBack(d) => {
                 match result {
                     // (One sent a second time: the first may have gone.)
-                    Ok(Answer::Draft(back)) => self.unsent.push(crate::compose::Draft { went: d.went || back.went.is_some(), ..*d }),
+                    Ok(Answer::Draft(back)) => {
+                        if d.pending() && back.id != d.id {
+                            self.taken_back_twins.push((d.id.clone(), back.id));
+                        }
+                        self.unsent.push(crate::compose::Draft { went: d.went || back.went.is_some(), ..*d });
+                    }
                     // (An answer to an invitation: that offers its answers again.)
                     Ok(Answer::Undone) => self.answer_unsent = true,
                     Ok(_) | Err(_) if d.pending() => self.unsent.push(crate::compose::Draft { went: true, ..*d }),

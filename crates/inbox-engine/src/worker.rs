@@ -1069,6 +1069,29 @@ attach::clean_partial(&o.profile);
                   let at=s.sends.until().map_or(at,|t|at.max(t));
                   if send_due.as_ref().is_none_or(|(prev,_):&(Instant,String)|at<*prev){send_due=Some((at,a.clone()));}
               }}
+          // A change that failed waits its own time and wakes the account when its next try may come,
+          // without cutting off a round under way, waking before the server's cooldown or Retry backoff,
+          // or crowding other accounts when all sync slots are full.
+          if w.accounts.values().filter(|s| s.job.is_some()).count() < reconnect::PLACES {
+              for (a, s) in &w.accounts {
+                  if !s.writing
+                      && (s.job.is_none() || s.deep)
+                      && s.state != SyncState::SignInNeeded
+                      && !w.proving(a)
+                      && s.refusals == 0
+                      && (w.peers.is_none() || w.fetches(a))
+                      && let Some(until) = s.changes.until()
+                      && w.store.next_write(a, 0)?.is_some()
+                  {
+                      let cool = s.cooldown.lock().unwrap_or_else(|p| p.into_inner()).remaining();
+                      let at = if matches!(s.state, SyncState::Retry { .. }) { until.max(s.due) } else { until };
+                      let at = if cool.is_zero() { at } else { at.max(Instant::now() + cool) };
+                      if send_due.as_ref().is_none_or(|(prev, _): &(Instant, String)| at < *prev) {
+                          send_due = Some((at, a.clone()));
+                      }
+                  }
+              }
+          }
       }
       // A discarded continued draft's server copy goes when its undo window ends.
       let mut clean_due=None;

@@ -21,9 +21,11 @@ impl Held {
     pub(super) fn told(&self) -> Option<(Fault, Duration)> {
         self.why.zip(self.until).map(|(f, t)| (f, t.saturating_duration_since(Instant::now())))
     }
-    /// It failed: `poll` scales the wait (a minute in the app; a test's is short).
+    /// It failed: `poll` scales the wait (5 s in the app, shorter in fast-poll tests), doubled
+    /// after each try up to five minutes.
     pub(super) fn failed(&mut self, poll: Duration, why: Fault) {
-        let wait = (poll / 12 * 2u32.pow(self.tries.min(8))).min(Duration::from_secs(300));
+        let base = (poll / 12).min(Duration::from_secs(5));
+        let wait = (base * 2u32.pow(self.tries.min(8))).min(Duration::from_secs(300));
         let wait = why.retry_after().map_or(wait, |secs| wait.max(Duration::from_secs(secs)));
         self.tries = self.tries.saturating_add(1);
         self.until = Some(Instant::now() + wait);
@@ -44,4 +46,27 @@ impl Held {
 /// connection may drop for this one message or change alone, and the outgoing server is another).
 pub(super) fn of_the_account(f: &Fault) -> bool {
     matches!(f, Fault::AuthRequired | Fault::Credentials | Fault::Storage | Fault::Closed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_wait_starts_at_five_seconds_and_doubles_to_five_minutes() {
+        for poll in [Duration::from_secs(60), Duration::from_secs(3_600)] {
+            let mut h = Held::default();
+            let expected = [5, 10, 20, 40, 80, 160, 300, 300];
+            for secs in expected {
+                let before = Instant::now();
+                h.failed(poll, Fault::Offline);
+                let wait = h.until().expect("until").saturating_duration_since(before);
+                assert!(
+                    wait >= Duration::from_secs(secs).saturating_sub(Duration::from_millis(50))
+                        && wait <= Duration::from_secs(secs) + Duration::from_millis(200),
+                    "poll={poll:?} expected ~{secs}s, got {wait:?}"
+                );
+            }
+        }
+    }
 }

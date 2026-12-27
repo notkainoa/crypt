@@ -16352,6 +16352,44 @@ impl Mail {
         if matches!(&self.notice, Notice::Shown { kind, undo, .. } if its(kind, undo)) {
             self.dismiss_notice(now, &mut fx);
         }
+        // Once the account signs in again or recovers, clear auth/availability download errors on
+        // the open conversation and ask for its missing bodies again so the reader loads by itself.
+        if let Some(a) = account {
+            let before = self.failing_fetch.len();
+            self.failing_fetch.retain(|x| x != a);
+            if self.failing_fetch.len() != before {
+                self.revs.reader += 1;
+            }
+        } else if !self.failing_fetch.is_empty() {
+            self.failing_fetch.clear();
+            self.revs.reader += 1;
+        }
+        let open_matches = self.reader.page.as_ref().is_some_and(|p| account.is_none_or(|a| a == p.key.account));
+        if open_matches {
+            let retry_ids: Vec<String> = self
+                .reader
+                .page
+                .as_ref()
+                .map(|p| {
+                    p.messages
+                        .iter()
+                        .filter(|m| {
+                            self.hydrate_failed.get(&m.header.id).is_some_and(|f| {
+                                matches!(f, Fault::AuthRequired | Fault::Credentials) || f.unavailable()
+                            })
+                        })
+                        .map(|m| m.header.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !retry_ids.is_empty() {
+                for id in retry_ids {
+                    self.hydrate_failed.remove(&id);
+                }
+                self.revs.reader += 1;
+            }
+            self.want_bodies();
+        }
         fx
     }
 
