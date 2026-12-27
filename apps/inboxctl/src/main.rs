@@ -37,7 +37,7 @@ const USAGE: &str = "usage: inboxctl [--profile PATH] [--fixture] COMMAND
   mail draft-show ID | mail draft-list ACCOUNT | mail draft-discard ID REV --confirm | mail outgoing OP | mail undo-send OP | mail submit ID REV (fixture only) | mail retry-send OP (fixture only)
   mail star-check GOOGLE_ACCOUNT MESSAGE_ID | mail receipt OP | mail undo OP [--offline] | account authorize NAME --access modify --paste | account read-only NAME
   credentials file (Linux: allow owner-only password files when no Secret Service is available)\n  help [GROUP [--json]] | control NAME [JSON|-] | mcp [--client ID] (MCP over stdio for an agent) | tool NAME [JSON|-] (one of its tools, as the client inboxctl) | agents | agents allow|stop CLIENT send|manage (allow: typed at a terminal) | agents scope CLIENT [JSON|all|-] (which mail it may see; widening is typed at a terminal) | agents forget CLIENT --confirm
-  serve (run the Linux headless service)\n  service status|stop | service hosts [add|remove NAME] (the names a proxy serves it at, over https) | pair | remote [on|off] | password [--show] [--new] (the background service; a new password signs every device out)\n  sync NAME --once [--pages N] [--timing] | sync NAME --until-caught-up [--timing] | sync --all [--measure-view] | sync --once
+  serve (run the Linux headless service)\n  service status|stop | service hosts [add|remove NAME] (the names a proxy serves it at, over https) | service push-key [add AuthKey_ID.p8 TEAM_ID|remove] (your Apple push key, for notifications on the iPhone) | pair | remote [on|off] | password [--show] [--new] (the background service; a new password signs every device out)\n  sync NAME --once [--pages N] [--timing] | sync NAME --until-caught-up [--timing] | sync --all [--measure-view] | sync --once
   list NAME --scope BOX [--offline] [--counts-only | --ids-only --limit N] | show THREAD --hydrate [--safe] [--limit N] [--diagnose-http] | probe THREAD --direct --expect unread=true|starred=true
   demo init --seed N --at TIMESTAMP --scale N | stats [--expect accounts=N,conversations=N]
   search TEXT --offline | list --scope BOX [--expect-contains ID] | act archive ID --offline | op show ID [--expect STATE] | undo ID --offline";
@@ -176,7 +176,7 @@ fn run(args: &[&str]) -> Result<()> {
             let mut options = inbox_engine::Options::new(path);
             options.demo = false;
             let version = option_env!("CRYPT_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).to_owned();
-            std::process::exit(inbox_server::service::run(inbox_server::service::Config { options, version }));
+            std::process::exit(inbox_server::service::run(inbox_server::service::Config { options, version, quiet: None }));
         }
         ["credentials", "backend"] => {
             println!("{}", if inbox_engine::has_secret_service()? { "keyring" } else { "files" });
@@ -220,7 +220,7 @@ fn run(args: &[&str]) -> Result<()> {
         | ["mail", "draft-discard" | "discard-send" | "draft-cleanup" | "detach", ..]
         | ["account", "old-grant", _, "revoke", ..] | ["remote","off", ..]
         | ["action", _, _, "delete", ..] | ["mail", "act", _, _, _, "trash", ..]
-        | ["service","hosts","remove", ..]) || (command.first() == Some(&"password") && command.contains(&"--new"));
+        | ["service","hosts","remove", ..] | ["service","push-key","remove", ..]) || (command.first() == Some(&"password") && command.contains(&"--new"));
     let command = if destructive {
         command.strip_suffix(&["--confirm"]).ok_or("Add --confirm to confirm this destructive command. Nothing was changed.")?
     } else { command };

@@ -338,12 +338,15 @@ impl Core {
         let Some(served) = self.served() else { return };
         for id in served.auth.by_key() {
             let (gone, _kept) = served.auth.revoke(&id);
+            served.push.signed_out(&gone, None);
             served.pairing.forget(&gone);
         }
     }
 
     fn sign_out(self: &Arc<Self>, served: &Served, id: &str) {
         let (out, _kept) = served.auth.revoke(id);
+        // Disconnected on another Mac: a phone that was lost hears of it here as well.
+        served.push.signed_out(&out, None);
         served.pairing.forget(&out);
         self.devices_gone(&out);
         // Its key too when it has no session here, or never had one: the key alone signs in.
@@ -488,27 +491,35 @@ impl Core {
         self.with(|own| own.list.devices().iter().any(|d| d.key == *key)) == Some(true)
     }
 
+    fn vouches_until_own(own: &Own) -> Option<u64> {
+        if own.removed {
+            return None;
+        }
+        let now = now_ms();
+        let from = if own.alone() {
+            now
+        } else {
+            let compared = own.compared_ms?;
+            // From a clock that was ahead: it says nothing of how long ago that was.
+            if compared > now + SKEW_MS {
+                return None;
+            }
+            compared.min(now)
+        };
+        let until = from + VOUCH.as_millis() as i64;
+        (until > now).then(|| (until / 1000).max(0) as u64)
+    }
+
     /// Until when this server vouches for a device (Unix seconds): a day from when it last compared
     /// lists with another, or from now when it is the only one. None: it has been too long.
     pub fn vouches_until(&self) -> Option<u64> {
-        self.with(|own| {
-            if own.removed {
-                return None;
-            }
-            let now = now_ms();
-            let from = if own.alone() {
-                now
-            } else {
-                let compared = own.compared_ms?;
-                // From a clock that was ahead: it says nothing of how long ago that was.
-                if compared > now + SKEW_MS {
-                    return None;
-                }
-                compared.min(now)
-            };
-            let until = from + VOUCH.as_millis() as i64;
-            (until > now).then(|| (until / 1000).max(0) as u64)
-        })?
+        self.with(Self::vouches_until_own)?
+    }
+
+    /// Whether this Mac is linked to other Macs (mesh on, not removed, not alone) and has been out
+    /// of touch with them for too long to vouch for devices.
+    pub fn apart(&self) -> bool {
+        self.with(|own| !own.removed && !own.alone() && Self::vouches_until_own(own).is_none()) == Some(true)
     }
 
     /// Lists were compared with a member, over a connection that proved its key.
@@ -722,6 +733,7 @@ impl Core {
         let mut gone = Vec::new();
         for id in ended {
             let (out, _kept) = served.auth.revoke(&id);
+            served.push.signed_out(&out, None);
             served.pairing.forget(&out);
             gone.extend(out);
         }
@@ -1088,7 +1100,7 @@ fn read_private(path: &Path, max: u64) -> io::Result<Option<zeroize::Zeroizing<V
 
 /// Written beside itself with mode 0600, flushed, then renamed in: a crash leaves the old file
 /// whole, and the new one is never readable by others.
-fn write_private(profile: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private(profile: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     let random = random::<8>().ok_or_else(|| io::Error::other("no random source"))?;
     let temp = profile.join(format!("{name}.{}.tmp", URL_SAFE_NO_PAD.encode(random)));
@@ -1266,5 +1278,94 @@ fn same(a: &MeshView, b: &MeshView) -> bool {
 /// Waits until the service closes.
 async fn closed(closing: &mut watch::Receiver<bool>) {
     let _said = closing.wait_for(|closing| *closing).await;
+}
+
+#[cfg(test)]
+impl Core {
+    pub(crate) fn set_served_for_test(&self, served: &Arc<Served>) {
+        let _once = self.served.set(Arc::downgrade(served));
+    }
+
+    /// Adds a second Mac to the mesh list and sets `compared_ms` for tests of linked-Mac rules.
+    pub(crate) fn link_peer_for_test(&self, compared_ms: Option<i64>) {
+        let mut state = self.lock();
+        let State::On(own) = &mut *state else { panic!("mesh off") };
+        let (peer, _) = Identity::generate().expect("peer id");
+        own.list
+            .add_server(
+                &own.identity,
+                Server { id: peer.id(), name: "Other Mac".into(), kind: inbox_mesh::Kind::Desktop, key: peer.public(), added_by: own.me(), added_ms: now_ms(), facts: Default::default() },
+            )
+            .expect("add peer");
+        own.compared_ms = compared_ms;
+    }
+
+    pub(crate) fn set_compared_for_test(&self, compared_ms: Option<i64>) {
+        let mut state = self.lock();
+        let State::On(own) = &mut *state else { panic!("mesh off") };
+        own.compared_ms = compared_ms;
+    }
+
+    pub(crate) fn set_removed_for_test(self: &Arc<Self>) {
+        self.told_removed();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::auth::SessionKind;
+
+    #[tokio::test]
+    async fn trust_lost_sends_push_signed_out_for_key_devices() {
+        let dir = std::env::temp_dir().join(format!("aplos-mesh-trust-lost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let served = routes::tests::test_served(&dir).await;
+        served.mesh.set_served_for_test(&served);
+        served.push.set_test_apple_key().await;
+
+        let (id_key, _) = Identity::generate().unwrap();
+        let device = inbox_mesh::device_id(&id_key.public());
+        served.mesh.add_device("iPhone", id_key.public()).unwrap();
+        let until = served.mesh.vouches_until().unwrap();
+        let _session = served.auth.issue_for_key(&device, "iPhone", &id_key.public().text(), until).unwrap().unwrap();
+        served.push.put_test_iphone(&device, &"0a".repeat(32));
+        assert!(served.push.has_phone(&device));
+
+        served.mesh.trust_lost();
+
+        assert!(!served.push.has_phone(&device), "push registration should be forgotten immediately");
+        assert_eq!(served.push.leaving_count(), 1, "signed_out goodbye push should be queued");
+        assert!(served.hub.stop(Duration::from_secs(10)).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn outlived_sends_push_signed_out_for_ended_key_devices() {
+        let dir = std::env::temp_dir().join(format!("aplos-mesh-outlived-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let served = routes::tests::test_served(&dir).await;
+        served.mesh.set_served_for_test(&served);
+        served.push.set_test_apple_key().await;
+
+        let parent = served.auth.issue("Parent", SessionKind::Token, &served.auth.basis(), false).unwrap().unwrap();
+        let (child_key, _) = Identity::generate().unwrap();
+        let child_id = inbox_mesh::device_id(&child_key.public());
+        let child_basis = served.auth.basis().asked_by(parent.device.id.clone());
+        let _child = served.auth.issue_keyed(&child_id, &child_key.public().text(), "Child iPhone", SessionKind::Token, &child_basis, false).unwrap().unwrap();
+        served.push.put_test_iphone(&child_id, &"0b".repeat(32));
+        served.auth.expire_for_test(&parent.device.id);
+        assert!(served.push.has_phone(&child_id));
+
+        served.mesh.outlived();
+
+        assert!(!served.push.has_phone(&child_id), "outlived phone should be forgotten immediately");
+        assert_eq!(served.push.leaving_count(), 1, "signed_out goodbye push should be queued");
+        assert!(served.hub.stop(Duration::from_secs(10)).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 

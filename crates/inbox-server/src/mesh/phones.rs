@@ -835,6 +835,7 @@ async fn all_off(State(served): State<Arc<Served>>, method: Method, headers: Hea
     let mut kept = served.mesh.choose(|c| *c = Choices::default());
     for phone in served.auth.devices().into_iter().filter(|d| d.phone.is_some()) {
         let (gone, saved) = served.auth.revoke(&phone.id);
+        served.push.signed_out(&gone, None);
         served.pairing.forget(&gone);
         served.mesh.devices_gone(&gone);
         kept &= saved.is_ok();
@@ -894,6 +895,7 @@ async fn old_way_off(State(served): State<Arc<Served>>, method: Method, headers:
     let mut kept = true;
     for id in &there {
         let (gone, saved) = served.auth.revoke(id);
+        served.push.signed_out(&gone, None);
         served.pairing.forget(&gone);
         served.mesh.devices_gone(&gone);
         kept &= saved.is_ok();
@@ -1174,5 +1176,81 @@ mod tests {
         for path in ["/auth/phone", "/auth/phone/ask/", "/auth/phone/ask/x", "/api/phone", "/auth/login", "/auth/connect/x"] {
             assert!(!is_path(path), "{path}");
         }
+    }
+
+    async fn send_local(served: &Arc<Served>, method: Method, path: &str, body: Option<serde_json::Value>) -> StatusCode {
+        use std::net::{IpAddr, Ipv4Addr};
+        use tower_service::Service as _;
+
+        let mut app = crate::http::router(served.clone());
+        let places = Arc::new(crate::connections::Places::new(64, served.guard.clone()));
+        let place = places.admit_from(crate::guard::Via::Loopback, IpAddr::V4(Ipv4Addr::LOCALHOST)).expect("admit");
+        let mut builder = axum::extract::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(axum::http::header::HOST, format!("127.0.0.1:{}", served.port))
+            .header(axum::http::header::AUTHORIZATION, "Bearer secret");
+        let body = match body {
+            Some(v) => {
+                builder = builder.header(axum::http::header::CONTENT_TYPE, "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let mut req = builder.body(body).expect("req");
+        req.extensions_mut().insert(place);
+        app.call(req).await.expect("resp").status()
+    }
+
+    #[tokio::test]
+    async fn all_off_sends_push_signed_out() {
+        let dir = std::env::temp_dir().join(format!("aplos-phones-all-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let served = super::super::routes::tests::test_served(&dir).await;
+        served.mesh.set_served_for_test(&served);
+        served.push.set_test_apple_key().await;
+
+        let (key, _) = inbox_mesh::Identity::generate().expect("key");
+        let id = inbox_mesh::device_id(&key.public());
+        served.mesh.add_device("iPhone", key.public()).expect("add");
+        let _session = served.auth.issue_phone(&id, &key.public().text(), "iPhone", "iPhone16,1".into(), &served.auth.basis()).expect("issue").expect("some");
+        served.push.put_test_iphone(&id, &"0c".repeat(32));
+        assert!(served.push.has_phone(&id));
+
+        let st = send_local(&served, Method::DELETE, "/api/phone", None).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        assert!(!served.push.has_phone(&id), "all_off must forget push registration");
+        assert_eq!(served.push.leaving_count(), 1, "all_off must queue signed_out goodbye push");
+        assert!(served.hub.stop(Duration::from_secs(10)).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn old_way_off_sends_push_signed_out() {
+        let dir = std::env::temp_dir().join(format!("aplos-phones-old-way-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let served = super::super::routes::tests::test_served(&dir).await;
+        served.mesh.set_served_for_test(&served);
+        served.push.set_test_apple_key().await;
+
+        // Enable old_way: a .ts.net allowed host, an old-way device, and a new-way phone that has been used.
+        served.auth.set_allowed_hosts(&["mac.tail.ts.net".into()]).expect("hosts");
+        let old = served.auth.issue("Old iPhone", SessionKind::Token, &served.auth.basis(), false).expect("issue").expect("some");
+        served.push.put_test_iphone(&old.device.id, &"0d".repeat(32));
+        let (key, _) = inbox_mesh::Identity::generate().expect("key");
+        let new_id = inbox_mesh::device_id(&key.public());
+        let new_phone = served.auth.issue_phone(&new_id, &key.public().text(), "New iPhone", "iPhone16,1".into(), &served.auth.basis()).expect("issue").expect("some");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(served.auth.verify(&new_phone.token, SessionKind::Token), Some(new_id));
+        assert!(served.push.has_phone(&old.device.id));
+
+        let st = send_local(&served, Method::DELETE, "/api/phone/old_way", Some(serde_json::json!({ "devices": [old.device.id] }))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!served.push.has_phone(&old.device.id), "old_way_off must forget push registration");
+        assert_eq!(served.push.leaving_count(), 1, "old_way_off must queue signed_out goodbye push");
+        assert!(served.hub.stop(Duration::from_secs(10)).await);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

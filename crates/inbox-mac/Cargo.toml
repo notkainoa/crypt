@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+inbox-core.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # The objc2 Rune and rune-mac use (Cargo.lock already has it).
 objc2 = "0.5.2"

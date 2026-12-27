@@ -560,6 +560,14 @@ impl Auth {
         devices.iter().filter(|d| d.key.is_some() && d.by.as_ref().is_some_and(over)).map(|d| d.id.clone()).collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire_for_test(&self, id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = state.file.devices.iter_mut().find(|d| d.id == id) {
+            d.expires_s = 1;
+        }
+    }
+
     /// The device a token was issued to, if its signature holds, it has not expired, that device
     /// is still listed, and it came the way it was made for. seen_ms follows use, and is written
     /// at most once a minute.

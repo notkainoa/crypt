@@ -658,6 +658,7 @@ mod tests {
             mesh,
             streams: std::sync::Arc::default(),
             site: crate::web::Site::find(),
+            push: crate::push::Push::open(&dir, true, None),
             images: None,
             pictures: inbox_store::image_cache::ImageDiskCache::open(&dir),
             port: 1,

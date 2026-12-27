@@ -113,6 +113,71 @@ pub fn intent(subject: &str, text: &str) -> bool {
     INTENT.iter().any(|w| has(&subj, w) || has(&start, w))
 }
 
+/// Strict security guard for sign-in URLs before opening externally:
+/// - Strictly `https://` scheme (no `http:`, `javascript:`, `file:`, `data:`, custom schemes)
+/// - At most 2,048 bytes and no ASCII whitespace or control characters
+/// - No embedded credentials or `@` spoofing in the authority
+/// - No IPv4 / IPv6 literal hosts, no `localhost` / `.local` / `.internal`
+/// - Valid DNS host labels with a public-style alphabetic TLD (or punycode `xn--...`)
+pub fn is_safe_url(url: &str) -> bool {
+    /// The longest there is, in bytes.
+    const LONGEST: usize = 2048;
+    if url.is_empty() || url.len() > LONGEST || url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('[') || authority.contains(']') || authority.contains('\\') {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            match port.parse::<u16>() {
+                Ok(p) if p > 0 => h,
+                _ => return false,
+            }
+        }
+        None => authority,
+    };
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return false;
+    }
+    let low = host.to_ascii_lowercase();
+    if low == "localhost" || low.ends_with(".localhost") || low.ends_with(".local") || low.ends_with(".internal") {
+        return false;
+    }
+    let labels: Vec<&str> = low.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+            return false;
+        }
+    }
+    let Some(tld) = labels.last() else {
+        return false;
+    };
+    let ascii_tld = tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic());
+    let punycode_tld = tld.starts_with("xn--") && tld.len() >= 6;
+    ascii_tld || punycode_tld
+}
+
 /// Whether the subject alone says the mail is a sign-in link.
 pub fn says_link(subject: &str) -> bool {
     let subj = lower(cut(subject, 512));

@@ -22,6 +22,7 @@ pub mod keeper;
 pub mod local;
 pub mod mesh;
 pub mod pairing;
+pub mod push;
 pub mod registration;
 pub mod service;
 pub mod tunnel;

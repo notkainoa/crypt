@@ -10,7 +10,7 @@
 use crate::{Result, Store};
 use inbox_api::LocalClock;
 use inbox_api::know::{days_from_civil, promise, tender, text as know_text};
-use rusqlite::params;
+use rusqlite::{OptionalExtension as _, params};
 use std::collections::{BTreeSet, HashMap};
 
 /// A promise still standing.
@@ -368,17 +368,32 @@ impl Store {
         Ok(out)
     }
 
+    /// Whether any words of a conversation's newest message are here, its plain part's or its HTML's.
+    pub fn newest_has_words(&self, a: &str, conversation: &str) -> Result<bool> {
+        let Some(newest) = self.newest_message(a, conversation)? else { return Ok(false) };
+        Ok(self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM parts WHERE (a,entry)=(?1,?2) AND filename IS NULL AND trim(coalesce(readable,''),' '||char(9,10,13,160))<>'')")?.query_row(params![a, newest.id], |r| r.get(0))?)
+    }
+
+    /// The same of any conversation, by its key. One that isn't here is taken for one that is.
+    pub fn conversation_is_tender(&self, a: &str, conversation: &str) -> Result<bool> {
+        let title: Option<String> = self.db.prepare_cached("SELECT title FROM conversations WHERE (a,id)=(?1,?2)")?.query_row(params![a, conversation], |r| r.get(0)).optional()?;
+        title.map_or(Ok(true), |title| self.is_tender(a, conversation, &title))
+    }
+
     /// Whether a conversation is about something hard, by its subject and its newest messages' own
     /// words, whoever wrote them.
     fn is_tender(&self, a: &str, conversation: &str, subject: &str) -> Result<bool> {
         let mut q = self.db.prepare_cached(&format!(
-            "SELECT e.preview,(SELECT substr(readable,1,{TEXT}) FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NULL ORDER BY p.mime='text/plain' DESC,p.id LIMIT 1)
+            "SELECT e.preview,(SELECT group_concat(substr(readable,1,{TEXT}),char(31)) FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NULL)
              FROM entries e WHERE e.a=?1 AND e.conversation=?2 ORDER BY e.date_ms DESC LIMIT 20"
         ))?;
         let said = q
             .query_map(params![a, conversation], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
-            .map(|r| r.map(|(preview, text)| know_text::own_text(text.as_deref().unwrap_or(&preview))))
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            // Its plain words can be empty, or say less than its HTML: all there is counts. Each part by
+            // itself, as a signature or a quote ends one of them and not the other.
+            .map(|r| r.map(|(preview, text)| text.unwrap_or_default().split('\u{1f}').chain([preview.as_str()]).map(know_text::own_text).collect::<Vec<_>>()))
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .concat();
         Ok(tender::tender(std::iter::once(subject).chain(said.iter().map(String::as_str))))
     }
 

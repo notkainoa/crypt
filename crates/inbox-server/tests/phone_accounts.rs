@@ -361,6 +361,7 @@ impl Mac {
             mesh: core,
             streams: Arc::default(),
             site: web::Site::find(),
+            push: inbox_server::push::Push::open(profile, true, None),
             images: None,
             pictures: inbox_store::image_cache::ImageDiskCache::open(profile),
             port,

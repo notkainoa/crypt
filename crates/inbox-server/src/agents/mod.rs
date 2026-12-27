@@ -22,6 +22,7 @@ mod catalog;
 mod compose;
 mod desktop_preferences;
 pub use desktop_preferences::edited_onto;
+pub(crate) use desktop_preferences::quiet_hours;
 mod mail_controls;
 mod messages;
 mod native_controls;

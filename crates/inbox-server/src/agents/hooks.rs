@@ -1966,6 +1966,7 @@ mod tests {
                 mesh,
                 streams: Arc::default(),
                 site: crate::web::Site::find(),
+                push: crate::push::Push::open(profile, true, None),
                 images: None,
                 pictures: inbox_store::image_cache::ImageDiskCache::open(profile),
                 port: 1,

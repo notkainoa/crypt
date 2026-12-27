@@ -204,7 +204,7 @@ Broadcasts are dropped when a client's queue of 4,096 frames is full. The drops 
 
 ### Keeping the socket alive
 
-The service pings every 20 s. Answer with a pong, or send any frame; 60 s without a frame from the client closes the socket with `1001`. Most WebSocket libraries answer pings themselves. A client that doesn't read what it is sent for 10 s (a second more for each 64 KiB of a large message) is let go. The service also rechecks the credential every second, and before each command: a revoked device, a changed password or a host no longer allowed drops the socket without a close frame.
+The service pings every 20 s, and in between when it wants to know whether a phone's app has just shown new mail. Answer with a pong that carries the ping's own bytes, or send any frame (only such a pong, within 3 s, says that the app is in use); 60 s without a frame from the client closes the socket with `1001`. Most WebSocket libraries answer pings themselves. A client that doesn't read what it is sent for 10 s (a second more for each 64 KiB of a large message) is let go. The service also rechecks the credential every second, and before each command: a revoked device, a changed password or a host no longer allowed drops the socket without a close frame.
 
 A socket that drops is not the service stopping. A client should reconnect with a short backoff (the bundled client starts at 100 ms, doubles to 5 s, and gives up a connect attempt after 5 s), then read `Directory`, the current `View` and any open `Reader` again. A `401` or `403` on the upgrade is final for that credential; do not retry it in a loop. A `hello` with a different `protocol` is also final.
 
@@ -256,6 +256,12 @@ A malformed body is `400` with an empty body; a declared body over 32 MiB is `41
 | POST | `/auth/logout` | any | – | – | 204, 303, 401, 403 |
 | GET | `/auth/connect/{code}` | open | – | the page | 200, 421 |
 | POST | `/auth/connect/{code}` | a live code | form or `{"device":…,"key":…}` | a token, or `303` | 200, 303, 400, 403, 410 |
+| GET | `/api/push` | a device | – | `{key,on,what,times,apple:{on,ready,trouble}}` | 200, 401, 403, 500 |
+| PUT | `/api/push` | a device | `{endpoint,what,times,offset}`, or `{apple,what,codes,show,badge,muted}` | – | 204, 400, 401, 403, 500, 503 |
+| DELETE | `/api/push` | a device | – | – | 204, 401, 403, 500 |
+| GET, PUT, DELETE | `/api/push/key` | local | PUT: `{p8,key_id,team_id}` | GET: `{key_id,team_id}` or `null` | 200, 204, 400, 401, 403, 500 |
+| POST | `/api/push/stop` | open | `{stop}` | – | 204, 400, 403, 408, 413, 500 |
+| GET | `/api/push/news` | a device | – | `{items:[{account,id,from,subject}],total}` | 200, 401, 403, 404, 503 |
 | GET | `/api/mesh` | any | – | the Macs, accounts and devices | 200, 401, 409 |
 | POST | `/api/mesh/invite` | local | – | `{invite,expires_in}` | 200, 401, 403, 409 |
 | POST | `/api/mesh/join/preview` | local | `{invite}` | `{server,plan}` | 200, 400, 401, 403, 409, 410, 502 |
@@ -277,6 +283,18 @@ A malformed body is `400` with an empty body; a declared body over 32 MiB is `41
 | POST | `/auth/key/session` | open | `{device,nonce,signature}` | a token | 200, 400, 401, 408, 409, 413 |
 
 Anything else is the web UI's static files, if this build has them: `GET` and `HEAD` only, signed in, `index.html` for a path whose last part has no dot, `404` when missing, `405` otherwise, `304` for a matching `ETag`. `/api/*` and `/auth/*` never fall through; an unknown one is `404`. Every answer carries a restrictive CSP, `X-Content-Type-Options: nosniff`, a same-origin referrer policy, and `Cache-Control: no-store` unless the answer sets its own.
+
+### Waking a phone (Web Push)
+
+Off for every device until its person turns it on, on that device. `GET /api/push` answers this service's VAPID key (made here, kept in `push.json`; there is no account with anybody), and `PUT /api/push` keeps the subscription's `endpoint` and `what` wakes it: `needs_you` or `all`. Only the push services of Apple, Google, Mozilla and Microsoft are taken as endpoints.
+
+With `times` (up to six, in minutes after midnight) the device is woken only at those, and only if something it wants to hear of has come since the last. Nothing comes early, a sign-in code included: a push outside the times would say by itself that this one was different. They go by the device's own clock: `offset` is its minutes ahead of UTC, which it says again when that changes. If this computer was asleep at a set time, it is made up for within two hours, and after that waits for the next. Without `times`, it is woken as mail comes.
+
+A push has **no body**. The push service sees this computer's internet address, the phone's subscription and the time; never who wrote, what about, how many, or whose mail it is (the contact in the signature is a placeholder). Woken, the phone asks `GET /api/push/news` over its own session and shows that; when it can't reach this computer it says only "New mail". A device with a socket open isn't woken. One that is signed out, or whose push service answers 404 or 410, is forgotten.
+
+### Notifications on the iPhone
+
+The iPhone app is told through Apple's push service, with the person's own push key, given once by a program on this computer (`inboxctl service push-key add AuthKey_ID.p8 TEAM_ID`, removed with `inboxctl service push-key remove --confirm`). What they say is sealed for the phone. [phone-notifications.md](phone-notifications.md) has what you need from Apple, the format and the rules (including `apple.trouble`: `"key"` when Apple refused the key or the keychain couldn't be read, `"app"` when Apple refused the topic, or `"apart"` on a linked Mac while linked Macs have been out of touch for over a day; after Apple refuses the key or topic, it rests and tries once a day and once after a restart). An iPhone hears from the one Mac it is connected to; accounts that only another linked Mac fetches don't notify. What is worth telling is decided in the same place for both kinds of phone: nothing read, archived, warned of or muted.
 
 `GET /api/info` is the one to read first:
 
@@ -722,7 +740,7 @@ These are limits and rough edges in the service as it stands, not instructions t
 
 - **A phone's first connection is through the tunnel or a proxy.** The service binds `127.0.0.1` and refuses `localhost`; the other Macs' listener has no pairing page, so it serves a phone only once its key is known. Either remote access or an allowed host must be set up by a local client first; pairing then returns an `https` URL. If neither is, `urls` is a loopback URL a phone cannot open.
 - **Onboarding needs the Mac app (or another local client).** Turning remote access on is local-only, so a phone cannot set itself up; the app, or a client signed in remotely, makes the pairing code (not a page open on loopback). A pairing code lives five minutes in memory and dies with a service restart. A session the app paired lives 30 days; one a device paired ends with that device's, and is signed out with it. So does a device's key paired through another device's session: once that session is signed out, revoked or over, the key is gone from every Mac and no key session for it is given anywhere. Either then needs another code or the password. There is no refresh token: an app with a key signs itself in again.
-- **No push.** The service has no APNs, webhook or long-poll. A backgrounded app cannot rely on keeping a WebSocket open, so the only catch-up is `NewMail {after}` (plus re-reading `Directory` and `View`); that only reports unread inbox arrivals, not label or read changes.
+- **Push needs the person's own Apple key.** The service sends sealed iPhone notifications through APNs when the person has added their own Apple push key (`inboxctl service push-key add`), and bodyless Web Push wakes via `/api/push`; see [phone-notifications.md](phone-notifications.md) for the format and rules. Without an Apple key (`apple.ready` is false) the iPhone app isn't told of anything while closed, and there is no webhook or long-poll, so a backgrounded app can only catch up with `NewMail {after}` plus re-reading `Directory` and `View`.
 - **Files go up only inside a command.** `POST /api/files` stores bytes and returns an id, but no command accepts that id: it is a download endpoint for the web UI. A phone must put an attachment's bytes in `AttachBytes` as base64, inside the 32 MiB frame. Base64 costs a third, so the practical attachment ceiling is about 24 MiB, well under the engine's 64 MiB. There is no chunked upload for a draft.
 - **Downloaded paths are URLs in a path field.** For a non-local client, `Attachment.path` becomes a relative `/api/files/<id>` in a field typed as a filesystem path. A client has to know to prefix the base URL and send the Bearer header; the `/api/files` offer is one download and five minutes, so a failed transfer needs the `Attachment` command again.
 - **Opening a conversation can take two round trips.** `ReaderWithBodies` returns `"bodies":[[id,null]]` until the message's text is fetched; `Hydrate` fetches one message and answers `"Hydrated"`, then the reader must be asked again (or `RichBody` called). There is no bulk hydrate. The reader's `text` field is `"Here"` or `{"NotFetched":{"parts_known":false}}`, which is easy to mistake for text.

@@ -1,6 +1,7 @@
 //! Embedded on-device backend. The handle neither opens files nor waits for the worker.
 mod ahead;
 pub mod ai;
+pub mod announced;
 mod api;
 pub mod hooks;
 mod knowing;
@@ -31,6 +32,8 @@ pub use source_gmail::oauth::client_callback;
 pub use source_gmail::discover::offline as known_provider;
 #[cfg(target_os = "linux")]
 pub use source_imap::secrets::{enable_file_credentials, has_secret_service};
+/// One secret of this program's, wherever this system keeps them (inbox-server's push key).
+pub use source_imap::secrets::{SecretStore, open_in as open_secret};
 /// Whether this build has the test mode (the `lab` feature): test profiles, loopback servers,
 /// file credentials and the INBOX_TEST_* switches. The release is built without it.
 pub const LAB: bool = cfg!(feature = "lab");

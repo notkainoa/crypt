@@ -76,6 +76,8 @@ pub struct Served {
     pub mesh: Arc<mesh::Core>,
     pub streams: Arc<Streams>,
     pub site: web::Site,
+    /// The phones to tell of new mail.
+    pub push: crate::push::Push,
     /// The reader's public-only fetcher for /api/image; None when no client could be made.
     pub images: Option<reqwest::Client>,
     /// The reader's own store of pictures, asked before a sender's server is.
@@ -111,6 +113,7 @@ pub fn router(served: Arc<Served>) -> Router {
         .route("/auth/connect/{code}", get(connect_form).post(connect_post))
         .merge(crate::mesh::routes::api())
         .merge(crate::agents::routes())
+        .merge(crate::push::routes())
         .fallback(site)
         .layer(middleware::from_fn_with_state(served.clone(), outer))
         .with_state(served)
@@ -354,9 +357,42 @@ fn large(headers: &HeaderMap) -> Result<Option<tokio::sync::SemaphorePermit<'sta
     LARGE.try_acquire().map(Some).map_err(|_| empty(StatusCode::SERVICE_UNAVAILABLE))
 }
 
-/// The event streams and sockets open now, and what each was let in by.
+/// The event streams and sockets open now, and what each was let in by; and when each device's app
+/// was last surely in use; and a word to their sockets to ask them all for a sign of life.
 #[derive(Default)]
-pub struct Streams(Mutex<(u64, BTreeMap<u64, Standing>)>);
+pub struct Streams(Mutex<(u64, BTreeMap<u64, Standing>)>, Mutex<BTreeMap<String, i64>>, tokio::sync::watch::Sender<()>);
+
+/// An app keeps its connection for up to three seconds after it has left the screen (Unix ms, and a
+/// second to be sure). An answer to a question asked this long after something says that it was on
+/// screen after it.
+pub(crate) const LEAVES: i64 = 4_000;
+/// How soon a living app answers a ping. A later answer may be that of a phone that was asleep, and was
+/// woken for a moment.
+const ANSWERS_WITHIN: i64 = 3_000;
+
+/// The pings on one socket that weren't answered yet: their numbers, and when each was sent (Unix ms).
+/// Nothing else is a sign of life: a goodbye, a late answer, or a connection by itself may come from a
+/// phone nobody is looking at.
+#[derive(Default)]
+struct Pings {
+    last: u64,
+    sent: Vec<(u64, i64)>,
+}
+impl Pings {
+    fn ping(&mut self, now: i64) -> Message {
+        self.last += 1;
+        self.sent.retain(|(_, at)| (0..=ANSWERS_WITHIN).contains(&(now - at)));
+        self.sent.push((self.last, now));
+        Message::Ping(Bytes::copy_from_slice(&self.last.to_be_bytes()))
+    }
+    /// When the ping was sent that this answers in time.
+    fn answered(&mut self, number: &[u8], now: i64) -> Option<i64> {
+        let number = u64::from_be_bytes(number.try_into().ok()?);
+        let at = self.sent.iter().position(|(n, _)| *n == number)?;
+        let (_, sent) = self.sent.remove(at);
+        (0..=ANSWERS_WITHIN).contains(&(now - sent)).then_some(sent)
+    }
+}
 
 impl Streams {
     /// The devices with one open now.
@@ -384,6 +420,33 @@ impl Streams {
         open.0 += 1;
         open.1.insert(id, standing.clone());
         Some(Slot { id, streams: self.clone() })
+    }
+
+    /// Whether this client has a stream or socket open now.
+    pub(crate) fn listening(&self, who: &Principal) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).1.values().any(|standing| standing.principal() == who)
+    }
+
+    /// This client answered a ping that was sent then.
+    fn answered(&self, who: &Principal, sent: i64) {
+        if let Principal::Device(device) = who {
+            let _before = self.1.lock().unwrap_or_else(|e| e.into_inner()).insert(device.clone(), sent);
+        }
+    }
+
+    /// Pings every device's socket, in a while: a living app answers at once.
+    pub(crate) fn ask_soon(self: &Arc<Streams>, wait: Duration) {
+        let streams = self.clone();
+        let _asked = tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            streams.2.send_replace(());
+        });
+    }
+
+    /// When a device's app was last surely in use, since this service started: when the last ping was
+    /// sent that it answered in time (Unix ms).
+    pub(crate) fn heard(&self, device: &str) -> Option<i64> {
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).get(device).copied()
     }
 }
 
@@ -541,15 +604,17 @@ async fn devices(State(served): State<Arc<Served>>, method: Method, headers: Hea
 /// when they next check (within a second). A device signs out itself; others, only when it gave the
 /// password: a stolen phone puts nobody out.
 async fn revoke(State(served): State<Arc<Served>>, method: Method, headers: HeaderMap, Extension(at): Extension<Arrival>, Path(id): Path<String>) -> Response {
-    match allow(&served, &method, &headers, &at).await {
-        Ok(Principal::Local | Principal::Password) => {}
-        Ok(Principal::Device(asker)) if served.auth.may_sign_out(&asker, &id) => {}
+    let asker = match allow(&served, &method, &headers, &at).await {
+        Ok(Principal::Local | Principal::Password) => None,
+        Ok(Principal::Device(asker)) if served.auth.may_sign_out(&asker, &id) => Some(asker),
         // Whether there is such a device is not said either.
         Ok(Principal::Device(_)) => return error(StatusCode::FORBIDDEN, "Another device can be signed out in Aplos Mail on a Mac, or after signing in with the password."),
         Ok(Principal::Peer(_)) => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
         Err(response) => return response,
-    }
+    };
     let (gone, kept) = served.auth.revoke(&id);
+    // One that ends itself knows.
+    served.push.signed_out(&gone, asker.as_deref());
     served.pairing.forget(&gone);
     // Their keys go everywhere; one that has a key and never signed in here goes too.
     served.mesh.devices_gone(&gone);
@@ -642,6 +707,15 @@ async fn password_get(State(served): State<Arc<Served>>, method: Method, headers
     json(StatusCode::OK, &PasswordShown { username: crate::USERNAME, password: served.auth.password() })
 }
 
+fn devices_in(served: &Served) -> Vec<String> {
+    served.auth.devices().into_iter().map(|d| d.id).collect()
+}
+/// Those who were signed in before a new password and aren't any more get no notification.
+fn push_ends(served: &Served, before: Vec<String>) {
+    let still = devices_in(served);
+    served.push.signed_out(&before.into_iter().filter(|d| !still.contains(d)).collect::<Vec<_>>(), None);
+}
+
 /// A new password, made here and answered once: what is sent says nothing (`{}` or nothing). Every
 /// session ends, and every pairing code.
 async fn password_set(State(served): State<Arc<Served>>, method: Method, headers: HeaderMap, Extension(at): Extension<Arrival>, body: Body) -> Response {
@@ -656,7 +730,9 @@ async fn password_set(State(served): State<Arc<Served>>, method: Method, headers
     if !bytes.is_empty() && !serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes).is_ok_and(|sent| sent.is_empty()) {
         return empty(StatusCode::BAD_REQUEST);
     }
+    let before = devices_in(&served);
     let made = served.auth.new_password();
+    push_ends(&served, before);
     served.pairing.clear();
     served.mesh.phones.new_password();
     served.mesh.own_devices_gone();
@@ -760,7 +836,9 @@ async fn no_longer_in(served: &Served, method: &Method, headers: &HeaderMap, at:
 async fn converse(socket: &mut WebSocket, connection: &mut Connection, served: &Served, standing: &Standing) -> Option<u16> {
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + RECHECK, RECHECK);
     let mut last_received = tokio::time::Instant::now();
-    let mut last_ping = tokio::time::Instant::now();
+    // The first one goes with the first tick: a short visit is one too.
+    let (mut pings, mut last_ping) = (Pings::default(), None::<tokio::time::Instant>);
+    let mut asked = served.streams.2.subscribe();
     loop {
         tokio::select! {
             message = socket.recv() => {
@@ -798,8 +876,17 @@ async fn converse(socket: &mut WebSocket, connection: &mut Connection, served: &
                     }
                     Message::Binary(_) => return Some(close_code::UNSUPPORTED),
                     Message::Close(_) => return None,
-                    Message::Ping(_) | Message::Pong(_) => {}
+                    Message::Ping(_) => {}
+                    Message::Pong(number) => {
+                        if let Some(sent) = pings.answered(&number, inbox_core::time::now_ms()) {
+                            served.streams.answered(standing.principal(), sent);
+                        }
+                    }
                 }
+            }
+            // The sender lives as long as the service.
+            Ok(()) = asked.changed(), if !standing.principal().is_local() => {
+                send(socket, pings.ping(inbox_core::time::now_ms())).await?;
             }
             text = connection.rx.recv() => {
                 let Some(text) = text else { return Some(close_code::AWAY) };
@@ -809,9 +896,9 @@ async fn converse(socket: &mut WebSocket, connection: &mut Connection, served: &
                 if last_received.elapsed() >= IDLE {
                     return Some(close_code::AWAY);
                 }
-                if last_ping.elapsed() >= PING_EVERY {
-                    send(socket, Message::Ping(Bytes::new())).await?;
-                    last_ping = tokio::time::Instant::now();
+                if last_ping.is_none_or(|at| at.elapsed() >= PING_EVERY) {
+                    send(socket, pings.ping(inbox_core::time::now_ms())).await?;
+                    last_ping = Some(tokio::time::Instant::now());
                 }
             }
         }
@@ -1191,8 +1278,9 @@ async fn setup(State(served): State<Arc<Served>>, Path(code): Path<String>, meth
     };
     let password = form_login(&bytes).password;
     if !(16..=256).contains(&password.len()) || password.chars().any(char::is_control) { return web::setup_page(true); }
+    let before = devices_in(&served);
     match served.auth.setup_password(&id, &digest, password) {
-        Ok(true) => { served.pairing.clear(); served.mesh.own_devices_gone(); redirect("/login") }
+        Ok(true) => { push_ends(&served, before); served.pairing.clear(); served.mesh.own_devices_gone(); redirect("/login") }
         Ok(false) => empty(StatusCode::FORBIDDEN),
         Err(_) => not_saved(),
     }
@@ -1209,6 +1297,7 @@ async fn logout(State(served): State<Arc<Served>>, method: Method, headers: Head
     if let Principal::Device(id) = &principal {
         let gone;
         (gone, kept) = served.auth.revoke(id);
+        served.push.signed_out(&gone, Some(id));
         served.pairing.forget(&gone);
         served.mesh.devices_gone(&gone);
     }
@@ -1485,5 +1574,31 @@ fn hex(byte: &u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_answer_in_time_to_that_very_ping_is_a_sign_of_life() {
+        let number = |ping: Message| if let Message::Ping(n) = ping { n } else { panic!("no ping") };
+        let mut pings = Pings::default();
+        let first = number(pings.ping(100_000));
+        assert_eq!(pings.answered(&first, 100_200), Some(100_000));
+        // Once; and never one without a number, or with one that wasn't given.
+        assert_eq!(pings.answered(&first, 100_300), None);
+        assert_eq!((pings.answered(b"", 100_300), pings.answered(&99_u64.to_be_bytes(), 100_300)), (None, None));
+        // Asleep, and woken a while later: it answers what lay there. The newest of two may count.
+        let (old, new) = (number(pings.ping(120_000)), number(pings.ping(122_000)));
+        assert_eq!((pings.answered(&old, 124_500), pings.answered(&new, 124_500)), (None, Some(122_000)));
+        // The clock was set back meanwhile.
+        let ping = number(pings.ping(130_000));
+        assert_eq!(pings.answered(&ping, 90_000), None);
+        for at in 0..1_000 {
+            let _ping = pings.ping(200_000 + at * 1_000);
+        }
+        assert!(pings.sent.len() <= 4);
     }
 }
