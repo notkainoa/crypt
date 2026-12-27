@@ -155,6 +155,7 @@ fn place(id: &str) -> (Section, &'static str) {
         "mail-opens" => (S::Look, "view-layout-setting"),
         "folder-list" => (S::Look, "sidebar-setting"),
         "row-lines" => (S::Look, "row-lines"),
+        "list-dividers" => (S::Look, "list-dividers"),
         "less-motion" => (S::Look, "reduce-motion"),
         "reset-look" => (S::Look, "reset-appearance"),
         "shortcuts" => (S::Keys, "keymap-preset"),
@@ -876,6 +877,7 @@ fn item<S: AiSettingsHost>(c: &Ctx, id: &str, found: bool) -> Option<El> {
             let words = |r: RowLines| if r == RowLines::Auto { "What fits" } else { r.name() };
             row(None, menu::<S>(k, key, name, RowLines::ALL.iter().map(|&r| (words(r).to_owned(), r == s.row_lines, event(Event::SetRowLines(r)))).collect()))
         }
+        "list-dividers" => switch(None, s.list_dividers, Event::SetListDividers),
         "less-motion" => switch(None, s.reduce_motion, Event::SetReduceMotion),
         "reset-look" => match s.is_appearance_default() {
             // Nothing to put back: only said where it was looked for.
@@ -1288,7 +1290,7 @@ fn page<S: AiSettingsHost>(c: &Ctx, section: Section) -> El {
             .gap(12.0)
             .child(note(k, "Type ; and a snippet's name while you write to put it in.").px(4.0).py(0.0))
             .child(card_box(k, "snippets-group", None, crate::parts::snippets::section::<S>(k, mail, c.composer))),
-        Section::Look => col().key("settings-look").w_full().gap(16.0).children(card::<S>(c, "look-often", &["mode", "colors", "text-size"])).children(card::<S>(c, "look-layout", &["mail-opens", "folder-list", "row-lines", "less-motion"])).children(card::<S>(c, "look-reset", &["reset-look"])),
+        Section::Look => col().key("settings-look").w_full().gap(16.0).children(card::<S>(c, "look-often", &["mode", "colors", "text-size"])).children(card::<S>(c, "look-layout", &["mail-opens", "folder-list", "row-lines", "list-dividers", "less-motion"])).children(card::<S>(c, "look-reset", &["reset-look"])),
         Section::Colors => colors::<S>(c),
         // A sheet of its own (`sheet`).
         Section::Phone => col(),

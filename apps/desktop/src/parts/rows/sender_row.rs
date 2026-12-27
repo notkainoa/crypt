@@ -164,7 +164,12 @@ pub fn sender_row<S: Host>(k: &Kit, mail: &Mail, s: &SenderFold, look: RowLook, 
         let bottom = row().key("bottom").w_full().h(split_row::BOTTOM_LINE).center_y().child(tail);
         let words = col().key("text").grow(1.0).min_w(0.0).gap(split_row::LINES_GAP).child(top).child(bottom);
         let body = row().key("body").w_full().h_full().center_y().children(avatar).child(words);
-        if look.split { split_row::framed(k, body, state, look.density) } else { column::frame_split_a11y(k, column::row_height(look.density, true), state, body) }
+        if look.split {
+            split_row::framed(k, body, state, look.density, look.avatars)
+        } else {
+            let divider = super::bottom_divider_el(k, look.density, true, look.avatars);
+            column::frame_split_a11y(k, column::row_height(look.density, true), state, body, divider)
+        }
     } else {
         let sw = column::sender_width();
         let body = row()
@@ -178,7 +183,8 @@ pub fn sender_row<S: Host>(k: &Kit, mail: &Mail, s: &SenderFold, look: RowLook, 
             .child(who.min_w(sw).max_w(sw * 1.5).mr(column::sender_gap()))
             .child(row().key("tail").grow(1.0).min_w(0.0).center_y().child(tail))
             .child(row().key("meta").w(column::TIME).justify_end().ml(16.0).child(when));
-        column::frame_split_a11y(k, column::row_height(look.density, false), state, body)
+        let divider = super::bottom_divider_el(k, look.density, false, look.avatars);
+        column::frame_split_a11y(k, column::row_height(look.density, false), state, body, divider)
     };
     shown.role("option").label(spoken(mail, s)).expanded(s.open)
 }

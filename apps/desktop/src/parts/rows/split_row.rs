@@ -29,7 +29,9 @@ pub(super) const LINE: f32 = 19.0;
 pub(super) const BOTTOM_LINE: f32 = 22.0;
 pub(super) const LINES_GAP: f32 = 2.0;
 /// How far the row's fill stands in from its pitch, top and bottom.
-const FILL_INSET: f32 = 2.0;
+fn fill_inset() -> f32 {
+    if super::list_dividers_enabled() { 1.5 } else { 2.0 }
+}
 /// The most of a preview a row's one line can show: enough to reach the fade at the line's end
 /// at any width (the narrowest run of letters is about 5 pt each), without shaping a whole message.
 fn preview_chars() -> usize {
@@ -75,9 +77,11 @@ fn surface(k: &Kit, inner: El, state: RowState, beside: bool) -> El {
 }
 
 /// A row that isn't one conversation's (a sender's: sender_row.rs), on the same surface and pitch.
-pub(super) fn framed(k: &Kit, content: El, state: RowState, density: Density) -> El {
-    let inner = row().key("row").w_full().h(row_height(density) - 2.0 * FILL_INSET).pl(super::row_left_pad()).pr(f::end() - f::inset()).radius(theme::depth::row()).cursor(rune::Cursor::Pointer).child(content);
-    col().w_full().px(f::inset()).py(FILL_INSET).child(surface(k, inner, state, false)).arrives_whole().transition(crate::shell::turn::row())
+pub(super) fn framed(k: &Kit, content: El, state: RowState, density: Density, avatars: bool) -> El {
+    let inset_y = fill_inset();
+    let divider = super::bottom_divider_el(k, density, true, avatars);
+    let inner = row().key("row").w_full().h(row_height(density) - 2.0 * inset_y).pl(super::row_left_pad()).pr(f::end() - f::inset()).radius(theme::depth::row()).cursor(rune::Cursor::Pointer).child(content);
+    col().w_full().px(f::inset()).py(inset_y).child(surface(k, inner, state, false)).children(divider).arrives_whole().transition(crate::shell::turn::row())
 }
 
 /// A sender's name's width at the unread weight, kept by name: one shaping a name, not one a
@@ -259,7 +263,8 @@ pub fn thread_row_with_amount<S: Host>(
     let picked = mail.is_picked(&t.key);
     let picking = mail.picking() || picked;
     let words = col().key("text").grow(1.0).min_w(0.0).gap(LINES_GAP).child(top).child(bottom);
-    let inner_h = height - 2.0 * FILL_INSET;
+    let inset_y = fill_inset();
+    let inner_h = height - 2.0 * inset_y;
     let content = if look.avatars {
         let avatar = super::row_avatar(k, mail, t, sent, picked, unread, super::avatar_size(look.density, true)).mr(super::avatar_gap(true));
         row().key("body").w_full().h_full().center_y().child(avatar).child(words)
@@ -275,12 +280,14 @@ pub fn thread_row_with_amount<S: Host>(
     };
     let inner = row().key("row").w_full().h(inner_h).pl(super::row_left_pad()).pr(f::end() - f::inset()).radius(theme::depth::row()).cursor(rune::Cursor::Pointer).child(content);
     let inner = surface(k, inner, state, beside);
+    let divider = super::bottom_divider_el(k, look.density, true, look.avatars);
     // A row that leaves slides out as the full-width list's do, then its room closes.
     col()
         .w_full()
         .px(f::inset())
-        .py(FILL_INSET)
+        .py(inset_y)
         .child(inner)
+        .children(divider)
         .arrives_whole()
         .transition(crate::shell::turn::row())
         .role("option")

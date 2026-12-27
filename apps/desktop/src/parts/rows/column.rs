@@ -55,12 +55,19 @@ pub fn row_height(d: Density, two: bool) -> f32 {
         Density::Default => 0.0,
         Density::Roomy => if two { 6.0 } else { 4.0 },
     };
-    if two { 56.0 + by } else { 38.0 + by }
+    let tuned = super::list_dividers_enabled();
+    if two {
+        (if tuned { 51.0 } else { 56.0 }) + by
+    } else {
+        (if tuned { 36.0 } else { 38.0 }) + by
+    }
 }
 
 /// How far a lone filled row's fill (the cursor's, a pick's) stands in from the row's top and
 /// bottom, so it reads as a quiet lozenge on the line rather than a slab across the row's pitch.
-const FILL_INSET: f32 = 2.0;
+fn fill_inset() -> f32 {
+    if super::list_dividers_enabled() { 1.5 } else { 2.0 }
+}
 
 thread_local! {
     static KEYS_DRIVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -92,8 +99,9 @@ pub fn set_joined(above: bool, below: bool) {
 /// `after` mounts right-aligned interactive siblings (such as always-visible action pills and the
 /// fixed time column) directly in `inner` **after** `content.a11y_hidden()`, outside any clipped
 /// text container so screen readers, hit testing, and pill keycap shadows stay clean.
-fn frame(k: &Kit, height: f32, state: RowState, content: El, after: Vec<El>) -> El {
+fn frame(k: &Kit, height: f32, state: RowState, content: El, after: Vec<El>, divider: Option<El>) -> El {
     let i = theme::ink(k.dark);
+    let inset_y = fill_inset();
     // The row's words are its label (thread_label); its parts aren't read again one by one
     // (appearance 42). The keys and the menu do what they do.
     let (above, below) = JOINED.with(std::cell::Cell::get);
@@ -111,7 +119,7 @@ fn frame(k: &Kit, height: f32, state: RowState, content: El, after: Vec<El>) -> 
     let mut inner = row()
         .key("row")
         .w_full()
-        .h(height - 2.0 * FILL_INSET)
+        .h(height - 2.0 * inset_y)
         .pl(super::row_left_pad())
         .pr(f::end() - f::inset())
         .center_y()
@@ -129,20 +137,21 @@ fn frame(k: &Kit, height: f32, state: RowState, content: El, after: Vec<El>) -> 
             let (top, bottom) = (if above { 0.0 } else { r }, if below { 0.0 } else { r });
             inner = inner.corners([top, top, bottom, bottom]);
         }
-        let join = |top: bool| el().pin(Some(f::inset()), top.then_some(0.0), Some(f::inset()), (!top).then_some(0.0)).h(FILL_INSET).fill(color).a11y_hidden();
+        let join = |top: bool| el().pin(Some(f::inset()), top.then_some(0.0), Some(f::inset()), (!top).then_some(0.0)).h(inset_y).fill(color).a11y_hidden();
         joins.extend(above.then(|| join(true)));
         joins.extend(below.then(|| join(false)));
     }
     // Slide the removed row before its space closes; joined selection corners stay on the inner row.
     // Whole rows: their room opens and closes on the list's own quick spring, not paced as
     // streaming text is (acceptance S4).
-    col().w_full().px(f::inset()).py(FILL_INSET).child(inner).children(joins).arrives_whole().transition(crate::shell::turn::row())
+    col().w_full().px(f::inset()).py(inset_y).child(inner).children(joins).children(divider).arrives_whole().transition(crate::shell::turn::row())
 }
 
 /// Same visual frame as [`frame`], without wrapping `body` in `a11y_hidden()` so a 2-line row can
 /// mark its own text lines `a11y_hidden()` while leaving its right-side action pill sibling live.
-pub(super) fn frame_split_a11y(k: &Kit, height: f32, state: RowState, body: El) -> El {
+pub(super) fn frame_split_a11y(k: &Kit, height: f32, state: RowState, body: El, divider: Option<El>) -> El {
     let i = theme::ink(k.dark);
+    let inset_y = fill_inset();
     let (above, below) = JOINED.with(std::cell::Cell::get);
     let fill = match state {
         RowState::Rest => None,
@@ -152,7 +161,7 @@ pub(super) fn frame_split_a11y(k: &Kit, height: f32, state: RowState, body: El) 
     let mut inner = row()
         .key("row")
         .w_full()
-        .h(height - 2.0 * FILL_INSET)
+        .h(height - 2.0 * inset_y)
         .pl(super::row_left_pad())
         .pr(f::end() - f::inset())
         .radius(theme::depth::row())
@@ -166,11 +175,11 @@ pub(super) fn frame_split_a11y(k: &Kit, height: f32, state: RowState, body: El) 
             let (top, bottom) = (if above { 0.0 } else { r }, if below { 0.0 } else { r });
             inner = inner.corners([top, top, bottom, bottom]);
         }
-        let join = |top: bool| el().pin(Some(f::inset()), top.then_some(0.0), Some(f::inset()), (!top).then_some(0.0)).h(FILL_INSET).fill(color).a11y_hidden();
+        let join = |top: bool| el().pin(Some(f::inset()), top.then_some(0.0), Some(f::inset()), (!top).then_some(0.0)).h(inset_y).fill(color).a11y_hidden();
         joins.extend(above.then(|| join(true)));
         joins.extend(below.then(|| join(false)));
     }
-    col().w_full().px(f::inset()).py(FILL_INSET).child(inner).children(joins).arrives_whole().transition(crate::shell::turn::row())
+    col().w_full().px(f::inset()).py(inset_y).child(inner).children(joins).children(divider).arrives_whole().transition(crate::shell::turn::row())
 }
 
 /// A conversation's message in its hold: the seconds it has left, as its notice and its card
@@ -707,7 +716,7 @@ fn thread_row_marked_amount<S: Host>(
             let avatar = super::row_avatar(k, mail, t, mail.in_sent(), picked, unread, super::avatar_size(look.density, true)).mr(super::avatar_gap(true));
             row().key("body").w_full().h_full().center_y().child(avatar).child(text_col)
         } else {
-            let inner_h = height - 2.0 * FILL_INSET;
+            let inner_h = height - 2.0 * fill_inset();
             row()
                 .key("body")
                 .w_full()
@@ -717,7 +726,8 @@ fn thread_row_marked_amount<S: Host>(
                 .children(picking.then(|| super::pick_slot(k, picked, 19.0)))
                 .child(text_col)
         };
-        (frame_split_a11y(k, height, state, body), plan)
+        let divider = super::bottom_divider_el(k, look.density, true, look.avatars);
+        (frame_split_a11y(k, height, state, body, divider), plan)
     } else {
         // The preview/tail shows only when >= 120 pt remain beside the lead words, subtracting
         // account word, marks, and right-aligned action pills from `one_line_room()`.
@@ -824,7 +834,8 @@ fn thread_row_marked_amount<S: Host>(
             after.push(a.ml(12.0));
         }
         after.push(time_column(mail, t, !searching, tone).ml(time_gap).a11y_hidden());
-        (frame(k, height, state, content, after), plan)
+        let divider = super::bottom_divider_el(k, look.density, false, look.avatars);
+        (frame(k, height, state, content, after, divider), plan)
     };
     el_out
         .role("option")
@@ -856,7 +867,7 @@ pub fn stack_row(k: &Kit, s: &inbox_api::Stack, density: Density, state: RowStat
         )
         .child(el().w(GAP))
         .child(text(s.senders.join(", ")).key("senders").font(ROW_TEXT).color(tone.tail_color).truncate().grow(1.0).shrink());
-    frame(k, row_height(density, false), state, content, Vec::new()).role("option").label(label)
+    frame(k, row_height(density, false), state, content, Vec::new(), super::bottom_divider_el(k, density, false, false)).role("option").label(label)
 }
 
 /// The row that holds back the rest of a section ("21 more"), for an older route.
@@ -871,7 +882,7 @@ pub fn more_row(k: &Kit, hidden: usize, unread: usize, density: Density, state: 
         .center_y()
         .child(text(format!("{hidden} more")).font(weight(ROW_TEXT, 520.0)).color(i.muted))
         .child(icon(&icons::CHEVRON_DOWN, 12.0).color(i.faint));
-    frame(k, row_height(density, false), state, content, Vec::new()).role("option").label(label)
+    frame(k, row_height(density, false), state, content, Vec::new(), super::bottom_divider_el(k, density, false, false)).role("option").label(label)
 }
 
 /// A day's heading ("Today", "Earlier this week", "October"): quiet, on the rows' text edge,
@@ -884,7 +895,8 @@ pub fn header_row(k: &Kit, label: &str, first: bool, density: Density) -> El {
 /// ledger edge (`avatars = false`, e.g. Receipts & Records).
 pub fn header_row_aligned(k: &Kit, label: &str, first: bool, density: Density, avatars: bool) -> El {
     let i = theme::ink(k.dark);
-    let top = if first { 2.0 } else { 22.0 + step(density, 4.0) };
+    let gap = if super::list_dividers_enabled() { 18.0 } else { 22.0 };
+    let top = if first { 2.0 } else { gap + step(density, 4.0) };
     let heading = heading_strip(avatars).role("heading").label(label.to_owned()).child(text(label.to_owned()).font(HEADING_TEXT).color(i.faint).a11y_hidden());
     // Its key names the row under it, so mail landing above that row makes a new heading: gone the
     // frame it's replaced, never fading beside its replacement (a second "Today" for two frames).

@@ -346,9 +346,12 @@ mod tests {
             ("claude thinking", "ai-thinking"),
             ("flag", "shortcuts"),
             ("flagged", "shortcuts"),
+            ("dividers", "list-dividers"),
+            ("separators", "list-dividers"),
         ] {
             assert_eq!(find(q).ids.first(), Some(&id), "{q}: {:?}", find(q));
         }
+        assert!(find("lines").ids.contains(&"list-dividers"), "lines: {:?}", find("lines"));
     }
 
     #[test]

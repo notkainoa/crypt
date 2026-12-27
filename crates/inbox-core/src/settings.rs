@@ -315,6 +315,9 @@ pub struct Settings {
     /// How many lines each conversation row takes in mailbox lists: Auto (by pane width), 2 lines (default), or 1 line.
     #[serde(default)]
     pub row_lines: RowLines,
+    /// Fine 1 px hairline dividers between emails in lists (with tuned row spacing); on by default.
+    #[serde(default = "on")]
+    pub list_dividers: bool,
     /// Split view's list column, in points (`SPLIT_WIDTH_MIN..=SPLIT_WIDTH_MAX`).
     #[serde(default = "split_width", deserialize_with = "clamped_split_width")]
     pub split_width: u16,
@@ -573,6 +576,7 @@ impl Default for Settings {
             never_fold: Default::default(),
             view_layout: ViewLayout::Split,
             row_lines: RowLines::TwoLine,
+            list_dividers: true,
             split_width: SPLIT_WIDTH,
             thread_read_mode: ThreadReadMode::Smart,
             ai_row_summaries: true,
@@ -628,6 +632,7 @@ impl Settings {
             && !self.reduce_motion
             && self.view_layout == ViewLayout::default()
             && self.row_lines == RowLines::default()
+            && self.list_dividers
             && self.changes.get(&self.preset).is_none_or(|c| c.density.is_none())
     }
 
@@ -655,6 +660,7 @@ impl Settings {
         self.reduce_motion = false;
         self.view_layout = ViewLayout::default();
         self.row_lines = RowLines::default();
+        self.list_dividers = true;
         self.change(|c| c.density = None);
     }
 
@@ -854,6 +860,29 @@ mod aplos_tests {
         assert!(!s.is_appearance_default());
         s.reset_appearance();
         assert_eq!(s.row_lines, RowLines::TwoLine);
+        assert!(s.is_appearance_default());
+    }
+
+    #[test]
+    fn list_dividers_defaults_on_persists_and_resets_with_appearance() {
+        let mut s = Settings::default();
+        assert!(s.list_dividers, "Lines between emails must start on");
+        assert!(s.is_appearance_default());
+
+        // Legacy JSON without `list_dividers` defaults to true.
+        let legacy: Settings = serde_json::from_str(r#"{"version":1,"preset":"column"}"#).expect("legacy parses");
+        assert!(legacy.list_dividers);
+
+        // Turning it off persists across save/load and marks appearance modified.
+        s.list_dividers = false;
+        assert!(!s.is_appearance_default());
+        let saved = serde_json::to_string(&s).expect("serialize");
+        let loaded: Settings = serde_json::from_str(&saved).expect("deserialize");
+        assert!(!loaded.list_dividers);
+
+        // Reset appearance restores it back to on.
+        s.reset_appearance();
+        assert!(s.list_dividers);
         assert!(s.is_appearance_default());
     }
 }

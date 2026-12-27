@@ -5,15 +5,18 @@
 //! its foot. Quiet text rows: the current one has a soft fill and heavier type.
 
 use inbox_api::SidebarBucket;
-use inbox_core::{Hotkey, Key, MailScope};
+use inbox_core::MailScope;
 use inbox_core::model::MailboxId;
 use rune::{El, Icon, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
 use crate::host::Host;
-use crate::mail::dir::{self, Rights, Role};
+use crate::mail::dir::{self, Role};
 use crate::mail::{Event, Glyph, Mail, SwitchEntry};
-use crate::parts::{keycap, tooltip};
+use crate::parts::{sidebar_account, tooltip};
+pub use crate::parts::sidebar_account::{
+    account_menu_open, account_menu_popover, set_account_menu_open,
+};
 use crate::theme::{self, ty, weight};
 use crate::theme::Craft as _;
 use crate::{icons, keys};
@@ -23,27 +26,32 @@ pub const WIDTH: f32 = 300.0;
 
 /// Fixed horizontal rhythm for the left sidebar, completely decoupled from the mail tray's width
 /// (`theme::frame::width()`) so opening/closing the trailing Ask sidebar or narrowing the mail
-/// pane never shifts left-sidebar icons, labels, account picker, or footer rows.
+/// pane never shifts left-sidebar icons, labels, account header, or footer rows.
 const NAV_INSET: f32 = 6.0;
-const NAV_ROW_PL: f32 = 15.0; // Matches desktop `dot_x() - inset() - 9.0` (30 - 6 - 9)
-const NAV_ROW_GAP: f32 = 7.0; // Matches desktop `(text_x() - dot_x() - 9.0).max(6.0)` (46 - 30 - 9)
-const NAV_TEXT_X: f32 = 40.0; // Matches desktop `text_x() - inset()` (46 - 6)
-const NAV_LINE_X: f32 = 23.5; // Matches desktop `dot_x() - inset() - 0.5` (30 - 6 - 0.5)
+const NAV_ROW_PL: f32 = 15.0;
+const NAV_ROW_PR: f32 = 14.0;
+const NAV_ROW_GAP: f32 = 10.0;
+const NAV_ROW_RADIUS: f32 = 8.0;
+const NAV_ICON_SIZE: f32 = 14.5;
+const NAV_ROW_STACK_GAP: f32 = 2.0;
+const NAV_TEXT_X: f32 = 43.0;
+const NAV_LINE_X: f32 = 23.5;
+const NAV_ACTIVE_WEIGHT: f32 = 560.0;
+const NAV_REST_WEIGHT: f32 = 420.0;
 /// Leading X offset (inside window gutter) for the docked sidebar toggle when no macOS traffic
 /// lights sit beside it, invariant across mail-pane width changes.
 pub const TOGGLE_LEAD: f32 = 14.0; // Matches desktop `dot_x() - target() / 2.0` (30 - 16)
 
 /// Trailing inset inside the docked sidebar head (`nav-pinned-head`) for the right-aligned
-/// sidebar toggle button, matching `account_picker`'s trailing edge in both floating-tray
+/// sidebar toggle button, matching `account_header`'s trailing edge in both floating-tray
 /// (`NAV_INSET = 6pt`) and flush-canvas (`NAV_INSET + GUTTER = 14pt`) themes.
 pub fn pinned_toggle_inset() -> f32 {
     NAV_INSET + if theme::depth::flush_canvas() { theme::depth::GUTTER } else { 0.0 }
 }
 
-/// Sidebar control row height: touch-sized only on genuine touch devices (`finger()`), never
-/// shifting when a desktop mail tray temporarily narrows beside the Ask sidebar.
-fn nav_target() -> f32 {
-    if theme::frame::finger() { 40.0 } else { 32.0 }
+/// Sidebar row height: 35 pt on desktop (airy quiet rhythm), 42 pt on touch devices.
+fn nav_row_height() -> f32 {
+    if theme::frame::finger() { 42.0 } else { 35.0 }
 }
 
 thread_local! {
@@ -141,6 +149,7 @@ pub fn primary_mod_held() -> bool {
 pub fn on_window_blur() -> bool {
     let mod_changed = set_primary_mod_held(false);
     let hover_changed = HOVER_DWELL.with_borrow_mut(HoverDwell::clear);
+    sidebar_account::set_account_menu_open(false);
     mod_changed || hover_changed
 }
 
@@ -407,10 +416,6 @@ pub fn bucket_at(at: [f32; 2]) -> Option<SidebarBucket> {
     BUCKET_RECTS.with_borrow(|m| m.iter().find(|(_, [x, y, w, h])| at[0] >= *x && at[0] < x + w && at[1] >= *y && at[1] < y + h).map(|(b, _)| *b))
 }
 
-/// A sidebar row's height.
-const ROW: f32 = 32.0;
-/// The foot's glyph buttons beside Try again: the 28 pt target the app keeps.
-const SMALL: f32 = 28.0;
 /// How far a nested label steps in.
 const NEST: f32 = 16.0;
 
@@ -440,16 +445,11 @@ fn bucket_glyph(bucket: SidebarBucket) -> &'static Icon {
     }
 }
 
-fn count(k: &Kit, n: usize, strong: bool, current: bool) -> El {
+fn count(k: &Kit, n: usize, _strong: bool, current: bool) -> El {
     let i = theme::ink(k.dark);
-    let color = if current {
-        i.text
-    } else if strong {
-        i.muted
-    } else {
-        i.faint
-    };
-    text(dir::grouped(n)).key("count").font(if strong || current { weight(ty::META, 560.0) } else { ty::META }).color(color).a11y_hidden()
+    let color = if current { i.muted } else { i.faint };
+    let font = rune::TextStyle::new(12.0, 440.0).lh(16.0).features("'tnum' 1");
+    text(dir::grouped(n)).key("count").font(font).color(color).a11y_hidden()
 }
 
 /// Rounded-square number badge (`[1]`..`[0]`) that replaces a numbered sidebar row's left icon
@@ -537,6 +537,19 @@ fn nav_row_with_shortcut(
         .flatten()
         .filter(|_| is_hover_revealed(&key))
         .map(|d| hover_shortcut_caps(k, d, current));
+    let label_color = if current { i.text } else { i.muted };
+    let label_font = weight(ty::NAV, if current { NAV_ACTIVE_WEIGHT } else { NAV_REST_WEIGHT });
+    let mut label_text = text(label.to_owned())
+        .key("label")
+        .font(label_font)
+        .color(label_color)
+        .truncate()
+        .shrink()
+        .min_w(0.0)
+        .a11y_hidden();
+    if !current {
+        label_text = label_text.group_color(i.text);
+    }
     let label_wrap = row()
         .key("label-wrap")
         .grow(1.0)
@@ -544,7 +557,7 @@ fn nav_row_with_shortcut(
         .min_w(0.0)
         .gap(7.0)
         .center_y()
-        .child(text(label.to_owned()).key("label").font(ty::NAV).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden())
+        .child(label_text)
         .children(hover_caps);
     let hover_key = key.clone();
     let mut r = row()
@@ -554,14 +567,14 @@ fn nav_row_with_shortcut(
         .focusable(true)
         .focus_ring(2.0, -2.0, i.accent)
         .w_full()
-        .h(nav_target())
+        .h(nav_row_height())
         // Fixed horizontal rhythm independent of the mail tray's width.
         .pl(NAV_ROW_PL)
-        .pr(12.0)
+        .pr(NAV_ROW_PR)
         .gap(NAV_ROW_GAP)
         .center_y()
-        // Concentric with the sheet it's in (theme::depth).
-        .radius(theme::depth::row())
+        .radius(NAV_ROW_RADIUS)
+        .hover_group()
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(row().key("lead").size(18.0, 18.0).center().child(lead_el).a11y_hidden())
@@ -599,9 +612,6 @@ fn style_nav_row(k: &Kit, r: El, selected: bool, soft_current: bool) -> El {
     }
 }
 
-/// Quiet vertical gap separating the primary triage buckets from the mail archive/utility rows.
-const SECTION_GAP: f32 = 12.0;
-
 /// A top-level Aplos bucket or virtual place row (Later, Receipts & Records, Newsletters,
 /// Other, All mail).
 #[allow(clippy::too_many_arguments)]
@@ -621,7 +631,10 @@ fn place_row<S: Host>(
     let i = theme::ink(k.dark);
     let current = mail.finder().is_none() && scope.as_ref().is_some_and(|s| *s == mail.route().scope);
     let switcher_open = matches!(mail.overlay(), crate::mail::Overlay::Switcher { .. });
-    let lead = icon(glyph_icon, 16.0).color(if current { i.text } else { i.muted });
+    let mut lead = icon(glyph_icon, NAV_ICON_SIZE).color(if current { i.text } else { i.faint });
+    if !current {
+        lead = lead.group_color(i.text);
+    }
     let trailing = (unread > 0).then(|| count(k, unread, strong, current));
     let a11y_label = if unread > 0 { format!("{label}, {unread} unread") } else { label.to_owned() };
     let bucket_for_drop = scope.as_ref().and_then(dir::bucket_of);
@@ -692,7 +705,10 @@ fn entry_row<S: Host>(
     // Labels and folders are words alone: thirty of the same glyph would only be noise.
     let lead = match e.glyph {
         Glyph::Account | Glyph::Label | Glyph::Folder => el(),
-        g => icon(glyph(g), 16.0).color(if current { i.text } else { i.muted }),
+        g => {
+            let ic = icon(glyph(g), NAV_ICON_SIZE).color(if current { i.text } else { i.faint });
+            if !current { ic.group_color(i.text) } else { ic }
+        }
     };
     let shown_label = label_override.unwrap_or(&e.label);
     let number = number_override.or_else(|| is_inbox.then(|| mail.inbox_number(&e.scope)));
@@ -941,7 +957,17 @@ const SECTION_IN: f32 = 6.0;
 /// opens its labels under it, or closes them.
 fn section_row<S: Host>(k: &Kit, word: &str, open: bool) -> El {
     let i = theme::ink(k.dark);
-    let lead = icon(if word == "Folders" { &glyphs::FOLDER } else { &icons::TAG }, 16.0).color(i.muted);
+    let lead = icon(if word == "Folders" { &glyphs::FOLDER } else { &icons::TAG }, NAV_ICON_SIZE)
+        .color(i.faint)
+        .group_color(i.text);
+    let lbl = text(word.to_owned())
+        .key("label")
+        .font(weight(ty::NAV, NAV_REST_WEIGHT))
+        .color(i.muted)
+        .group_color(i.text)
+        .truncate()
+        .shrink()
+        .a11y_hidden();
     row()
         .key("nav-labels-row")
         .role("button")
@@ -950,14 +976,15 @@ fn section_row<S: Host>(k: &Kit, word: &str, open: bool) -> El {
         .focusable(true)
         .focus_ring(2.0, -2.0, i.accent)
         .w_full()
-        .h(nav_target())
+        .h(nav_row_height())
         .pl(NAV_ROW_PL)
-        .pr(12.0)
+        .pr(NAV_ROW_PR)
         .gap(NAV_ROW_GAP)
         .center_y()
-        .radius(theme::depth::row())
+        .radius(NAV_ROW_RADIUS)
         .hover(i.hover)
         .press(i.pressed)
+        .hover_group()
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(row().key("lead").size(18.0, 18.0).center().child(lead).a11y_hidden())
@@ -967,104 +994,11 @@ fn section_row<S: Host>(k: &Kit, word: &str, open: bool) -> El {
                 .min_w(0.0)
                 .gap(6.0)
                 .center_y()
-                .child(text(word.to_owned()).key("label").font(ty::NAV).color(i.text).truncate().shrink().a11y_hidden())
+                .child(lbl)
                 // One chevron, turning down as the labels open (`DISCLOSE`).
                 .child(icon(&icons::CHEVRON_RIGHT, 10.0).key("nav-labels-chevron").color(i.faint).rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 }).rotate_motion(DISCLOSE).a11y_hidden()),
         )
         .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::ToggleLabelSection, tx))
-}
-
-/// The picker's key, which its menu drops from.
-const ACCOUNT_PICKER: &str = "nav-account-picker";
-
-/// An account's SF Symbol in the native menu: its initial in a filled circle, as an avatar.
-fn initial_symbol(name: &str) -> String {
-    let c = name.chars().find(|c| c.is_ascii_alphanumeric()).map_or('a', |c| c.to_ascii_lowercase());
-    format!("{c}.circle.fill")
-}
-
-/// A name with its number, as the menu says it: "Personal (25)".
-fn with_number(name: &str, n: usize) -> String {
-    if n > 0 { format!("{name} ({})", crate::mail::dir::grouped(n)) } else { name.to_owned() }
-}
-
-/// The sidebar's top: which account it shows, a pop-up button over the native menu. All
-/// accounts (the default) shows the cross-account places; an account its own inbox, places and
-/// labels. Choosing one goes to its inbox (All accounts: Inbox), the drawer staying open.
-fn account_picker<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
-    let dir = mail.directory();
-    if dir.accounts.is_empty() {
-        return None;
-    }
-    let i = theme::ink(k.dark);
-    let many = dir.accounts.len() > 1;
-    let current = if many { mail.sidebar_account().map(str::to_owned) } else { Some(dir.accounts[0].info.id.clone()) };
-    let name = current.as_deref().and_then(|id| dir.account(id)).map_or_else(|| "All accounts".to_owned(), |a| a.info.name.clone());
-    // The menu: All accounts, each account (its initial as an avatar, its inbox's number, ⌥⌘1, ⌥⌘2…),
-    // then Add Account… and Manage Accounts….
-    let mut items: Vec<(String, String, String, Option<char>)> = Vec::new();
-    let mut scopes: Vec<(String, MailScope)> = Vec::new();
-    for (n, scope, _, _) in crate::mail::commands::account_choices(mail) {
-        let digit = char::from_digit(n as u32 + 1, 10).filter(|_| n < 9);
-        let (id, title, symbol) = if n == 0 {
-            ("@all".to_owned(), with_number("All accounts", mail.inbox_number(&MailScope::Inboxes).0), "person.2.circle.fill".to_owned())
-        } else {
-            let a = &dir.accounts[n - 1];
-            (a.info.id.clone(), with_number(&a.info.name, mail.inbox_number(&scope).0), initial_symbol(&a.info.name))
-        };
-        scopes.push((id.clone(), scope));
-        items.push((id, title, symbol, digit));
-    }
-    if !many {
-        let a = &dir.accounts[0];
-        items.push((a.info.id.clone(), with_number(&a.info.name, mail.inbox_number(&MailScope::Inboxes).0), initial_symbol(&a.info.name), None));
-    }
-    let selected = current.unwrap_or_else(|| "@all".to_owned());
-    let b = row()
-        .key(ACCOUNT_PICKER)
-        .role("button")
-        .label(format!("Account: {name}"))
-        .focusable(true)
-        .focus_ring(2.0, -2.0, i.accent)
-        .w_full()
-        .h(nav_target())
-        .pl(NAV_ROW_PL)
-        .pr(10.0)
-        .gap(NAV_ROW_GAP)
-        .center_y()
-        .radius(theme::depth::row())
-        .hover(i.hover)
-        .press(i.pressed)
-        .hover_group()
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-        .cursor(rune::Cursor::Pointer)
-        .child(row().size(18.0, 18.0).center().child(icon(if selected == "@all" { &icons::ACCOUNTS } else { &icons::ACCOUNT }, 16.0).color(i.muted)).a11y_hidden())
-        .child(text(name).font(ty::NAV_CURRENT).color(i.text).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
-        .child(icon(&icons::SELECTOR, 14.0).color(i.faint).group_color(i.muted).a11y_hidden())
-        .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
-            let mut menu = rune::PopupMenu::new().selected(&selected);
-            for (id, title, symbol, digit) in &items {
-                let mut item = rune::PopupItem::new(id.clone(), title.clone()).checked(*id == selected).symbol(symbol.clone());
-                if let Some(shortcut) = digit.and_then(|d| format!("alt+mod+{d}").parse::<rune::Shortcut>().ok()) {
-                    item = item.key_equivalent(shortcut);
-                }
-                menu = menu.item(item);
-            }
-            menu = menu.separator().item(rune::PopupItem::new("@add", "Add Account…").symbol("plus")).item(rune::PopupItem::new("@manage", "Manage Accounts…").symbol("gearshape"));
-            let scopes = scopes.clone();
-            tx.popup_menu(menu, ACCOUNT_PICKER, move |s: &mut S, picked, tx| match picked {
-                Some("@add") => s.send(Event::AddAccount, tx),
-                Some("@manage") => s.send(Event::OpenSettings, tx),
-                Some(id) => {
-                    if let Some((_, scope)) = scopes.iter().find(|(a, _)| a == id) {
-                        s.send(Event::SetScope(scope.clone()), tx);
-                    }
-                }
-                None => {}
-            });
-        });
-    // A well in the sheet, as search's and the splits' are: it reads as a control, not a place.
-    Some(k.interactive(theme::craft::well(b, k.dark)))
 }
 
 /// Whether any account can write (a read-only Google account offers it, and asks to allow
@@ -1081,7 +1015,13 @@ pub fn can_compose(mail: &Mail) -> bool {
 fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
     let i = theme::ink(k.dark);
     // A growth stack, so the Labels row's labels fold open and shut (`fold_glide`).
-    let mut body = col().key("nav-body").w_full().px(NAV_INSET).pb(16.0).growth(rune::GrowthSpec { spring: crate::shell::turn::GAP, edge: rune::edge::NO_MASK });
+    let mut body = col()
+        .key("nav-body")
+        .w_full()
+        .px(NAV_INSET)
+        .pb(16.0)
+        .gap(NAV_ROW_STACK_GAP)
+        .growth(rune::GrowthSpec { spring: crate::shell::turn::GAP, edge: rune::edge::NO_MASK });
     let entries = mail.switcher_entries();
     let seen = shown(mail, &entries);
     // Dynamic ⌘1..⌘0 (Ctrl+1..Ctrl+0 off macOS) shortcut map in exact top-to-bottom visible order.
@@ -1098,7 +1038,7 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
     let mut inbox_row: Option<El> = None;
     let mut mail_rows: Vec<(u8, El)> = Vec::new();
     // The labels and folders, gathered under the Labels row.
-    let mut labels = col().key("nav-labels").w_full();
+    let mut labels = col().key("nav-labels").w_full().gap(1.0);
     for show in seen {
         let (n, open) = match show {
             Shown::Entry(n, open) => (n, open),
@@ -1129,10 +1069,29 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
         let (rank, label_override) = mail_row_rank_and_label(e);
         mail_rows.push((rank, entry_row::<S>(k, mail, n, e, open, digit, ctrl_overlay, label_override, None)));
     }
+    mail_rows.sort_by_key(|(rank, _)| *rank);
+
     if let Some(row_el) = inbox_row {
         body = body.child(row_el);
     }
     let has_accounts = !mail.directory().accounts.is_empty();
+    let all_mail_row = has_accounts.then(|| {
+        let all_sc = all_mail_scope();
+        place_row::<S>(
+            k,
+            mail,
+            "nav-all-mail",
+            &icons::ALL_MAIL,
+            "All mail",
+            Some(all_sc),
+            0,
+            false,
+            shortcut_map.get("nav-all-mail").copied(),
+            ctrl_overlay,
+            None,
+        )
+    });
+
     if has_accounts {
         // Later (Snoozed / Reminders).
         body = body.child(place_row::<S>(
@@ -1149,6 +1108,7 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
             // Not "Remind me", which would set one on whichever email is under the cursor.
             Some(Event::LaterIsEmpty),
         ));
+        body = body.child(sidebar_account::group_divider(k, "nav-buckets-gap"));
         // Aplos sidebar buckets: Receipts & Records, Newsletters, Other (unread badge).
         for bucket in SidebarBucket::BUCKETS {
             let unread = mail.directory().bucket_unread(bucket);
@@ -1167,40 +1127,52 @@ fn nav_scroll<S: Host>(k: &Kit, mail: &Mail, keys: bool) -> El {
                 None,
             ));
         }
-        // Mail section: All mail, Done (Archive), Drafts, Sent, (Scheduled), Starred, Spam, Trash.
-        let all_sc = all_mail_scope();
-        body = body.child(el().key("nav-mail-gap").h(SECTION_GAP).a11y_hidden());
-        body = body.child(place_row::<S>(
-            k,
-            mail,
-            "nav-all-mail",
-            &icons::ALL_MAIL,
-            "All mail",
-            Some(all_sc),
-            0,
-            false,
-            shortcut_map.get("nav-all-mail").copied(),
-            ctrl_overlay,
-            None,
-        ));
     }
-    mail_rows.sort_by_key(|(rank, _)| *rank);
-    for (_, row_el) in mail_rows {
-        body = body.child(row_el);
-    }
-    if let Some((word, open)) = mail.labels_section() {
-        body = body.child(section_row::<S>(k, word, open));
-        // Its labels fold open under it and shut into it: the row's room glides (a disclosure's
-        // spring), the labels fade in a few points down from their places as it opens.
-        let labels = if open {
-            // A hairline down from the row's glyph, along its labels.
-            let x = NAV_LINE_X;
-            labels.pt(2.0).pb(2.0).child(el().key("nav-labels-line").pin(Some(x), Some(4.0), None, Some(4.0)).w(1.0).fill(i.rule).transition(label_in()).a11y_hidden())
+
+    let build_labels = |body: El| -> El {
+        if let Some((word, open)) = mail.labels_section() {
+            let labels_block = if open {
+                labels
+                    .pt(2.0)
+                    .pb(2.0)
+                    .child(el().key("nav-labels-line").pin(Some(NAV_LINE_X), Some(4.0), None, Some(4.0)).w(1.0).fill(i.rule).transition(label_in()).a11y_hidden())
+            } else {
+                labels
+            };
+            body.child(section_row::<S>(k, word, open))
+                .child(labels_block.clip_rounded(0.0).fold_glide(DISCLOSE))
         } else {
-            labels
-        };
-        body = body.child(labels.clip_rounded(0.0).fold_glide(DISCLOSE));
+            body
+        }
+    };
+
+    // Five calm groups parted by fine full-width hairlines:
+    // 1. Inbox, Later
+    // 2. Receipts & Records, Newsletters, Other
+    // 3. All mail, Done, Drafts, Sent, (Scheduled), Starred
+    // 4. Labels & folders
+    // 5. Spam, Trash
+    let (main_mail, junk_trash): (Vec<_>, Vec<_>) = mail_rows.into_iter().partition(|(rank, _)| *rank < 6);
+    if all_mail_row.is_some() || !main_mail.is_empty() {
+        body = body.child(sidebar_account::group_divider(k, "nav-mail-gap"));
+        if let Some(all_el) = all_mail_row {
+            body = body.child(all_el);
+        }
+        for (_, row_el) in main_mail {
+            body = body.child(row_el);
+        }
     }
+    if mail.labels_section().is_some() {
+        body = body.child(sidebar_account::group_divider(k, "nav-labels-gap"));
+        body = build_labels(body);
+    }
+    if !junk_trash.is_empty() {
+        body = body.child(sidebar_account::group_divider(k, "nav-trash-gap"));
+        for (_, row_el) in junk_trash {
+            body = body.child(row_el);
+        }
+    }
+
     let scroll = col()
         .key("nav-scroll")
         .role("navigation")
@@ -1246,10 +1218,10 @@ fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, t
                 .min_h(0.0)
                 .pt(NAV_INSET)
                 .clip_rounded(theme::depth::TRAY)
-                // The account picker stands over the places, still as they scroll.
-                .children(account_picker::<S>(k, mail).map(|p| row().w_full().px(NAV_INSET).pb(6.0).child(p)))
+                // The account header stands over the places, still as they scroll.
+                .children(sidebar_account::account_header::<S>(k, mail, true))
                 .child(k.scroll_bar(scroll))
-                .child(foot::<S>(k, mail, accounts, WIDTH, update)),
+                .child(foot::<S>(k, mail, accounts, update)),
         );
     // Modal on the visible sheet itself (not the padded outer wrapper), so clicks above the
     // drawer over the band (drawer button, tab pills) or in the outer gutters count as outside
@@ -1298,13 +1270,12 @@ pub fn mount<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
     layer.push(panel.absolute(0.0, 0.0));
 }
 
-/// The foot: the account (one of the person's own) and Settings.
 /// The foot, with the mail store's state over it: the disk full, damage seen while running,
 /// mail downloading again after a repair (quiet lines), or what a repair couldn't keep (a
 /// notice that stays until OK).
-fn foot<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, width: f32, update: bool) -> El {
+fn foot<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, update: bool) -> El {
     let i = theme::ink(k.dark);
-    let body = foot_body::<S>(k, mail, accounts, width);
+    let body = sidebar_account::footer::<S>(k, mail, accounts, update);
     let dir = mail.directory();
     // One quiet line each, nothing modal: what still works is the point.
     let quiet = |key: &str, words: &str| row().key(key.to_owned()).w_full().px(20.0).pt(8.0).child(text(words.to_owned()).font(ty::META).color(i.muted).wrap().w_full()).role("status");
@@ -1381,11 +1352,6 @@ fn foot<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, wid
         }
         _ => {}
     }
-    // A new version ready: Restart to update, its dot where the rows' glyphs stand, its words on
-    // theirs.
-    if update {
-        lines.push(row().key("nav-update-wrap").w_full().px(NAV_INSET).pt(8.0).child(crate::parts::bar::update_line::<S>(k, "nav-update", NAV_ROW_PL + 6.0, NAV_ROW_GAP + 6.0)));
-    }
     if lines.is_empty() {
         return body;
     }
@@ -1408,383 +1374,6 @@ fn downloading_on_metered(mail: &Mail) -> bool {
 
 /// Said in the sidebar's foot and Settings while the disk is full.
 pub const DISK_FULL: &str = "The disk is full. Mail already here still reads; free some space to keep syncing.";
-
-/// How an account whose mail has stopped stands, in a word that always fits.
-fn stopped_word(mail: &Mail) -> &'static str {
-    if mail.directory().offline() { "Offline" } else { crate::words::NOT_UPDATING_SHORT }
-}
-
-fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, width: f32) -> El {
-    let i = theme::ink(k.dark);
-    let dir = mail.directory();
-    let settings_keys = keys::label(&Hotkey::primary(Key::Char(',')));
-    let mut foot = row().key("nav-foot").w_full().px(NAV_INSET).pt(8.0).pb(12.0).gap(4.0).center_y();
-    // While the mail is the demo's, what it is and adding one's own sit at the foot, in sight.
-    let demo = (dir.ready && dir.demo()).then(|| {
-        let add = row()
-            .key("nav-add-account")
-            .role("button")
-            .label("Add account")
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .h(theme::frame::target())
-            .px(12.0)
-            .center_y()
-            .radius(8.0)
-            .craft_key(k.dark)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-            .child(text("Add account").font(weight(ty::NAV, 520.0)).color(i.text).a11y_hidden())
-            .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::AddAccount, tx));
-        col()
-            .key("nav-demo")
-            .w_full()
-            .px(20.0)
-            .pt(10.0)
-            .pb(4.0)
-            .gap(10.0)
-            // A fact, not instructions (appearance 60): the button says the rest.
-            .child(text("Demo mail").font(ty::UI).color(i.muted).w_full())
-            .child(row().child(k.interactive(add)))
-    });
-    // No account yet: the foot is Settings alone (the one action is in the pane).
-    if dir.none() {
-        let settings = k.interactive(
-            nav_row(k, "nav-settings".into(), icon(&icons::GEAR, 16.0).color(i.muted), "Settings", false, Some(keycap::words_for(k, &Hotkey::primary(Key::Char(',')))))
-                .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx)),
-        );
-        return col().key("nav-foot-all").w_full().child(foot.child(settings));
-    }
-    // The account the line over the list has a Try again for.
-    let offered = mail.stopped_line().and_then(|l| match l.action {
-        crate::mail::stopped::StoppedAction::PutRight(crate::mail::UndoRef::Retry(id)) => Some(id),
-        _ => None,
-    });
-    match dir.accounts.as_slice() {
-        [a] if !dir.demo() => {
-            let read_only = Rights::of(a).read_only();
-            // Where its mail stands, only when that's news. A failure that will retry by itself is a
-            // quiet fact; only what needs the person (signing in again, a certificate) is
-            // emphasised, with the action right there.
-            let (state, _) = crate::parts::accounts::state_words(mail, a, accounts);
-            let needs = matches!(a.sync, inbox_api::SyncState::SignInNeeded | inbox_api::SyncState::Retry { cause: inbox_api::Fault::AuthRequired | inbox_api::Fault::Credentials | inbox_api::Fault::Certificate, .. });
-            // Paused for the network: the line over the foot says it whole.
-            let quiet = !needs && (state == "Up to date" || state.starts_with("Up to date at") || (a.inventory.paused.is_some() && state.starts_with("Paused")));
-            // The header repair, only when it's long and at work now (never its count).
-            let repairing = quiet && crate::mail::dir::repairing(a, &dir.progress(&a.info.id), crate::compose::now_ms());
-            let quiet = quiet && !repairing;
-            // Can't sync, by itself or when asked: the engine waits longer each time (minutes, not
-            // "a moment"), so the line says what's true, since when, with Try again (2N3).
-            let trying = accounts.busy.contains(&a.info.id);
-            let stuck = !needs && !trying && (state.starts_with("Couldn't sync") || state.starts_with("Offline") || matches!(a.sync, inbox_api::SyncState::Retry { cause, .. } if !matches!(cause, inbox_api::Fault::RateLimited(_))));
-            // Offline there is nothing to try: it comes back with the connection.
-            // Nor a second Try again beside the one over the list.
-            let retry_now = stuck && !mail.away() && offered.as_deref() != Some(a.info.id.as_str());
-            // One line in the room the foot has (the account's glyphs beside it), the longest
-            // words that fit; the whole state stays in the line's tooltip. A download's count
-            // alone may take two lines.
-            // Two glyphs beside it either way: Try again or Add account, and Settings.
-            let room = width - 20.0 - 16.0 - 18.0 - 10.0 - 2.0 * SMALL + if retry_now { 0.0 } else { 4.0 };
-            let fit = |words: &[String]| -> String {
-                words.iter().find(|w| rune::text::measure(w, &[], ty::META, None).0 <= room).or(words.last()).cloned().unwrap_or_default()
-            };
-            let short = if needs {
-                let certificate = matches!(a.sync, inbox_api::SyncState::Retry { cause: inbox_api::Fault::Certificate, .. });
-                fit(&[state.clone(), if certificate { "Server not trusted" } else { "Needs sign-in" }.to_owned()])
-            } else if repairing {
-                fit(&["Updating older mail".to_owned(), "Updating…".to_owned()])
-            } else if trying && (state.starts_with("Couldn't sync") || state.starts_with("Offline") || matches!(a.sync, inbox_api::SyncState::Retry { .. })) {
-                "Trying…".to_owned()
-            } else if stuck {
-                // One short word, never cut: since when and why is said over the list, and by the
-                // line's own tooltip.
-                stopped_word(mail).to_owned()
-            } else if state.starts_with("Syncing") {
-                "Syncing…".to_owned()
-            } else if state.contains("downloading older mail") {
-                fit(&["Downloading older mail".to_owned(), "Downloading…".to_owned()])
-            } else if let Some(eta) = crate::mail::dir::eta_secs(a, &dir.progress(&a.info.id), crate::compose::now_ms()) {
-                // Older mail on its way, by time left rather than counts (Settings has those).
-                // Two lines at most where it needs them, as the counts had.
-                let whole = crate::words::older_mail(a, Some(eta), None);
-                let bare = whole.trim_start_matches("Older mail · ").to_owned();
-                fit(&[whole, bare])
-            } else if state.contains(" downloaded") {
-                // How much is here, while it's on its way: the longest form that fits on its line
-                // ("Older mail · 43 of about 48 downloaded", then "… · 43 of about 48", then
-                // "43 of about 48"), never cut mid-word.
-                let whole = state.trim_start_matches("Up to date · ").trim_start_matches("Syncing · ").to_owned();
-                let counts = whole.replace(" downloaded so far", " so far").replace(" downloaded", "");
-                let bare = counts.trim_start_matches("Older mail · ").to_owned();
-                fit(&[whole, counts, bare])
-            } else if state.starts_with("Paused") {
-                fit(&[state.clone(), "Paused by the server".to_owned(), "Paused".to_owned()])
-            } else {
-                state.clone()
-            };
-            let problem = needs;
-            let account_label = if quiet || short.is_empty() {
-                format!("{}{}, settings", a.info.name, if read_only { ", read-only" } else { "" })
-            } else {
-                format!("{}{}, {short}, settings", a.info.name, if read_only { ", read-only" } else { "" })
-            };
-            let who = row()
-                .key("nav-account")
-                // The line's end gives up the room Add account and Settings take to stand apart.
-                .pr(4.0)
-                .role("button")
-                .label(account_label)
-                .focusable(true)
-                .focus_ring(2.0, -2.0, i.accent)
-                .min_h(ROW)
-                .py(5.0)
-                .pl(10.0)
-                .gap(10.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .center_y()
-                .radius(8.0)
-                .hover(i.hover)
-                .press(i.pressed)
-                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(text(a.info.name.clone()).font(ty::NAV).color(i.text).truncate().a11y_hidden())
-                        .children((!quiet).then(|| {
-                            let line = text(short.clone()).font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }).help(match crate::parts::accounts::trouble_words(mail, a) {
-                                Some((why, _)) if stuck => why,
-                                _ if short == state => String::new(),
-                                _ => state.clone(),
-                            }).a11y_hidden();
-                            // Two lines when even the shortest form doesn't fit one (a narrow
-                            // sidebar, big counts): never cut mid-number.
-                            if accounts.through.contains_key(&a.info.id) || rune::text::measure(&short, &[], ty::META, None).0 > room { line.wrap().max_lines(2) } else { line.truncate() }
-                        })),
-                );
-            let _ = read_only;
-            let gear = row()
-                .key("nav-settings")
-                .role("button")
-                .label("Settings")
-                .help(tooltip::unless_touch(tooltip::with_keys("Settings", &keys::primary(','))))
-                .help_above()
-                .shortcut_hint(settings_keys)
-                .focusable(true)
-                .focus_ring(2.0, -2.0, i.accent)
-                .size(theme::frame::target(), theme::frame::target())
-                .center()
-                .radius(8.0)
-                .hover(i.hover)
-                .press(i.pressed)
-                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-                .child(icon(&icons::GEAR, 16.0).color(i.muted).a11y_hidden())
-                .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx));
-            foot = foot.child(who.on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx)));
-            // Can't sync: Try again, quietly, beside Settings (one line, not a row of its own).
-            if retry_now {
-                let id = a.info.id.clone();
-                let retry = row()
-                    .key("nav-try-again")
-                    .role("button")
-                    .label("Try again")
-                    .help("Try again")
-                    .help_above()
-                    .focusable(true)
-                    .focus_ring(2.0, -2.0, i.accent)
-                    .size(SMALL, ROW)
-                    .center()
-                    .radius(8.0)
-                    .hover(i.hover)
-                    .press(i.pressed)
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(icon(&icons::RETRY, 16.0).color(i.muted).a11y_hidden())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::Sync(id.clone()), tx));
-                foot = foot.child(retry);
-            }
-            // Beside Try again the two glyphs sit closer, so the line keeps its words at the
-            // narrowest sidebar.
-            // Another account, from here as from Settings: a quiet + where there's room.
-            if !retry_now {
-                let add = row()
-                    .key("nav-add-account")
-                    .role("button")
-                    .label("Add account")
-                    .help("Add account")
-                    .help_above()
-                    .focusable(true)
-                    .focus_ring(2.0, -2.0, i.accent)
-                    .size(SMALL, ROW)
-                    .center()
-                    .radius(8.0)
-                    .hover(i.hover)
-                    .press(i.pressed)
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(icon(&icons::PLUS, 16.0).color(i.muted).a11y_hidden())
-                    .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::AddAccount, tx));
-                // 2 pt from Settings, so the two targets don't touch.
-                foot = foot.child(add.mr(2.0)).gap(0.0);
-            }
-            foot = foot.child(if theme::frame::finger() { gear } else { gear.w(SMALL) });
-            if retry_now {
-                foot = foot.gap(0.0);
-            }
-            // What needs the person, with its action right there.
-            if needs && !matches!(a.sync, inbox_api::SyncState::Retry { cause: inbox_api::Fault::Certificate, .. }) {
-                // Put right on the provider's site: the kept password is tried again.
-                let fine = crate::words::password_is_fine(a.trouble.as_ref());
-                let said = if fine { "Try again" } else { "Sign in again" };
-                let id = a.info.id.clone();
-                let act = row()
-                    .key("nav-sign-in")
-                    .role("button")
-                    .label(said)
-                    .focusable(true)
-                    .focus_ring(2.0, 1.0, i.accent)
-                    .h(30.0)
-                    .px(12.0)
-                    .center_y()
-                    .radius(8.0)
-                    .craft_key(k.dark)
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(text(said).font(weight(ty::UI, 560.0)).color(i.text).a11y_hidden())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(if fine { crate::accounts::Action::Sync(id.clone()) } else { crate::accounts::Action::SignInAgain(id.clone()) }, tx));
-                return col().key("nav-foot-all").w_full().child(foot).child(row().w_full().px(20.0).pb(12.0).child(k.interactive(act)));
-            }
-        }
-        _ => {
-            let settings = k.interactive(
-                nav_row(k, "nav-settings".into(), icon(&icons::GEAR, 16.0).color(i.muted), "Settings", false, Some(keycap::words_for(k, &Hotkey::primary(Key::Char(',')))))
-                    .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx)),
-            );
-            // Another account, from the sidebar as from Settings (not for the demo, which has
-            // its own Add account above).
-            // Nor while the store can't be read: the accounts are there, only unread (6B1).
-            let foot_col = if dir.demo() || dir.unreadable {
-                col()
-            } else {
-                col().w_full().child(k.interactive(
-                    nav_row(k, "nav-add-account".into(), icon(&icons::PLUS, 16.0).color(i.muted), "Add account", false, None).on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::AddAccount, tx)),
-                ))
-            };
-            foot = foot.child(foot_col.w_full().child(settings));
-            // With several accounts, each that needs something says so on a line of its own,
-            // with its action: Sign in again, or Try again (3W4).
-            let mut lines = col().key("nav-foot-accounts").w_full().px(10.0).gap(2.0);
-            let mut any = false;
-            // The whole computer offline: one line for all of them, with nothing to press.
-            let away = mail.away_words().filter(|_| !dir.demo());
-            if let Some(words) = &away {
-                any = true;
-                lines = lines.child(row().key("nav-state-offline").w_full().min_h(30.0).px(10.0).center_y().role("status").label(words.clone()).child(text(words.clone()).font(ty::META).color(i.muted).truncate().shrink().min_w(0.0).a11y_hidden()));
-            }
-            for a in dir.accounts.iter().filter(|_| !dir.demo() && away.is_none()) {
-                use crate::mail::dir::Reach;
-                let reach = dir.reach(&a.info.id);
-                // Something to put right that signing in again doesn't: its button is only a sign,
-                // so the line says what.
-                let acts = a.trouble.as_ref().and_then(crate::words::acts_short);
-                let stopped = dir.stopped_folders(&a.info.id);
-                let (short_owned, words_owned, problem) = match reach {
-                    _ if let Some(what) = acts => {
-                        let short = what.to_owned();
-                        let words = a.trouble.as_ref().map(|t| crate::words::trouble(t, mail.clock(), crate::words::server_of(a))).unwrap_or_else(|| short.clone());
-                        (short, words, true)
-                    }
-                    Reach::Ok if stopped.is_empty() => continue,
-                    Reach::Ok => {
-                        let line = crate::words::folders_refused(&stopped);
-                        (line.clone(), line, false)
-                    }
-                    Reach::SignIn => {
-                        let short = "Needs to be signed in again".to_owned();
-                        let words = a.trouble.as_ref().map(|t| crate::words::trouble(t, mail.clock(), crate::words::server_of(a))).unwrap_or_else(|| short.clone());
-                        (short, words, true)
-                    }
-                    Reach::Paused => {
-                        let short = "Paused".to_owned();
-                        let words = a.trouble.as_ref().map(|t| crate::words::trouble(t, mail.clock(), crate::words::server_of(a))).unwrap_or_else(|| short.clone());
-                        (short, words, false)
-                    }
-                    Reach::Offline | Reach::CantSync => {
-                        let short = stopped_word(mail).to_owned();
-                        let words = a.trouble.as_ref().map(|t| crate::words::trouble(t, mail.clock(), crate::words::server_of(a))).unwrap_or_else(|| short.clone());
-                        (short, words, false)
-                    }
-                };
-                let short = short_owned.as_str();
-                let words = words_owned.as_str();
-                any = true;
-                let id = a.info.id.clone();
-                let name = a.info.name.clone();
-                let action: Option<El> = match reach {
-                    // The line over the list has it.
-                    Reach::Offline | Reach::CantSync | Reach::Paused if offered.as_ref() == Some(&id) => None,
-                    Reach::SignIn if !crate::words::password_is_fine(a.trouble.as_ref()) => Some(row()
-                        .key(format!("nav-sign-in-{id}"))
-                        .role("button")
-                        .label(format!("Sign in to {name} again"))
-                        .focusable(true)
-                        .focus_ring(2.0, 1.0, i.accent)
-                        .h(26.0)
-                        .px(10.0)
-                        .center_y()
-                        .radius(7.0)
-                        .craft_key(k.dark)
-                        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                        .cursor(rune::Cursor::Pointer)
-                        .child(text("Sign in again").font(weight(ty::META, 560.0)).color(i.text).a11y_hidden())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::SignInAgain(id.clone()), tx))),
-                    _ => Some(row()
-                        .key(format!("nav-retry-{id}"))
-                        .role("button")
-                        .label(format!("Try {name} again"))
-                        .help("Try again")
-                        .help_above()
-                        .focusable(true)
-                        .focus_ring(2.0, -2.0, i.accent)
-                        .size(SMALL, 26.0)
-                        .center()
-                        .radius(7.0)
-                        .hover(i.hover)
-                        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                        .cursor(rune::Cursor::Pointer)
-                        .child(icon(&icons::RETRY, 14.0).color(i.muted).a11y_hidden())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::Sync(id.clone()), tx))),
-                };
-                lines = lines.child(
-                    row()
-                        .key(format!("nav-state-{}", a.info.id))
-                        .w_full()
-                        .min_h(30.0)
-                        .px(10.0)
-                        .gap(8.0)
-                        .center_y()
-                        // The button says what to do; the line names whose it is (and how it
-                        // stands, where the action is a glyph).
-                        .child({
-                            // Beside Sign in again the line names the account alone. Otherwise a long
-                            // name gives way to how it stands, which is never cut. The tooltip says it all.
-                            let line = text(a.info.name.clone()).font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }).truncate().shrink().min_w(0.0);
-                            let short = (!problem || acts.is_some()).then(|| text(format!(" · {short}")).key("nav-state-word").font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }));
-                            row().grow(1.0).min_w(0.0).shrink().center_y().help(words.to_owned()).child(line).children(short)
-                        })
-                        .children(action.map(|b| k.interactive(b))),
-                );
-            }
-            if any {
-                return col().key("nav-foot-all").w_full().child(lines).child(foot);
-            }
-        }
-    }
-    match demo {
-        Some(d) => col().key("nav-foot-all").w_full().child(d).child(foot),
-        None => col().key("nav-foot-all").w_full().child(foot),
-    }
-}
 
 /// The sidebar docked in the window, a toggle at the band's start opening and closing it, rather
 /// than the drawer that slides over the list (Settings › Appearance › Sidebar).
@@ -1944,9 +1533,9 @@ pub fn pinned<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
                 .pr(trail_g)
                 // What the band said of the mail (new senders, away, the first download).
                 .children(extras.into_iter().map(|e| row().w_full().px(NAV_INSET + 4.0).pb(8.0).min_w(0.0).child(e)))
-                .children(account_picker::<S>(k, mail).map(|p| row().w_full().px(NAV_INSET).pb(6.0).child(p)))
+                .children(sidebar_account::account_header::<S>(k, mail, false))
                 .child(k.scroll_bar(scroll))
-                .child(foot::<S>(k, mail, accounts, PINNED - g - trail_g, update)),
+                .child(foot::<S>(k, mail, accounts, update)),
         )
 }
 
@@ -2055,6 +1644,7 @@ pub fn bare_button<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &st
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use inbox_core::{Hotkey, Key};
 
     struct TestHost {
         mail: Mail,
@@ -2961,5 +2551,243 @@ pub(crate) mod tests {
             (toggle_right - picker_right).abs() < 0.5,
             "docked sidebar toggle right edge ({toggle_right}) must align with account picker right edge ({picker_right})"
         );
+    }
+
+    #[test]
+    fn sidebar_layout_and_account_menu_preserve_shortcuts_a11y_and_fit_600px() {
+        let mk_mail = || {
+            let mut m = mail_with_full_sidebar();
+            m.show_sidebar_showcase(crate::mail::dir::SidebarShowcase {
+                account_count: 3,
+                include_signin_problem: true,
+                counts_stress: true,
+                many_labels: true,
+            });
+            m.set_sidebar_docked(true);
+            m
+        };
+
+        fn render_v(s: &TestHost, cx: &mut rune::Cx<TestHost>) -> El {
+            theme::frame::set_touch(false);
+            theme::frame::set_safe([0.0; 4]);
+            theme::frame::set_width(948.0);
+            let settings = s.mail.settings();
+            let look = theme::begin(cx, true, &settings.theme, settings.accent, s.mail.clock());
+            let k = theme::kit(look);
+            let mut layer = Vec::new();
+            layer.extend(account_menu_popover::<TestHost>(&k, &s.mail, &s.accounts, 600.0));
+            let body = col()
+                .key("wrap")
+                .w(PINNED)
+                .h(600.0)
+                .child(pinned::<TestHost>(&k, &s.mail, &s.accounts, true, 48.0, 88.0, Vec::new()));
+            rune_kit::root(body, layer)
+        }
+
+        let mut host = TestHost { mail: mk_mail(), accounts: crate::accounts::Accounts::default(), band_clicks: 0 };
+        let _ = host.mail.step(Event::ToggleLabelSection, 1.0);
+        let _ = host.mail.step(Event::ToggleAllLabels, 1.0);
+        set_account_menu_open(true);
+        let mut rt = rune::Runtime::new(host, render_v, (PINNED + 80.0, 600.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        let elems = rt.elements();
+        let find = |k: &str| elems.iter().find(|e| e.key.as_deref() == Some(k));
+
+        let settings_el = find("nav-settings").expect("missing nav-settings");
+        let shortcuts_el = find("nav-shortcuts").expect("missing nav-shortcuts");
+        assert!(settings_el.rect[1] + settings_el.rect[3] <= 600.5, "nav-settings overflowed 600px: {:?}", settings_el.rect);
+        assert!(shortcuts_el.rect[1] + shortcuts_el.rect[3] <= 600.5, "nav-shortcuts overflowed 600px: {:?}", shortcuts_el.rect);
+        // All four group dividers for the five sidebar groups exist and scroll stays above footer.
+        for div_key in ["nav-buckets-gap", "nav-mail-gap", "nav-labels-gap", "nav-trash-gap"] {
+            assert!(find(div_key).is_some(), "missing sidebar group divider {div_key}");
+        }
+        let scroll_el = find("nav-scroll").expect("missing nav-scroll");
+        assert!(
+            scroll_el.rect[1] + scroll_el.rect[3] <= settings_el.rect[1] + 0.5,
+            "nav-scroll must end above Settings in a 600px window"
+        );
+
+        let menu_el = find(sidebar_account::ACCOUNT_MENU_KEY).expect("missing account menu");
+        assert!(menu_el.rect[1] + menu_el.rect[3] <= 600.5, "account menu overflowed 600px");
+        let add_el = find("nav-menu-add-account").expect("missing menu Add account");
+        let last_acct = find("nav-menu-acct-2").expect("missing 3rd account row");
+        assert!(add_el.rect[1] > last_acct.rect[1], "Add account must be the last line of account menu");
+        assert!(find("nav-menu-signin-1").is_some(), "missing sign-in indicator button");
+
+        set_account_menu_open(false);
+    }
+
+    #[test]
+    fn sample_accounts_use_example_domains_and_keep_provider_marks() {
+        use crate::parts::mark::Provider;
+        let mut mail = mail_with_full_sidebar();
+        mail.show_sidebar_showcase(crate::mail::dir::SidebarShowcase {
+            account_count: 8,
+            include_signin_problem: true,
+            counts_stress: false,
+            many_labels: false,
+        });
+        let accounts = &mail.directory().accounts;
+        assert_eq!(accounts.len(), 8);
+        for a in accounts {
+            let addr = a.info.address.as_deref().expect("showcase account has address");
+            assert!(addr.ends_with(".example"), "showcase address must use .example: {addr}");
+        }
+        assert_eq!(Provider::of(&accounts[0], false), Provider::Google);
+        assert_eq!(Provider::of(&accounts[1], false), Provider::Apple);
+        assert_eq!(Provider::of(&accounts[2], false), Provider::Fastmail);
+        assert_eq!(Provider::of(&accounts[3], false), Provider::Microsoft);
+        assert_eq!(Provider::of(&accounts[4], false), Provider::Proton);
+        assert_eq!(Provider::of(&accounts[5], false), Provider::Yahoo);
+    }
+
+    #[test]
+    fn certificate_and_sending_refused_are_not_labeled_needs_sign_in() {
+        use inbox_api::{Fault, SyncState, Trouble, TroubleKind};
+        let accts = crate::accounts::Accounts::default();
+
+        // 1. Plain sign-in needed -> Needs sign-in + Sign in button allowed.
+        let mut dir = full_directory();
+        dir.accounts[0].sync = SyncState::SignInNeeded;
+        let mail = mail_with(dir);
+        let a = &mail.directory().accounts[0];
+        assert!(sidebar_account::account_needs_signin(&mail, a));
+        assert_eq!(sidebar_account::account_standing(&mail, a, &accts), ("Needs sign-in".to_owned(), true));
+
+        // 2. Changed certificate -> Needs attention, NOT Needs sign-in (no Sign in button).
+        let mut dir = full_directory();
+        dir.accounts[0].sync = SyncState::Retry { cause: Fault::Certificate, delay: std::time::Duration::ZERO };
+        dir.accounts[0].trouble = Some(Trouble { kind: TroubleKind::Certificate, since_ms: 1, attempts: 1, next_attempt_ms: None, reason: None });
+        let mail = mail_with(dir);
+        let a = &mail.directory().accounts[0];
+        assert!(!sidebar_account::account_needs_signin(&mail, a));
+        assert!(sidebar_account::account_needs_attention(&mail, a));
+        assert_eq!(sidebar_account::account_standing(&mail, a, &accts), ("Needs attention".to_owned(), true));
+
+        // 3. Bare Fault::Certificate without Trouble -> still Needs attention, NOT Needs sign-in.
+        let mut dir = full_directory();
+        dir.accounts[0].sync = SyncState::Retry { cause: Fault::Certificate, delay: std::time::Duration::ZERO };
+        let mail = mail_with(dir);
+        let a = &mail.directory().accounts[0];
+        assert!(!sidebar_account::account_needs_signin(&mail, a));
+        assert!(sidebar_account::account_needs_attention(&mail, a));
+        assert_eq!(sidebar_account::account_standing(&mail, a, &accts), ("Needs attention".to_owned(), true));
+
+        // 4. Sending refused (419 words) -> keeps its own words, NOT Needs sign-in.
+        for (reason, expected) in [
+            ("sendingRefused", "Can't send: the server refuses the password"),
+            ("outgoingRefused", "Can't send: the outgoing server refuses its own password"),
+        ] {
+            let mut dir = full_directory();
+            dir.accounts[0].sync = SyncState::Idle;
+            dir.accounts[0].trouble = Some(Trouble { kind: TroubleKind::SignIn, since_ms: 1, attempts: 1, next_attempt_ms: None, reason: Some(reason) });
+            let mail = mail_with(dir);
+            let a = &mail.directory().accounts[0];
+            assert!(!sidebar_account::account_needs_signin(&mail, a), "{reason} must not offer Sign in");
+            assert!(sidebar_account::account_needs_attention(&mail, a));
+            assert_eq!(sidebar_account::account_standing(&mail, a, &accts), (expected.to_owned(), true));
+        }
+
+        // 5. Locked account (password_is_fine) -> Needs attention, NOT Needs sign-in.
+        let mut dir = full_directory();
+        dir.accounts[0].sync = SyncState::SignInNeeded;
+        dir.accounts[0].trouble = Some(Trouble { kind: TroubleKind::SignIn, since_ms: 1, attempts: 1, next_attempt_ms: None, reason: Some("accountLocked") });
+        let mail = mail_with(dir);
+        let a = &mail.directory().accounts[0];
+        assert!(!sidebar_account::account_needs_signin(&mail, a));
+        assert!(sidebar_account::account_needs_attention(&mail, a));
+        assert_eq!(sidebar_account::account_standing(&mail, a, &accts), ("Needs attention".to_owned(), true));
+    }
+
+    #[test]
+    fn sidebar_counts_0_4_and_1240_never_shift_row_labels_or_icons() {
+        fn render_counts(s: &TestHost, cx: &mut rune::Cx<TestHost>) -> El {
+            theme::frame::set_touch(false);
+            theme::frame::set_safe([0.0; 4]);
+            theme::frame::set_width(948.0);
+            let settings = s.mail.settings();
+            let look = theme::begin(cx, true, &settings.theme, settings.accent, s.mail.clock());
+            let k = theme::kit(look);
+            col()
+                .key("wrap")
+                .w(PINNED)
+                .h(760.0)
+                .child(pinned::<TestHost>(&k, &s.mail, &s.accounts, false, 48.0, 88.0, Vec::new()))
+        }
+
+        set_account_menu_open(false);
+        let mut baseline: Option<([f32; 4], [f32; 4])> = None;
+        for n in [0usize, 4, 1240] {
+            let mut dir = full_directory();
+            dir.inbox = inbox_api::Count { total: n, unread: n };
+            dir.needs_you = vec![("@inboxes".into(), inbox_api::Count { total: n, unread: n })];
+            let mut mail = mail_with(dir);
+            mail.set_sidebar_docked(true);
+            let host = TestHost { mail, accounts: crate::accounts::Accounts::default(), band_clicks: 0 };
+            let mut rt = rune::Runtime::new(host, render_counts, (PINNED, 760.0), rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            let elems = rt.elements();
+            let lead = elems.iter().find(|e| e.key.as_deref() == Some("lead")).expect("lead").rect;
+            let label = elems.iter().find(|e| e.key.as_deref() == Some("label")).expect("label").rect;
+            if let Some((b_lead, b_label)) = baseline {
+                assert!(
+                    (lead[0] - b_lead[0]).abs() < 0.01 && (lead[1] - b_lead[1]).abs() < 0.01,
+                    "icon shifted at count={n}: {lead:?} vs {b_lead:?}"
+                );
+                assert!(
+                    (label[0] - b_label[0]).abs() < 0.01 && (label[1] - b_label[1]).abs() < 0.01,
+                    "label shifted at count={n}: {label:?} vs {b_label:?}"
+                );
+            } else {
+                baseline = Some((lead, label));
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_variants_meet_wcag_aa_contrast_on_all_grounds() {
+        use rune::color::{srgb_decode as dec, srgb_encode as enc};
+        let blend = |top: rune::Color, bottom: rune::Color| -> rune::Color {
+            let a = top.a.clamp(0.0, 1.0);
+            let mix = |t: f32, b: f32| dec(enc(t) * a + enc(b) * (1.0 - a));
+            rune::Color { r: mix(top.r, bottom.r), g: mix(top.g, bottom.g), b: mix(top.b, bottom.b), a: 1.0 }
+        };
+        let ratio = |a: rune::Color, b: rune::Color| -> f32 {
+            let (x, y) = (a.luminance(), b.luminance());
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        };
+        for th in inbox_core::Theme::ALL {
+            for dark in [false, true] {
+                for hc in [false, true] {
+                    let i = theme::palette(theme::Look {
+                        dark,
+                        theme: theme::ThemeRef::built_in(th),
+                        accent: th.accent(),
+                        contrast: hc,
+                        dates: (0, 0),
+                    });
+                    let surfaces = [
+                        ("canvas", i.canvas),
+                        ("raised", i.raised),
+                        ("selected_on_canvas", blend(i.selected, i.canvas)),
+                        ("hover_on_canvas", blend(i.hover, i.canvas)),
+                        ("chip_on_canvas", blend(i.chip, i.canvas)),
+                        ("selected_on_raised", blend(i.selected, i.raised)),
+                    ];
+                    for (sname, bg) in surfaces {
+                        for (tname, fg) in [("text", i.text), ("muted", i.muted), ("faint", i.faint)] {
+                            let r = ratio(blend(fg, bg), bg);
+                            assert!(
+                                r >= 4.5,
+                                "{} (dark={dark}, hc={hc}): {tname} on {sname} = {r:.2}:1 < 4.5:1",
+                                th.name()
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

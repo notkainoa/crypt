@@ -1327,6 +1327,27 @@ pub mod frame {
     pub fn sender() -> f32 {
         (width() * 0.21).clamp(132.0, 320.0).floor()
     }
+
+    thread_local! {
+        static PIXEL_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    }
+
+    /// Records the window's effective device-pixel scale (`cx.env().scale * zoom`) so 1-real-pixel
+    /// hairlines stay crisp and unblurred at 1x, 2x, and any text zoom.
+    pub fn set_pixel_scale(scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            PIXEL_SCALE.with(|s| s.set(scale));
+        }
+    }
+
+    pub fn pixel_scale() -> f32 {
+        PIXEL_SCALE.with(std::cell::Cell::get)
+    }
+
+    /// Logical height (in points) of exactly one physical display pixel.
+    pub fn one_px() -> f32 {
+        (1.0 / pixel_scale()).clamp(0.25, 1.0)
+    }
 }
 
 pub fn measured(inner: El, measure: f32, side: f32) -> El {

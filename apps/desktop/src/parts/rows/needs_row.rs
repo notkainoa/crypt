@@ -21,7 +21,9 @@ const WHAT_LINE: f32 = 21.0;
 const WHAT: rune::TextStyle = rune::TextStyle::new(14.5, 400.0).lh(20.0);
 /// The last line, as tall as the action on it.
 const PILL_LINE: f32 = 24.0;
-const FILL_INSET: f32 = 2.0;
+fn fill_inset() -> f32 {
+    if super::list_dividers_enabled() { 1.5 } else { 2.0 }
+}
 /// The least room for the words that still leaves them enough with the action on their line.
 const BESIDE: f32 = 560.0;
 
@@ -31,7 +33,8 @@ pub fn row_height(d: Density) -> f32 {
         Density::Default => 0.0,
         Density::Roomy => 8.0,
     };
-    by + 82.0
+    let base = if super::list_dividers_enabled() { 76.0 } else { 82.0 };
+    by + base
 }
 
 /// How far a row's width moves before it's built again (the list's cache steps, parts/list.rs): what
@@ -224,10 +227,11 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
         .center_y()
         .child(avatar)
         .child(col().key("text").grow(1.0).min_w(0.0).gap(1.0).child(top).child(line).children(bottom));
+    let inset_y = fill_inset();
     let inner = row()
         .key("row")
         .w_full()
-        .h(height - 2.0 * FILL_INSET)
+        .h(height - 2.0 * inset_y)
         .pl(super::row_left_pad())
         .pr(f::end() - f::inset())
         .radius(theme::depth::row())
@@ -238,6 +242,7 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
         RowState::Selected => inner.fill(i.selected),
         RowState::Focused => theme::craft::lift(inner, k.dark, i.list_cursor),
     };
+    let divider = super::bottom_divider_el(k, look.density, true, true);
     let mut label = thread_label(mail, t, look.marks);
     if t.warning.is_none()
         && let Some(w) = why_of(mail, t, wide)
@@ -250,8 +255,9 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
     col()
         .w_full()
         .px(f::inset())
-        .py(FILL_INSET)
+        .py(inset_y)
         .child(inner)
+        .children(divider)
         .arrives_whole()
         .transition(crate::shell::turn::row())
         .role("option")
