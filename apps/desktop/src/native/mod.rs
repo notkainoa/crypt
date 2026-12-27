@@ -44,6 +44,13 @@ use rune::{AppHandle, AppSpec, Chrome, Titlebar, Tx};
 pub(crate) use prefs::{Badge, MacChange, MacState, Notify, Prefs};
 pub(crate) use session::begin;
 
+/// Quiet hours as they stand, for the service's notifications to the phone: what it keeps itself goes
+/// before the app's file, which has an agent's change only once the app has been open. None where neither says.
+#[cfg(target_os = "macos")]
+pub(crate) fn quiet_hours(profile: &std::path::Path) -> Option<inbox_core::QuietHours> {
+    prefs::kept_by_service(profile).1.or_else(|| crate::store::quiet_hours(&rune::prefs::Prefs::open(crate::app::APP_ID)))
+}
+
 /// The window's place as kept between runs (the frame agent's `mail::Place`), and when it was
 /// kept: a place a night old comes back as the inbox's top (`session::begin`).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]

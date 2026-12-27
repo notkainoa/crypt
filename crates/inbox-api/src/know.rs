@@ -37,6 +37,10 @@ pub enum Know {
     /// What heads someone's page, by their address: what the person wrote to them that they'd do,
     /// and how many files they've sent. Answers `KnowAnswer::Between`.
     Between { address: String },
+    /// Which of these conversations are about something hard (a death, an illness, a dispute), so that
+    /// nothing of them is said unasked. One whose newest text isn't here yet counts as one: nobody
+    /// knows. Answers `KnowAnswer::Tender`.
+    Tender { keys: Vec<Key> },
 }
 impl Know {
     /// Only reads what is here (the read pool answers it): everything but a written answer.
@@ -48,7 +52,7 @@ impl Know {
             Know::Interpret { .. } => false,
             Know::Promises => true,
             Know::PromiseDone { .. } => false,
-            Know::Between { .. } => true,
+            Know::Between { .. } | Know::Tender { .. } => true,
         }
     }
 }
@@ -64,6 +68,7 @@ pub enum KnowAnswer {
     /// Those with a day first, soonest first, then the rest, newest first.
     Promises(Vec<Promise>),
     Between(Between),
+    Tender(Vec<Key>),
 }
 
 /// What heads someone's page.

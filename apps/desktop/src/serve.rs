@@ -25,7 +25,7 @@ pub fn run() -> i32 {
     crate::native::away::start(profile.path.clone());
     // The service words the day headings: in this system's zone, clock and week, as the app does.
     let _clock = crate::clock::Ticker::start(true);
-    let config = inbox_server::service::Config { options: options(&profile, false), version: crate::mailer::version() };
+    let config = inbox_server::service::Config { options: options(&profile, false), version: crate::mailer::version(), quiet: if profile.fixture { None } else { quiet(&profile.path) } };
     // A test build's service can be given the port it asks for first (INBOX_TEST_SERVICE_PORT), so
     // several run side by side and none takes the person's own.
     match inbox_api::lab_var!("INBOX_TEST_SERVICE_PORT").ok().and_then(|p| p.parse().ok()).filter(|_| crate::mailer::LAB) {
@@ -56,6 +56,19 @@ fn keep(profile: &Profile) -> i32 {
     })
 }
 
+/// The person's quiet hours, read fresh each time: Settings or an agent may have changed them. What the
+/// service keeps goes first, as in its own watching. (A test's profile asks only the service: the app's
+/// file is the person's own.)
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables, reason = "only the Mac app has quiet hours to ask for"))]
+fn quiet(profile: &std::path::Path) -> Option<inbox_server::push::Quiet> {
+    #[cfg(target_os = "macos")]
+    {
+        let profile = profile.to_path_buf();
+        Some(std::sync::Arc::new(move || crate::native::quiet_hours(&profile)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
 /// `inbox --serve --profile-check`: what it would open, opening nothing.
 pub fn check() -> i32 {
     let profile = Profile::choose(crate::app::APP_ID, false);

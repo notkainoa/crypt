@@ -7,6 +7,8 @@ use inbox_store::Store;
 
 /// Conversations an answer is drawn from, at most.
 const SOURCES: usize = 4;
+/// Conversations looked at for being about something hard in one request.
+const TENDER: usize = 500;
 /// The longest question asked, in bytes.
 pub(crate) const QUESTION: usize = 1024;
 /// The longest written answer kept, in characters: a longer one isn't the answer asked for.
@@ -27,7 +29,24 @@ pub(crate) fn read(st: &Store, k: Know, offline: bool) -> Result<KnowAnswer, Fau
         // Saying one is done is the worker's; a read gives them as they stand.
         Know::Promises | Know::PromiseDone { .. } => Ok(KnowAnswer::Promises(promises(st)?)),
         Know::Between { address } => Ok(KnowAnswer::Between(between(st, &address)?)),
+        Know::Tender { keys } => Ok(KnowAnswer::Tender(tender_keys(keys, |key| {
+            Ok::<_, inbox_store::Error>(!st.newest_has_words(&key.account, &key.id)? || st.conversation_is_tender(&key.account, &key.id)?)
+        }))),
     }
+}
+
+/// Conversations that count as painful: past the cap, without words, painful, or whose reading
+/// panics or fails — one bad conversation never stops the rest from being answered.
+fn tender_keys<E>(keys: Vec<Key>, mut check: impl FnMut(&Key) -> Result<bool, E>) -> Vec<Key> {
+    let mut tender = Vec::new();
+    for (n, key) in keys.into_iter().enumerate() {
+        // So many are looked at in one go. The rest nobody knows either, so they count as well.
+        let hard = n >= TENDER || inbox_core::caught::caught(|| check(&key)).unwrap_or(Ok(true)).unwrap_or(true);
+        if hard {
+            tender.push(key);
+        }
+    }
+    tender
 }
 
 /// What heads someone's page: what the person wrote to them that they'd do, their name and files.
@@ -370,4 +389,88 @@ pub(crate) fn interpreted(text: &str, reply: &str) -> Option<String> {
         }
     }
     (operators > 0).then(|| kept.join(" "))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use inbox_source as s;
+
+    #[test]
+    fn one_failing_or_panicking_email_counts_as_painful_and_does_not_stop_the_rest() {
+        let k = |id: &str| Key::new("a", id);
+        let keys = vec![k("plain1"), k("panics"), k("errors"), k("hard"), k("plain2")];
+        let got = tender_keys(keys, |key| match key.id.as_str() {
+            "plain1" | "plain2" => Ok(false),
+            "hard" => Ok(true),
+            "panics" => panic!("corrupt conversation"),
+            "errors" => Err("store read failed"),
+            other => panic!("unexpected {other}"),
+        });
+        assert_eq!(got, vec![k("panics"), k("errors"), k("hard")]);
+    }
+
+    #[test]
+    fn know_tender_answers_from_store_for_plain_hard_and_wordless_mail() {
+        let dir = std::env::temp_dir().join(format!("aplos-knowing-tender-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = Store::create(&dir, None, true).expect("store");
+        st.init_credentials().expect("credentials");
+        st.init_google().expect("google");
+        st.init_outbox().expect("outbox");
+        st.init_submissions().expect("submissions");
+        st.init_attachments().expect("attachments");
+        st.init_search().expect("search");
+        st.enable_projection(0).expect("projection");
+        let a = "acc";
+        st.register(&s::Discovery {
+            account: a.into(),
+            name: "Work".into(),
+            source_kind: "synthetic".into(),
+            identity: s::Actor { name: "Sam".into(), endpoint: Some("sam@home.test".into()) },
+            mark_hue: 0.5,
+            filing: s::Filing::Folders,
+            capabilities: vec![],
+            stream: "main".into(),
+            collections: vec![s::Collection { key: format!("{a}:INBOX"), name: "Inbox".into(), role: s::Role::Inbox }],
+            label_colors: vec![],
+        })
+        .expect("account");
+        let now = 1_797_552_000_000;
+        let mut changes = Vec::new();
+        for (id, title, preview) in [
+            ("plain", "Lunch", "Friday at one?"),
+            ("hard", "Update", "The chemotherapy starts on Monday."),
+            ("empty", "Hello", "Preview without parts"),
+        ] {
+            changes.push(s::Change::Conversation(s::Conversation { key: id.into(), title: title.into(), last_ms: now, category: "People".into(), team: false }));
+            changes.push(s::Change::Entry(s::Entry {
+                size_estimate: None,
+                key: format!("m-{id}"),
+                conversation: id.into(),
+                author: s::Actor { name: "Bo".into(), endpoint: Some("bo@home.test".into()) },
+                to: vec![s::Actor { name: "Sam".into(), endpoint: Some("sam@home.test".into()) }],
+                cc: vec![],
+                date_ms: now,
+                preview: preview.into(),
+                unread: true,
+                starred: false,
+                collections: vec![format!("{a}:INBOX")],
+                parts: vec![],
+                quoted: None,
+                invite: None,
+            }));
+        }
+        st.ingest(a, "main", s::ChangePage { changes, end: s::PageEnd::Complete("1".into()) }).expect("ingest");
+        for (id, text) in [("plain", "Friday at one?"), ("hard", "The chemotherapy starts on Monday.")] {
+            let part = s::Part { charset: Some("utf-8".into()), cid: None, key: "p1".into(), media_type: "text/plain".into(), filename: None, bytes: text.len() as u64, size_estimated: false, downloadable: true };
+            st.cache_message_parts(a, &format!("m-{id}"), Some(vec![part]), vec![("p1".into(), text.as_bytes().to_vec(), Some(text.to_owned()))], None, false).expect("parts");
+        }
+        let keys = vec![Key::new(a, "plain"), Key::new(a, "hard"), Key::new(a, "empty")];
+        let answer = read(&st, Know::Tender { keys }, false).expect("read");
+        assert!(matches!(answer, KnowAnswer::Tender(list) if list == vec![Key::new(a, "hard"), Key::new(a, "empty")]));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -2679,6 +2679,7 @@ name = "inbox-mac"
 version = "0.1.0"
 dependencies = [
  "block2 0.5.1",
+ "inbox-core",
  "objc2 0.5.3",
 ]
 

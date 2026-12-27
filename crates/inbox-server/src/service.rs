@@ -64,6 +64,8 @@ const TUNNEL: Duration = Duration::from_secs(2);
 pub struct Config {
     pub options: inbox_engine::Options,
     pub version: String,
+    /// The person's quiet hours, where an app here knows them better than the service does.
+    pub quiet: Option<crate::push::Quiet>,
 }
 
 /// Runs the service for the profile in `config` until something stops it. The exit code: 0 after a
@@ -110,7 +112,8 @@ pub fn run_at(config: Config, port: u16) -> i32 {
 /// Opens the profile, starts the engine, binds and registers, then serves until something stops
 /// it.
 async fn start(config: Config, profile: PathBuf, files: u64, first: u16, handle: Handle) -> i32 {
-    let Config { options, version } = config;
+    let Config { options, version, quiet } = config;
+    let fixture = options.fixture;
     let auth = match Auth::open(&profile) {
         Ok(auth) => Arc::new(auth),
         Err(error) => {
@@ -171,6 +174,7 @@ async fn start(config: Config, profile: PathBuf, files: u64, first: u16, handle:
         mesh: others,
         streams: Arc::default(),
         site: web::Site::find(),
+        push: crate::push::Push::open(&profile, fixture, quiet),
         images: image::client().ok(),
         pictures: inbox_store::image_cache::ImageDiskCache::open(&profile),
         port,
@@ -198,6 +202,7 @@ async fn serve(
 ) -> i32 {
     let mesh = Mesh::start(served, &places);
     crate::agents::start(served, profile);
+    crate::push::start(served.clone());
     let app = http::router(served.clone());
     let (close, closing) = watch::channel(false);
     let mut serving = JoinSet::new();

@@ -15,7 +15,7 @@ impl Service {
     pub(super) fn start(name: &str) -> Service {
         let path = std::env::temp_dir().join(format!("inbox-{name}-{}", std::process::id()));
         let options = crate::backend::options(&Profile { path: path.clone(), fixture: true, disposable: true }, true);
-        let runs = Some(std::thread::spawn(move || service::run(service::Config { options, version: "test".into() })));
+        let runs = Some(std::thread::spawn(move || service::run(service::Config { options, version: "test".into(), quiet: None })));
         let service = Service { path, runs };
         let until = Instant::now() + Duration::from_secs(30);
         while call(&service.path, "GET", "/api/info", None).is_err() {

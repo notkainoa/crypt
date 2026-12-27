@@ -131,6 +131,12 @@ pub(crate) struct Preferences {
     pub(super) told: Mutex<BTreeMap<&'static str, bool>>,
 }
 
+/// Quiet hours as they are kept here; none where nobody has set any.
+pub(crate) fn quiet_hours(profile: &Path) -> Option<inbox_core::QuietHours> {
+    let kept = std::fs::read(profile.join("desktop-preferences.json")).ok().and_then(|bytes| serde_json::from_slice::<Snapshot>(&bytes).ok());
+    kept.and_then(|k| serde_json::from_value(k.values.get("quiet_hours")?.clone()).ok())
+}
+
 impl Preferences {
     pub(super) fn open(profile: &Path) -> Self {
         let file = profile.join("desktop-preferences.json");

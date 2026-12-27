@@ -616,7 +616,7 @@ async fn dispatch(served: Arc<Served>, main: Router, mesh: Router, phones: Route
     } else if path.starts_with("/mesh/v1/") {
         request.extensions_mut().insert(Arrival { host, place });
         mesh
-    } else if *request.method() == Method::POST && matches!(path, "/auth/key/challenge" | "/auth/key/session") {
+    } else if *request.method() == Method::POST && matches!(path, "/auth/key/challenge" | "/auth/key/session" | "/api/push/stop") {
         main
     } else if path.starts_with("/api/") {
         if !bearer(request.headers()) {
@@ -1086,4 +1086,282 @@ fn send_fits(mut send: RelayedSend) -> Option<RelayedSend> {
         file.source = None;
     }
     Some(send)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+pub(crate) mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use axum::http::header::CONTENT_TYPE;
+    use inbox_api::{Answer, Command};
+    use inbox_mesh::Identity;
+    use serde_json::{Value, json};
+
+    use crate::connections::Places;
+    use crate::mesh::reach::{Lab, Place as ReachPlace};
+
+    pub(crate) async fn test_served(profile: &std::path::Path) -> Arc<Served> {
+        let handle = tokio::runtime::Handle::current();
+        let place = ReachPlace::Lab(Lab { machine: "lab".into(), name: "Lab".into(), ..Lab::default() });
+        let mesh = crate::mesh::Core::open(profile, "lab", false, place, handle.clone()).await;
+        let mut options = inbox_engine::Options::new(profile);
+        options.fixture = true;
+        options.demo = false;
+        options.automatic_sync = false;
+        options.prefetch = false;
+        let hub = crate::hub::Hub::start(options, handle.clone()).expect("engine");
+        let auth = Arc::new(crate::auth::Auth::open(profile).expect("auth"));
+        let remote = crate::tunnel::Remote::new(handle, 1, profile.to_owned());
+        let guard = Arc::new(crate::guard::Guard::new(auth.clone(), "secret".to_owned(), 1, remote.status()).expect("guard").with_mesh(mesh.clone()));
+        let served = Arc::new(Served {
+            hub,
+            auth,
+            pairing: crate::pairing::Pairing::new(),
+            remote,
+            guard,
+            mesh,
+            streams: Arc::default(),
+            site: crate::web::Site::find(),
+            push: crate::push::Push::open(profile, true, None),
+            pictures: inbox_store::image_cache::ImageDiskCache::open(profile),
+            images: None,
+            port: 1,
+            version: "lab".to_owned(),
+            stop: tokio::sync::watch::channel(false).0,
+        });
+        for _ in 0..600 {
+            if matches!(crate::agents::ask(&served, Command::Directory).await, Ok(Answer::Directory(_))) {
+                return served;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("engine did not start");
+    }
+
+    async fn send_at_entrance(served: &Arc<Served>, places: &Arc<Places>, host: &str, method: Method, path: &str, bearer: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
+        let mut app = listener(served.clone());
+        let place = places.admit_from(Via::Mesh, IpAddr::V4(Ipv4Addr::LOCALHOST)).expect("admit");
+        let mut builder = Request::builder().method(method).uri(path).header(header::HOST, host);
+        if let Some(token) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let body = match body {
+            Some(v) => {
+                builder = builder.header(CONTENT_TYPE, "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let mut req = builder.body(body).unwrap();
+        req.extensions_mut().insert(place);
+        req.extensions_mut().insert(Proved { key: None, from: IpAddr::V4(Ipv4Addr::LOCALHOST) });
+        let resp = app.call(req).await.unwrap();
+        let status = resp.status();
+        let bytes = http::read(resp.into_body(), 64 * 1024, Duration::from_secs(5)).await.unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    fn stop_word(key: &[u8; 32]) -> String {
+        base64(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), b"aplos push stop 1\n").as_ref())
+    }
+
+    #[tokio::test]
+    async fn push_stop_at_mac_entrance_needs_no_session_and_lone_mac_answers_404() {
+        let dir = std::env::temp_dir().join(format!("aplos-routes-push-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let served = test_served(&dir).await;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 49888));
+        let host = addr.to_string();
+        served.mesh.bound.lock().unwrap().push(addr);
+        let places = Arc::new(Places::new(64, served.guard.clone()));
+
+        let key1 = [11u8; 32];
+        let key2 = [22u8; 32];
+        let word1 = stop_word(&key1);
+
+        // A lone Mac that serves no phone answers 404.
+        assert!(served.mesh.lone());
+        let (st, _) = send_at_entrance(&served, &places, &host, Method::POST, "/api/push/stop", None, Some(json!({ "stop": word1 }))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Pair two phones so this Mac serves phones, and register both for Apple push.
+        let mut tokens = Vec::new();
+        for (idx, (name, key)) in [("iPhone 1", key1), ("iPhone 2", key2)].into_iter().enumerate() {
+            let id_key = Identity::generate().unwrap().0;
+            let device = inbox_mesh::device_id(&id_key.public());
+            served.mesh.add_device(name, id_key.public()).unwrap();
+            let until = served.mesh.vouches_until().unwrap();
+            let session = served.auth.issue_for_key(&device, name, &id_key.public().text(), until).unwrap().unwrap();
+            let reg = json!({
+                "apple": {
+                    "token": format!("{:02x}", idx + 1).repeat(32),
+                    "topic": "me.kainoa.aplos.ios",
+                    "sandbox": true,
+                    "key": base64(&key),
+                },
+                "what": "needs_you",
+            });
+            let (st, _) = send_at_entrance(&served, &places, &host, Method::PUT, "/api/push", Some(&session.token), Some(reg)).await;
+            assert_eq!(st, StatusCode::NO_CONTENT);
+            tokens.push(session.token);
+        }
+        assert!(!served.mesh.lone());
+
+        // Without a bearer token: other methods and other /api/ paths are still refused with 401.
+        for (method, path) in [(Method::GET, "/api/push/stop"), (Method::GET, "/api/push"), (Method::PUT, "/api/push"), (Method::DELETE, "/api/push")] {
+            let (st, _) = send_at_entrance(&served, &places, &host, method.clone(), path, None, None).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+
+        // A wrong stop word does not stop either phone, and reveals nothing (204).
+        let (st, _) = send_at_entrance(&served, &places, &host, Method::POST, "/api/push/stop", None, Some(json!({ "stop": stop_word(&[99u8; 32]) }))).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let (st, about1) = send_at_entrance(&served, &places, &host, Method::GET, "/api/push", Some(&tokens[0]), None).await;
+        assert_eq!((st, about1["on"].as_bool(), about1["apple"]["on"].as_bool()), (StatusCode::OK, Some(true), Some(true)));
+
+        // The first phone's stop word works without a bearer token and ends only its own notifications.
+        let (st, _) = send_at_entrance(&served, &places, &host, Method::POST, "/api/push/stop", None, Some(json!({ "stop": word1 }))).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let (st1, about1) = send_at_entrance(&served, &places, &host, Method::GET, "/api/push", Some(&tokens[0]), None).await;
+        assert_eq!((st1, about1["on"].as_bool(), about1["apple"]["on"].as_bool()), (StatusCode::OK, Some(false), Some(false)));
+        let (st2, about2) = send_at_entrance(&served, &places, &host, Method::GET, "/api/push", Some(&tokens[1]), None).await;
+        assert_eq!((st2, about2["on"].as_bool(), about2["apple"]["on"].as_bool()), (StatusCode::OK, Some(true), Some(true)));
+
+        assert!(served.hub.stop(Duration::from_secs(10)).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn push_stop_refuses_origin_at_every_entrance() {
+        let dir = std::env::temp_dir().join(format!("aplos-routes-push-stop-origin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let served = test_served(&dir).await;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 49889));
+        let mesh_host = addr.to_string();
+        served.mesh.bound.lock().unwrap().push(addr);
+        let places = Arc::new(Places::new(64, served.guard.clone()));
+
+        let key = [33u8; 32];
+        let word = stop_word(&key);
+        let id_key = Identity::generate().unwrap().0;
+        let device = inbox_mesh::device_id(&id_key.public());
+        served.mesh.add_device("iPhone", id_key.public()).unwrap();
+        let until = served.mesh.vouches_until().unwrap();
+        let session = served.auth.issue_for_key(&device, "iPhone", &id_key.public().text(), until).unwrap().unwrap();
+        let reg = json!({
+            "apple": { "token": "11".repeat(32), "topic": "me.kainoa.aplos.ios", "sandbox": true, "key": base64(&key) },
+            "what": "needs_you",
+        });
+        let (st, _) = send_at_entrance(&served, &places, &mesh_host, Method::PUT, "/api/push", Some(&session.token), Some(reg)).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+
+        // 1. Mesh entrance with Origin: 403, phone stays registered.
+        let mut mesh_app = listener(served.clone());
+        let place = places.admit_from(Via::Mesh, IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/push/stop")
+            .header(header::HOST, &mesh_host)
+            .header(header::ORIGIN, "https://evil.example")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "stop": word }).to_string()))
+            .unwrap();
+        req.extensions_mut().insert(place);
+        req.extensions_mut().insert(Proved { key: None, from: IpAddr::V4(Ipv4Addr::LOCALHOST) });
+        assert_eq!(mesh_app.call(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert!(served.push.has_phone(&device));
+
+        // 2. Main HTTP router (loopback) with Origin: 403, phone stays registered.
+        let mut main_app = http::router(served.clone());
+        let place = places.admit_from(Via::Loopback, IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/push/stop")
+            .header(header::HOST, format!("127.0.0.1:{}", served.port))
+            .header(header::ORIGIN, "https://evil.example")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "stop": word }).to_string()))
+            .unwrap();
+        req.extensions_mut().insert(place);
+        assert_eq!(main_app.call(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert!(served.push.has_phone(&device));
+
+        // 3. Allowed host (proxy) entrance with Origin: 403, phone stays registered.
+        served.auth.set_allowed_hosts(&["mail.example".into()]).unwrap();
+        let place = places.admit_from(Via::Loopback, IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/push/stop")
+            .header(header::HOST, "mail.example")
+            .header("x-forwarded-proto", "https")
+            .header(header::ORIGIN, "https://mail.example")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "stop": word }).to_string()))
+            .unwrap();
+        req.extensions_mut().insert(place);
+        assert_eq!(main_app.call(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert!(served.push.has_phone(&device));
+
+        // Without Origin: 204 and phone is stopped.
+        let (st, _) = send_at_entrance(&served, &places, &mesh_host, Method::POST, "/api/push/stop", None, Some(json!({ "stop": word }))).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        assert!(!served.push.has_phone(&device));
+
+        assert!(served.hub.stop(Duration::from_secs(10)).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn push_stop_slows_after_misses_without_slowing_a_right_word() {
+        let dir = std::env::temp_dir().join(format!("aplos-routes-push-stop-slow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let served = test_served(&dir).await;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 49890));
+        let host = addr.to_string();
+        served.mesh.bound.lock().unwrap().push(addr);
+        let places = Arc::new(Places::new(64, served.guard.clone()));
+
+        let key = [44u8; 32];
+        let right = stop_word(&key);
+        let wrong = stop_word(&[99u8; 32]);
+        let id_key = Identity::generate().unwrap().0;
+        let device = inbox_mesh::device_id(&id_key.public());
+        served.mesh.add_device("iPhone", id_key.public()).unwrap();
+        let until = served.mesh.vouches_until().unwrap();
+        let session = served.auth.issue_for_key(&device, "iPhone", &id_key.public().text(), until).unwrap().unwrap();
+        let reg = json!({
+            "apple": { "token": "22".repeat(32), "topic": "me.kainoa.aplos.ios", "sandbox": true, "key": base64(&key) },
+            "what": "needs_you",
+        });
+        let (st, _) = send_at_entrance(&served, &places, &host, Method::PUT, "/api/push", Some(&session.token), Some(reg)).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+
+        // First 3 misses are free; 4th waits 250 ms, 5th waits 500 ms.
+        for _ in 0..3 {
+            let (st, _) = send_at_entrance(&served, &places, &host, Method::POST, "/api/push/stop", None, Some(json!({ "stop": wrong }))).await;
+            assert_eq!(st, StatusCode::NO_CONTENT);
+        }
+        let miss_start = std::time::Instant::now();
+        let (st, _) = send_at_entrance(&served, &places, &host, Method::POST, "/api/push/stop", None, Some(json!({ "stop": wrong }))).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let miss_took = miss_start.elapsed();
+        assert!(miss_took >= Duration::from_millis(200), "expected miss slow-down >= 200ms, got {miss_took:?}");
+
+        // A right word right after misses is answered immediately without serving the failure wait.
+        let hit_start = std::time::Instant::now();
+        let (st, _) = send_at_entrance(&served, &places, &host, Method::POST, "/api/push/stop", None, Some(json!({ "stop": right }))).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let hit_took = hit_start.elapsed();
+        assert!(hit_took < Duration::from_millis(200), "right word was slowed down: {hit_took:?}");
+        assert!(!served.push.has_phone(&device));
+
+        assert!(served.hub.stop(Duration::from_secs(10)).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

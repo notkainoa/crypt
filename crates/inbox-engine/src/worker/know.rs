@@ -69,7 +69,7 @@ impl Worker {
                 self.changed(vec![key.account.clone()], vec![key], false, false, true, false)?;
                 self.reply(id, crate::knowing::read(&self.store, Know::Promises, false).map(Answer::Know));
             }
-            k @ (Know::Ask { .. } | Know::Morning { .. } | Know::Promises | Know::Between { .. }) => self.reply(id, crate::knowing::read(&self.store, k, self.path == NetworkPath::Offline).map(Answer::Know)),
+            k @ (Know::Ask { .. } | Know::Morning { .. } | Know::Promises | Know::Between { .. } | Know::Tender { .. }) => self.reply(id, crate::knowing::read(&self.store, k, self.path == NetworkPath::Offline).map(Answer::Know)),
         }
         Ok(())
     }

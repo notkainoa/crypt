@@ -38,9 +38,6 @@ pub const INFO_THREAD: &str = "thread";
 pub const INFO_SIGNIN_CODE: &str = "signin_code";
 pub const INFO_SIGNIN_LINK: &str = "signin_link";
 
-/// Maximum accepted URL length for a sign-in link.
-const MAX_SIGNIN_URL_LEN: usize = 2048;
-
 /// Category definitions registered with `UNUserNotificationCenter`: `(category_id, &[(action_id, title)])`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const CATEGORY_DEFS: &[(&str, &[(&str, &str)])] = &[
@@ -150,68 +147,8 @@ impl Click {
     }
 }
 
-/// Strict security guard for sign-in URLs before opening externally:
-/// - Strictly `https://` scheme (no `http:`, `javascript:`, `file:`, `data:`, custom schemes)
-/// - At most 2,048 bytes and no ASCII whitespace or control characters
-/// - No embedded credentials or `@` spoofing in the authority
-/// - No IPv4 / IPv6 literal hosts, no `localhost` / `.local` / `.internal`
-/// - Valid DNS host labels with a public-style alphabetic TLD (or punycode `xn--...`)
-pub fn is_safe_signin_url(url: &str) -> bool {
-    if url.is_empty() || url.len() > MAX_SIGNIN_URL_LEN || url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return false;
-    }
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || authority.contains('[') || authority.contains(']') || authority.contains('\\') {
-        return false;
-    }
-    let host = match authority.split_once(':') {
-        Some((h, port)) => {
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
-            }
-            match port.parse::<u16>() {
-                Ok(p) if p > 0 => h,
-                _ => return false,
-            }
-        }
-        None => authority,
-    };
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.len() > 253 {
-        return false;
-    }
-    if host.parse::<std::net::Ipv4Addr>().is_ok() {
-        return false;
-    }
-    let low = host.to_ascii_lowercase();
-    if low == "localhost" || low.ends_with(".localhost") || low.ends_with(".local") || low.ends_with(".internal") {
-        return false;
-    }
-    let labels: Vec<&str> = low.split('.').collect();
-    if labels.len() < 2 {
-        return false;
-    }
-    for label in &labels {
-        if label.is_empty() || label.len() > 63 {
-            return false;
-        }
-        let bytes = label.as_bytes();
-        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
-            return false;
-        }
-        if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
-            return false;
-        }
-    }
-    let Some(tld) = labels.last() else {
-        return false;
-    };
-    let ascii_tld = tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic());
-    let punycode_tld = tld.starts_with("xn--") && tld.len() >= 6;
-    ascii_tld || punycode_tld
-}
+/// The one check a sign-in link has to pass, before it is told of and again before it is opened.
+pub use inbox_core::signin::is_safe_url as is_safe_signin_url;
 
 /// Executes the immediate background side effect of a sign-in notification's `copy_code`.
 pub(crate) fn apply_delegate_action(click: &mut Click, copy_fn: impl FnOnce(&str) -> bool) {

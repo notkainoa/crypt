@@ -407,8 +407,8 @@ impl Mail {
                 self.know.morning_slot.busy = false;
                 self.know.morning_at = None;
             }
-            // promises.rs's and between.rs's own.
-            Request::Promises | Request::PromiseDone { .. } | Request::Between { .. } => {}
+            // promises.rs's and between.rs's own, and the service's (the app never asks which are tender).
+            Request::Promises | Request::PromiseDone { .. } | Request::Between { .. } | Request::Tender { .. } => {}
         }
     }
 
@@ -487,8 +487,8 @@ impl Mail {
                     self.revs.list += 1;
                 }
             }
-            // promises.rs's and between.rs's own.
-            Request::Promises | Request::PromiseDone { .. } | Request::Between { .. } => {}
+            // promises.rs's and between.rs's own, and the service's (the app never asks which are tender).
+            Request::Promises | Request::PromiseDone { .. } | Request::Between { .. } | Request::Tender { .. } => {}
         }
     }
 }

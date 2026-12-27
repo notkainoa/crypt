@@ -8,7 +8,7 @@ use std::path::Path;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn handles(c: &[&str]) -> bool {
-    matches!(c, ["service", "status" | "stop"] | ["service", "hosts"] | ["service", "hosts", "add" | "remove", _] | ["pair"] | ["pair", "--setup"] | ["remote"] | ["remote", "on" | "off"] | ["password", ..])
+    matches!(c, ["service", "status" | "stop"] | ["service", "hosts"] | ["service", "hosts", "add" | "remove", _] | ["service", "push-key"] | ["service", "push-key", "remove"] | ["service", "push-key", "add", _, _] | ["pair"] | ["pair", "--setup"] | ["remote"] | ["remote", "on" | "off"] | ["password", ..])
 }
 
 /// The process of the service that has the profile open, when one answers.
@@ -74,6 +74,20 @@ pub fn run(profile: &Path, c: &[&str]) -> Result<()> {
                 println!("none");
             }
         }
+        ["service", "push-key", change @ ..] => {
+            match change {
+                ["add", file, team] => {
+                    let key = push_key_id(file).ok_or("the file must have the name Apple gave it: AuthKey_ and ten letters or digits, .p8")?;
+                    // Read here and handed over once: it is in no argument, no message and no log.
+                    let p8 = zeroize::Zeroizing::new(std::fs::read_to_string(file)?);
+                    drop(call(profile, "PUT", "/api/push/key", Some(&json!({ "p8": &**p8, "key_id": key, "team_id": team })))?);
+                }
+                ["remove"] => drop(call(profile, "DELETE", "/api/push/key", None)?),
+                _ => {}
+            }
+            let named = call(profile, "GET", "/api/push/key", None)?;
+            println!("push-key={} team={}", word(&named, "key_id"), word(&named, "team_id"));
+        }
         ["pair", "--setup"] => {
             let devices = call(profile, "GET", "/api/devices", None)?;
             if !devices.as_array().ok_or(CallError::Malformed)?.is_empty() { return Ok(()); }
@@ -107,7 +121,24 @@ pub fn run(profile: &Path, c: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// The key ID in the name of the file Apple gives out ("AuthKey_ABC123DEFG.p8").
+fn push_key_id(file: &str) -> Option<String> {
+    let id = Path::new(file).file_name()?.to_str()?.strip_prefix("AuthKey_")?.strip_suffix(".p8")?;
+    (id.len() == 10 && id.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())).then(|| id.to_owned())
+}
+
 fn print_remote(r: &Value) {
     let on = r.get("enabled").and_then(Value::as_bool).unwrap_or(false);
     println!("remote={} state={} url={}{}", if on { "on" } else { "off" }, word(r, "state"), word(r, "url"), r.get("reason").and_then(Value::as_str).map_or_else(String::new, |why| format!(" reason={why:?}")));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_push_keys_id_comes_from_its_files_name() {
+        assert_eq!(super::push_key_id("/tmp/AuthKey_ABC123DEFG.p8").as_deref(), Some("ABC123DEFG"));
+        for bad in ["AuthKey_ABC123DEFG (1).p8", "ABC123DEFG.p8", "AuthKey_abc123defg.p8", "AuthKey_.p8", ""] {
+            assert_eq!(super::push_key_id(bad), None, "{bad}");
+        }
+    }
 }
