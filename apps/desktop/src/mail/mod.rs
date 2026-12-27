@@ -810,6 +810,7 @@ pub enum Event {
     ToggleViewLayout,
     /// Settings › Appearance › Row layout: Auto (by list pane width), 2 lines, or 1 line.
     SetRowLines(inbox_core::settings::RowLines),
+    SetListDividers(bool),
     /// Split view's list column, as the divider beside it was dragged to (points).
     SetSplitWidth(u16),
     /// A click on a row in Split view: its conversation beside the list.
@@ -5424,6 +5425,11 @@ impl Mail {
     /// A headless scene's (`Dir::show_own`).
     pub fn show_own(&mut self) {
         self.dir.show_own();
+        self.revs.dir += 1;
+    }
+    /// A headless scene's (`Dir::show_sidebar_showcase`).
+    pub fn show_sidebar_showcase(&mut self, cfg: dir::SidebarShowcase) {
+        self.dir.show_sidebar_showcase(cfg);
         self.revs.dir += 1;
     }
     /// A headless scene's (`Dir::show_offline`).
@@ -12570,6 +12576,14 @@ impl Mail {
             Event::SetRowLines(row_lines) => {
                 if self.settings.row_lines != row_lines {
                     self.settings.row_lines = row_lines;
+                    self.revs.list += 1;
+                    self.list.version = self.list.version.wrapping_add(1);
+                    self.look_changed(&mut fx);
+                }
+            }
+            Event::SetListDividers(on) => {
+                if self.settings.list_dividers != on {
+                    self.settings.list_dividers = on;
                     self.revs.list += 1;
                     self.list.version = self.list.version.wrapping_add(1);
                     self.look_changed(&mut fx);

@@ -561,7 +561,20 @@ fn find_results_with<S: Host>(
                 let selected = mail.is_picked(&t.key) || (mail.cursor().as_ref() == Some(&item) && !mail.picking());
                 crate::parts::rows::column::set_keys_driving(mail.keys_driving());
                 let row_key = crate::mail::key_str(&t.key);
-                let style = (theme::look(), mail.keys_driving(), mail.in_sent(), f::text_x().to_bits(), f::sender().to_bits());
+                let dividers_on = mail.settings().list_dividers;
+                crate::parts::rows::set_list_dividers(dividers_on);
+                let div_px = f::pixel_scale().to_bits();
+                let next_hit_at_rest = rows_of
+                    .get(n + 1)
+                    .is_some_and(|next| match *next {
+                        crate::mail::FoundRow::Hit(nh) => mail
+                            .found_hits()
+                            .get(nh)
+                            .is_some_and(|h| list::state_of(mail, Some(&Item::Thread(h.row.key.clone()))) == crate::parts::rows::RowState::Rest),
+                        crate::mail::FoundRow::Heading(_) => false,
+                    });
+                let bottom_divider = dividers_on && state == crate::parts::rows::RowState::Rest && next_hit_at_rest;
+                let style = (theme::look(), mail.keys_driving(), mail.in_sent(), f::text_x().to_bits(), f::sender().to_bits(), dividers_on, div_px);
                 let facts = (
                     t.facts.unread, t.facts.starred, t.facts.messages, t.facts.date, t.fresh,
                     t.facts.preview.len(), mail.has_draft(&t.key),
@@ -589,8 +602,13 @@ fn find_results_with<S: Host>(
                 );
                 let mut row_el = rune::memo(
                     row_key,
-                    (facts, state, look, style, mail.picking(), mail.directory().row_meta_rev, room, match_sig, answered, signin, triage),
-                    || crate::parts::rows::column::thread_row_marked::<S>(&kit, mail, t, look, state, marks),
+                    (facts, state, look, style, mail.picking(), mail.directory().row_meta_rev, room, match_sig, answered, signin, triage, bottom_divider),
+                    || {
+                        crate::parts::rows::set_bottom_divider(bottom_divider);
+                        let built = crate::parts::rows::column::thread_row_marked::<S>(&kit, mail, t, look, state, marks);
+                        crate::parts::rows::set_bottom_divider(false);
+                        built
+                    },
                 )
                     .focus_selected(selected);
                 if !inbox_html_rune::touch() {

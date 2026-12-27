@@ -19,6 +19,68 @@ use rune_kit::{Kit, glyphs};
 use crate::layout::Layout;
 use crate::theme;
 
+thread_local! {
+    /// Active value of `Settings::list_dividers` for the current frame ("Lines between emails" in
+    /// Settings › Look; on by default). Synced at frame start in `shell/mod.rs` and by list views.
+    static LIST_DIVIDERS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Whether the row currently being built should paint a bottom hairline separator between
+    /// itself and the following sibling row in the same group. Set per-row by `parts/list.rs` and
+    /// `shell/places.rs`, always cleared immediately after building the row. Keeping the hairline
+    /// at the bottom *inside* the row's own root element guarantees it glides and feathers in
+    /// lockstep with incoming-mail arrival motion and never pops in on row 1 when row 0 arrives.
+    static BOTTOM_DIVIDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn list_dividers_enabled() -> bool {
+    LIST_DIVIDERS.with(std::cell::Cell::get)
+}
+
+pub fn set_list_dividers(on: bool) {
+    LIST_DIVIDERS.with(|c| c.set(on));
+}
+
+pub fn set_bottom_divider(on: bool) {
+    BOTTOM_DIVIDER.with(|c| c.set(on));
+}
+
+pub fn bottom_divider_active() -> bool {
+    BOTTOM_DIVIDER.with(std::cell::Cell::get)
+}
+
+/// Color of the 1-real-pixel email row hairline, strictly derived from `theme::ink(dark).rule`
+/// and automatically respecting Increase Contrast.
+pub fn divider_color(k: &Kit) -> rune::Color {
+    let i = theme::ink(k.dark);
+    if theme::look().contrast || !k.dark {
+        i.rule
+    } else {
+        i.rule.alpha(i.rule.a * 0.90)
+    }
+}
+
+/// Builds the 1-physical-pixel bottom hairline element pinned inside a row's root container when
+/// `LIST_DIVIDERS` and `BOTTOM_DIVIDER` are both armed for the row currently being built. Starts
+/// strictly at the sender text column (`row_text_x`, never under the circular avatar) and runs to
+/// the right edge (`0.0`). Because it lives inside the row root `El`, incoming-mail arrival motion
+/// (`fold_glide` + `fold_feather`) glides and fades it with the row and row 1 never pops a
+/// hairline when a new email arrives above it.
+pub(super) fn bottom_divider_el(k: &Kit, density: Density, two_line: bool, avatars: bool) -> Option<El> {
+    if !list_dividers_enabled() || !bottom_divider_active() {
+        return None;
+    }
+    let start_x = row_text_x(density, two_line, avatars);
+    let h = theme::frame::one_px();
+    Some(
+        el()
+            .key("row-divider")
+            .pin(Some(start_x), None, Some(0.0), Some(0.0))
+            .h(h)
+            .fill(divider_color(k))
+            .inert()
+            .a11y_hidden(),
+    )
+}
+
 /// How rows look in the list that holds them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RowLook {
@@ -762,7 +824,7 @@ pub fn who(s: &Summary) -> (String, Option<String>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use inbox_engine::ai::row_line::{copies, without_masthead, without_sender, without_subject};
 
@@ -823,6 +885,19 @@ mod tests {
 
     #[test]
     fn row_heights_are_fixed_and_uniform() {
+        // Lines between emails on (default, tuned rhythm).
+        set_list_dividers(true);
+        assert_eq!(column::row_height(Density::Compact, false), 32.0);
+        assert_eq!(column::row_height(Density::Default, false), 36.0);
+        assert_eq!(column::row_height(Density::Roomy, false), 40.0);
+        assert_eq!(column::row_height(Density::Compact, true), 47.0);
+        assert_eq!(column::row_height(Density::Default, true), 51.0);
+        assert_eq!(column::row_height(Density::Roomy, true), 57.0);
+        assert_eq!(split_row::row_height(Density::Default), 51.0);
+        assert_eq!(needs_row::row_height(Density::Default), 76.0);
+
+        // Lines between emails off (exact original distances).
+        set_list_dividers(false);
         assert_eq!(column::row_height(Density::Compact, false), 34.0);
         assert_eq!(column::row_height(Density::Default, false), 38.0);
         assert_eq!(column::row_height(Density::Roomy, false), 42.0);
@@ -830,9 +905,12 @@ mod tests {
         assert_eq!(column::row_height(Density::Default, true), 56.0);
         assert_eq!(column::row_height(Density::Roomy, true), 62.0);
         assert_eq!(split_row::row_height(Density::Default), 56.0);
+        assert_eq!(needs_row::row_height(Density::Default), 82.0);
+
+        set_list_dividers(true);
     }
 
-    pub(super) fn summary_with_treatment(treatment: inbox_api::Treatment, short_summary: Option<&str>) -> Summary {
+    pub(crate) fn summary_with_treatment(treatment: inbox_api::Treatment, short_summary: Option<&str>) -> Summary {
         Summary {
             key: inbox_api::Key::new("acct", "c1"),
             facts: inbox_api::Card {
@@ -1388,5 +1466,114 @@ mod tests {
                 "uncertain amount (None) must render zero receipt-amount cell at width {width}"
             );
         }
+    }
+
+    #[test]
+    fn list_dividers_toggle_on_and_off_with_one_real_pixel_and_exact_heights() {
+        use rune::{Cx, Env, Runtime};
+
+        // 1 physical pixel at 1x, 2x, and 2x@125% zoom.
+        theme::frame::set_pixel_scale(1.0);
+        assert!((theme::frame::one_px() - 1.0).abs() < 1e-4);
+        theme::frame::set_pixel_scale(2.0);
+        assert!((theme::frame::one_px() - 0.5).abs() < 1e-4);
+        theme::frame::set_pixel_scale(2.5);
+        assert!((theme::frame::one_px() - 0.4).abs() < 1e-4);
+
+        // Exact distances when off vs tuned distances when on.
+        set_list_dividers(false);
+        assert_eq!(column::row_height(Density::Default, false), 38.0);
+        assert_eq!(column::row_height(Density::Default, true), 56.0);
+        assert_eq!(split_row::row_height(Density::Default), 56.0);
+        assert_eq!(needs_row::row_height(Density::Default), 82.0);
+
+        set_list_dividers(true);
+        assert_eq!(column::row_height(Density::Default, false), 36.0);
+        assert_eq!(column::row_height(Density::Default, true), 51.0);
+        assert_eq!(split_row::row_height(Density::Default), 51.0);
+        assert_eq!(needs_row::row_height(Density::Default), 76.0);
+
+        struct Case {
+            on: bool,
+            avatars: bool,
+            needs: bool,
+            scale: f32,
+        }
+        fn view(c: &Case, cx: &mut Cx<Case>) -> El {
+            theme::frame::set_touch(false);
+            theme::frame::set_width(900.0);
+            theme::frame::set_pixel_scale(c.scale);
+            split_row::set_pane_width(900.0);
+            let mut settings = inbox_core::Settings::default();
+            settings.list_dividers = c.on;
+            set_list_dividers(c.on);
+            let look = theme::begin(cx, true, &settings.theme, settings.accent, &inbox_core::LocalClock::new(0, 0));
+            let k = theme::kit(look);
+            let mail = crate::mail::Mail::new(settings, inbox_core::LocalClock::new(0, 0), &std::collections::HashMap::new());
+            let s = summary_with_treatment(inbox_api::Treatment::Full, Some("Summary line"));
+            let rlook = RowLook {
+                layout: Layout::Column,
+                density: Density::Default,
+                template: RowTemplate::OneLine,
+                marks: false,
+                headings: true,
+                narrow: false,
+                split: true,
+                needs: c.needs,
+                avatars: c.avatars,
+            };
+            set_bottom_divider(c.on);
+            let row_el = if c.needs {
+                needs_row::thread_row::<crate::app::App>(&k, &mail, &s, rlook, RowState::Rest)
+            } else {
+                split_row::thread_row::<crate::app::App>(&k, &mail, &s, rlook, RowState::Rest, false)
+            };
+            set_bottom_divider(false);
+            rune::col().w_full().child(row_el)
+        }
+
+        // On: 1-real-pixel bottom hairline in both scanning lists AND Needs you, text edge to 900.
+        for (needs, avatars, scale) in [(false, true, 1.0), (false, true, 2.0), (false, false, 2.0), (true, true, 2.0)] {
+            let mut rt = Runtime::new(Case { on: true, avatars, needs, scale }, view, (900.0, 100.0), Env::new(true, scale));
+            rt.frame(0.0);
+            let els = rt.elements();
+            let div = els.iter().find(|e| e.key.as_deref() == Some("row-divider")).expect("divider must render when on");
+            let expected_x = row_text_x(Density::Default, true, avatars);
+            assert!((div.rect[0] - expected_x).abs() < 0.5, "needs={needs} avatars={avatars}: left {} != {expected_x}", div.rect[0]);
+            assert!((div.rect[0] + div.rect[2] - 900.0).abs() < 0.5, "right edge must reach 900, got {}", div.rect[0] + div.rect[2]);
+            assert!((div.rect[3] - (1.0 / scale)).abs() < 0.02, "scale={scale}: height {} != {}", div.rect[3], 1.0 / scale);
+            if avatars {
+                assert!(div.rect[0] > avatar_x() + avatar_size(Density::Default, true), "divider must start past avatar");
+            }
+        }
+
+        // Off: zero hairline in both scanning lists and Needs you.
+        for needs in [false, true] {
+            let mut rt = Runtime::new(Case { on: false, avatars: true, needs, scale: 2.0 }, view, (900.0, 100.0), Env::new(true, 2.0));
+            rt.frame(0.0);
+            assert!(
+                rt.elements().iter().all(|e| e.key.as_deref() != Some("row-divider")),
+                "divider must not render when list_dividers is off (needs={needs})"
+            );
+        }
+
+        // ⌘K exposes "Lines between emails" with live toggle & rows_key cache invalidation.
+        let mut mail = crate::mail::Mail::new(inbox_core::Settings::default(), inbox_core::LocalClock::new(0, 0), &std::collections::HashMap::new());
+        assert!(mail.settings().list_dividers);
+        let key_on = crate::parts::list::rows_key(&mail);
+        assert!(
+            mail.commands().iter().any(|c| c.label == "Lines between emails" && c.event == crate::mail::Event::SetListDividers(false) && c.checked == Some(true)),
+            "⌘K must expose Lines between emails as checked when on"
+        );
+        let _ = mail.step(crate::mail::Event::SetListDividers(false), 1.0);
+        assert!(!mail.settings().list_dividers);
+        assert_ne!(crate::parts::list::rows_key(&mail), key_on, "toggling list_dividers must bust Rune row height cache");
+        assert!(
+            mail.commands().iter().any(|c| c.label == "Lines between emails" && c.event == crate::mail::Event::SetListDividers(true) && c.checked == Some(false)),
+            "⌘K must update Lines between emails immediately when turned off"
+        );
+
+        set_list_dividers(true);
+        theme::frame::set_pixel_scale(1.0);
     }
 }

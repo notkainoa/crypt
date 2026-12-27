@@ -361,6 +361,8 @@ pub struct Dir {
     scene_own: bool,
     /// `show_offline`'s.
     scene_offline: Option<i64>,
+    /// Headless sidebar showcase override (`accounts_mode`, `signin_trouble`, `counts_mode`, `many_labels`).
+    scene_sidebar: Option<SidebarShowcase>,
     pub boxes: Vec<BoxInfo>,
     /// The cross-account scopes (@inboxes, @starred, @drafts, @sent, @live, @junk, @trash) for
     /// the roles some account has, in sidebar order.
@@ -397,6 +399,16 @@ pub struct Dir {
     pub repairing: bool,
     /// The last sign-in to add an account failed while there was none (round 8).
     pub failed_sign_in: Option<inbox_api::FailedSignIn>,
+}
+
+/// Headless showcase fixture for sidebar redesign verification (1/3/8 accounts, counts 0/4/1,240,
+/// many open labels, and sign-in-needed status). Never used in live profiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SidebarShowcase {
+    pub account_count: usize,
+    pub include_signin_problem: bool,
+    pub counts_stress: bool,
+    pub many_labels: bool,
 }
 
 /// What a repair of the mail store at the last start leaves to say, until DismissRepair.
@@ -444,6 +456,13 @@ impl Dir {
         self.scene_sent = true;
         self.troubled();
         self.boxes.iter().find(|b| b.role == "sent").map(|b| b.id.clone())
+    }
+    /// A headless scene's: configures realistic multi-account, count, label, and sign-in states
+    /// for sidebar visual verification.
+    pub fn show_sidebar_showcase(&mut self, cfg: SidebarShowcase) {
+        self.scene_sidebar = Some(cfg);
+        self.troubled();
+        crate::parts::mark::set_marks(&self.accounts);
     }
     /// A headless scene's: the first account is an iCloud one, with these addresses, and its server
     /// refused the last message from `refused`.
@@ -504,6 +523,170 @@ impl Dir {
             b.name = "Sent".into();
             b.leaf = "Sent".into();
         }
+        if let Some(cfg) = self.scene_sidebar {
+            let templates: &[(&str, &str, &str, &str, &str, f32)] = &[
+                ("acct-personal", "Personal", "google", "jordan@ellis-family.example", "imap.gmail.com", 215.0),
+                ("acct-work", "Work", "imap", "jordan@fieldnote.example", "imap.mail.me.com", 145.0),
+                ("acct-studio", "Studio", "imap", "hello@wrenandfox.example", "imap.fastmail.com", 32.0),
+                ("acct-board", "Northstar Advisory Board", "microsoft", "jordan.director@northstar-advisory.example", "outlook.office365.com", 265.0),
+                ("acct-proton", "Encrypted Legal Archive", "imap", "counsel.records@wrenandfox-legal.example", "imap.proton.me", 295.0),
+                ("acct-yahoo", "Family Newsletter & Receipts", "imap", "household.receipts@ellis-home.example", "imap.mail.yahoo.com", 330.0),
+                ("acct-press", "Press & Editorial Inquiries", "google", "editorial.desk@fieldnote-press.example", "imap.gmail.com", 180.0),
+                ("acct-ops", "Infrastructure & Billing Ops", "imap", "cloud-operations-alerts@subsidiaries.fieldnote.example", "imap.fieldnote.example", 85.0),
+            ];
+            let base = self.accounts.first().cloned();
+            if let Some(proto) = base {
+                let want = cfg.account_count.clamp(1, templates.len());
+                let mut rebuilt = Vec::with_capacity(want);
+                for (idx, &(id, name, kind, addr, server, hue)) in templates.iter().take(want).enumerate() {
+                    let mut a = self.accounts.get(idx).cloned().unwrap_or_else(|| proto.clone());
+                    if idx >= self.accounts.len() {
+                        a.info.id = id.to_owned();
+                    }
+                    a.info.name = name.to_owned();
+                    a.info.kind = kind.to_owned();
+                    a.info.address = Some(addr.to_owned());
+                    a.info.hue = hue;
+                    a.server = Some(server.to_owned());
+                    a.rights.can_send = true;
+                    a.rights.remote_writes = true;
+                    a.sync = SyncState::Idle;
+                    a.trouble = None;
+                    if cfg.include_signin_problem && idx == (if want > 1 { 1 } else { 0 }) {
+                        a.sync = SyncState::SignInNeeded;
+                        a.trouble = Some(inbox_api::Trouble {
+                            kind: inbox_api::TroubleKind::SignIn,
+                            since_ms: 1,
+                            attempts: 3,
+                            next_attempt_ms: None,
+                            reason: None,
+                        });
+                    } else if want >= 6 && idx == 3 {
+                        a.sync = SyncState::Syncing { pages: 2 };
+                    } else if want >= 6 && idx == 5 {
+                        a.prefetch.path = inbox_api::NetworkPath::Offline;
+                    }
+                    rebuilt.push(a);
+                }
+                self.accounts = rebuilt;
+                // Ensure every account has an inbox box so unread counts and switching work cleanly.
+                for (idx, a) in self.accounts.iter().enumerate() {
+                    let has_inbox = self.boxes.iter().any(|b| b.account == a.info.id && Role::of(&b.role) == Role::Inbox);
+                    if !has_inbox {
+                        self.boxes.push(BoxInfo {
+                            account: a.info.id.clone(),
+                            id: format!("{}:inbox", a.info.id),
+                            name: "INBOX".into(),
+                            role: "inbox".into(),
+                            count: Count { total: 12 + idx * 3, unread: match idx { 0 => 4, 1 => 0, 2 => 18, _ => idx } },
+                            parent: None,
+                            leaf: "INBOX".into(),
+                            depth: 0,
+                            hidden: false,
+                            backfill: inbox_api::BoxBackfill::Complete,
+                            refused: false,
+                            assigned: true,
+                            suggested_role: None,
+                            color: None,
+                            provider: None,
+                            provider_unit: None,
+                        });
+                    }
+                }
+            }
+            // Ensure real-account standard folders (Drafts, Sent, Spam, Trash, Starred, Archive) appear.
+            for (uid, uname, urole) in [
+                ("@drafts", "Drafts", "drafts"),
+                ("@sent", "Sent", "sent"),
+                ("@junk", "Spam", "junk"),
+            ] {
+                if !self.unified.iter().any(|b| b.id == uid) {
+                    self.unified.push(BoxInfo {
+                        account: String::new(),
+                        id: uid.into(),
+                        name: uname.into(),
+                        role: urole.into(),
+                        count: Count { total: if urole == "drafts" { 2 } else { 0 }, unread: 0 },
+                        parent: None,
+                        leaf: uname.into(),
+                        depth: 0,
+                        hidden: false,
+                        backfill: inbox_api::BoxBackfill::Complete,
+                        refused: false,
+                        assigned: true,
+                        suggested_role: None,
+                        color: None,
+                        provider: None,
+                        provider_unit: None,
+                    });
+                }
+            }
+            if cfg.counts_stress {
+                self.inbox = Count { total: 4, unread: 4 };
+                self.needs_you = vec![("@inboxes".into(), Count { total: 4, unread: 4 })];
+                if let Some(b) = self.boxes.iter_mut().find(|b| b.id == BUCKET_EVERYTHING_ELSE) {
+                    b.count = Count { total: 1240, unread: 1240 };
+                } else {
+                    self.boxes.push(BoxInfo {
+                        account: String::new(),
+                        id: BUCKET_EVERYTHING_ELSE.into(),
+                        name: "Other".into(),
+                        role: String::new(),
+                        count: Count { total: 1240, unread: 1240 },
+                        parent: None,
+                        leaf: "Other".into(),
+                        depth: 0,
+                        hidden: false,
+                        backfill: inbox_api::BoxBackfill::Complete,
+                        refused: false,
+                        assigned: false,
+                        suggested_role: None,
+                        color: None,
+                        provider: None,
+                        provider_unit: None,
+                    });
+                }
+            }
+            if cfg.many_labels
+                && let Some(first_acct) = self.accounts.first().map(|a| a.info.id.clone())
+            {
+                let extra = [
+                    ("lbl-clients", "Clients", None, 0u8, 6usize),
+                    ("lbl-clients-a", "Castell Bakehouse", Some("lbl-clients"), 1, 2),
+                    ("lbl-clients-b", "Wren & Fox", Some("lbl-clients"), 1, 4),
+                    ("lbl-finance", "Finance", None, 0, 0),
+                    ("lbl-tax", "Taxes 2026", None, 0, 14),
+                    ("lbl-travel", "Travel & Flights", None, 0, 3),
+                    ("lbl-design", "Design Reviews", None, 0, 0),
+                    ("lbl-legal", "Contracts & Legal", None, 0, 1),
+                    ("lbl-home", "Home Renovation", None, 0, 0),
+                    ("lbl-reading", "Long Reads", None, 0, 27),
+                    ("lbl-events", "Conferences", None, 0, 0),
+                ];
+                for (id, name, parent, depth, unread) in extra {
+                    if !self.boxes.iter().any(|b| b.id == id) {
+                        self.boxes.push(BoxInfo {
+                            account: first_acct.clone(),
+                            id: id.into(),
+                            name: name.into(),
+                            role: String::new(),
+                            count: Count { total: unread + 3, unread },
+                            parent: parent.map(str::to_owned),
+                            leaf: name.into(),
+                            depth: usize::from(depth),
+                            hidden: false,
+                            backfill: inbox_api::BoxBackfill::Complete,
+                            refused: false,
+                            assigned: false,
+                            suggested_role: None,
+                            color: None,
+                            provider: None,
+                            provider_unit: None,
+                        });
+                    }
+                }
+            }
+        }
         let Some(t) = self.scene_trouble else { return };
         // (The rest are the person's too, and well: the one that stopped is named.)
         for a in self.accounts.iter_mut().skip(1) {
@@ -557,7 +740,7 @@ impl Dir {
             || (&self.inbox, &self.starred, &self.provider_inbox, &self.provider_starred) != (inbox, starred, provider_inbox, provider_starred)
             || (&self.disk_full, &self.damaged, &self.download_anyway, &self.leaves_replies, &self.network, &self.repairing) != (disk_full, damaged, download_anyway, leaves_replies, network, repairing)
             || self.failed_sign_in != *failed_sign_in;
-        *self = Dir { revision: page.revision, row_meta_rev, accounts: page.accounts, boxes: page.boxes, unified: page.unified, inbox: page.inbox, starred: page.starred, provider_inbox: page.provider_inbox, needs_you: page.needs_you, provider_starred: page.provider_starred, progress, ready: true, disk_full: page.disk_full, damaged: page.damaged, unreadable: false, download_anyway: page.download_anyway, leaves_replies: page.leaves_replies, network: page.network, repairing: page.repairing, failed_sign_in: page.failed_sign_in.clone(), scene_trouble: self.scene_trouble, scene_refused: self.scene_refused, scene_addresses: std::mem::take(&mut self.scene_addresses), scene_no_from: self.scene_no_from.take(), scene_offline: self.scene_offline, scene_one: self.scene_one, scene_sent: self.scene_sent, scene_own: self.scene_own, repair };
+        *self = Dir { revision: page.revision, row_meta_rev, accounts: page.accounts, boxes: page.boxes, unified: page.unified, inbox: page.inbox, starred: page.starred, provider_inbox: page.provider_inbox, needs_you: page.needs_you, provider_starred: page.provider_starred, progress, ready: true, disk_full: page.disk_full, damaged: page.damaged, unreadable: false, download_anyway: page.download_anyway, leaves_replies: page.leaves_replies, network: page.network, repairing: page.repairing, failed_sign_in: page.failed_sign_in.clone(), scene_trouble: self.scene_trouble, scene_refused: self.scene_refused, scene_addresses: std::mem::take(&mut self.scene_addresses), scene_no_from: self.scene_no_from.take(), scene_offline: self.scene_offline, scene_one: self.scene_one, scene_sent: self.scene_sent, scene_own: self.scene_own, scene_sidebar: self.scene_sidebar, repair };
         self.progress.retain(|(a, _)| self.accounts.iter().any(|x| x.info.id == *a));
         crate::parts::mark::set_marks(&self.accounts);
         let now = inbox_core::time::since_epoch().as_millis() as i64;

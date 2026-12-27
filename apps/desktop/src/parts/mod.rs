@@ -25,6 +25,7 @@ pub mod remote;
 pub mod servers;
 pub mod settings;
 pub mod sidebar;
+pub mod sidebar_account;
 pub mod thread;
 pub mod tooltip;
 pub mod followup;

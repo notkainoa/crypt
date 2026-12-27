@@ -208,6 +208,8 @@ fn drawn(s: &App, cx: &mut Cx<App>) -> El {
     inbox_html_rune::set_touch(cx.touch_controls());
     // Sender HTML is painted at the pixels the frame will show it at.
     s.html.set_scale(cx.env().scale * zoom);
+    theme::frame::set_pixel_scale(cx.env().scale * zoom);
+    crate::parts::rows::set_list_dividers(mail.settings().list_dividers);
     mail.files().set_scale(photo_scale(cx));
     crate::parts::peace::begin(cx.env().scale * zoom, inbox_core::LocalClock::now().today(), || crate::native::in_front(s));
     let (width, height) = cx.layout_with(ROOT, |r| (r[2].round(), r[3].round())).unwrap_or((1280.0, 820.0));
@@ -354,6 +356,14 @@ fn drawn(s: &App, cx: &mut Cx<App>) -> El {
     let update = crate::native::update_state(s) == crate::native::Update::Ready;
     if !alone {
         crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_top(chrome), update, &mut layer);
+        let sidebar_visible = crate::parts::sidebar::shown_width(mail) > 0.0
+            || matches!(mail.overlay(), crate::mail::Overlay::Switcher { .. });
+        let other_overlay = !matches!(mail.overlay(), crate::mail::Overlay::None | crate::mail::Overlay::Switcher { .. });
+        if other_overlay {
+            crate::parts::sidebar::set_account_menu_open(false);
+        } else if sidebar_visible {
+            layer.extend(crate::parts::sidebar::account_menu_popover::<App>(&k, mail, &s.accounts, chrome.height));
+        }
     }
     // With no account the add steps are the first run's page itself (onboard/), not a sheet over it;
     // so is the last of them, once the account is here.

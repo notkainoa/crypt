@@ -29,9 +29,11 @@ pub const ROWS_KEY: &str = "message-rows";
 /// offscreen after going back (Density changed and back left the list 22 pt taller); a new key
 /// starts the heights afresh.
 pub fn rows_key(mail: &Mail) -> String {
-    // Two-line mailbox lists have a distinct row height from single-line lists (e.g. Search).
+    // Two-line mailbox lists have a distinct row height from single-line lists (e.g. Search), and
+    // turning Lines between emails on/off switches between tuned and original row heights.
     let two_line = if needs_you(mail) { "-needs" } else if mail.two_line_list() { "-split" } else { "" };
-    format!("{ROWS_KEY}-{:?}-{:?}{two_line}", mail.view().density, mail.settings().text_size)
+    let lines = if mail.settings().list_dividers { "-lines" } else { "-plain" };
+    format!("{ROWS_KEY}-{:?}-{:?}{two_line}{lines}", mail.view().density, mail.settings().text_size)
 }
 /// The row that stands in for an emptied list.
 const EMPTY_KEY: &str = "empty";
@@ -45,6 +47,7 @@ pub fn needs_you(mail: &Mail) -> bool {
 
 /// How the list's rows look.
 pub fn look(mail: &Mail) -> RowLook {
+    crate::parts::rows::set_list_dividers(mail.settings().list_dividers);
     let view = mail.view();
     let layout = Layout::of(mail);
     let scope = match view.spec.scope {
@@ -136,8 +139,45 @@ fn newsletters_read<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
     )
 }
 
+/// Returns `true` when row `i` is immediately followed within the same group by another visible
+/// content row (not a heading, hidden marker, or group end) that is completely at rest (neither
+/// hovered, focused, selected, picked, nor open beside the list in Split view).
+fn next_content_at_rest(mail: &Mail, i: usize) -> bool {
+    let list = mail.list();
+    let total = list.published_end().min(list.total());
+    let mut j = i + 1;
+    while j < total {
+        let Some(entry) = list.row(j) else { return false };
+        match entry {
+            Row::Stack(st) if st.id == "newsletters" => {
+                j += 1;
+                continue;
+            }
+            Row::Heading { .. } if list.bare_heading(j) => {
+                j += 1;
+                continue;
+            }
+            Row::Heading { .. } => return false,
+            other => {
+                let next_item = row_item(other);
+                if state_of(mail, next_item.as_ref()) != RowState::Rest {
+                    return false;
+                }
+                if let Row::Thread(t) | Row::Member { row: t, .. } = other
+                    && mail.split_key() == Some(&t.key)
+                {
+                    return false;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
     let mail = s.mail();
+    crate::parts::rows::set_list_dividers(mail.settings().list_dividers);
     let list = mail.list();
     let estimate = estimate(look);
     if i >= list.total() {
@@ -160,10 +200,19 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
         (frame::text_x().to_bits(), column::sender_width().to_bits())
     };
     // How rows leave, and what loops in them, follows Reduce Motion: switching it draws them again.
-    let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame_sig.0, frame_sig.1, crate::shell::turn::reduced());
+    let dividers_on = mail.settings().list_dividers;
+    let div_px = frame::pixel_scale().to_bits();
+    let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame_sig.0, frame_sig.1, crate::shell::turn::reduced(), dividers_on, div_px);
+    let current_beside = matches!(entry, Row::Thread(t) | Row::Member { row: t, .. } if mail.split_key() == Some(&t.key));
+    let bottom_divider = dividers_on && state == RowState::Rest && !current_beside && next_content_at_rest(mail, i);
+    crate::parts::rows::set_bottom_divider(bottom_divider);
     let row = match entry {
-        Row::Heading { .. } if list.bare_heading(i) => return col().h(0.0).a11y_hidden(),
+        Row::Heading { .. } if list.bare_heading(i) => {
+            crate::parts::rows::set_bottom_divider(false);
+            return col().h(0.0).a11y_hidden();
+        }
         Row::Heading { label, count, .. } => {
+            crate::parts::rows::set_bottom_divider(false);
             let first = i == 0 && !list.keeps_air(&key);
             let _ = count;
             // It slots back in with the rows after a conversation closes (shell/turn.rs slot).
@@ -216,17 +265,18 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
                 let beside = mail.split_key() == Some(&t.key);
                 let state = if beside && state == RowState::Rest { RowState::Selected } else { state };
                 let step = (split_row::pane_width() / 24.0).round() as i32;
-                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, (room, step), mail.picking(), signin, triage, (faces_rev, mail.clock().today(), arriving)), || crate::shell::turn::apply_row_arrival(needs_row::thread_row::<S>(k, mail, t, look, state), arriving))
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, (room, step), mail.picking(), signin, triage, (faces_rev, mail.clock().today(), arriving, bottom_divider)), || crate::shell::turn::apply_row_arrival(needs_row::thread_row::<S>(k, mail, t, look, state), arriving))
             } else if look.split {
                 // Split view's row, and whether its conversation is the one beside the list.
                 let beside = mail.split_key() == Some(&t.key);
                 let split_step = (split_row::pane_width() / 24.0).round() as i32;
-                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, beside, mail.picking(), signin, triage, split_step, (faces_rev, ahead.clone(), arriving)), || crate::shell::turn::apply_row_arrival(split_row::thread_row::<S>(k, mail, t, look, state, beside), arriving))
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, beside, mail.picking(), signin, triage, split_step, (faces_rev, ahead.clone(), arriving, bottom_divider)), || crate::shell::turn::apply_row_arrival(split_row::thread_row::<S>(k, mail, t, look, state, beside), arriving))
             } else {
-                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, (mail.picking(), joined), signin, triage, (faces_rev, ahead.clone(), arriving)), || crate::shell::turn::apply_row_arrival(column::thread_row::<S>(k, mail, t, look, state), arriving))
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, (mail.picking(), joined), signin, triage, (faces_rev, ahead.clone(), arriving, bottom_divider)), || crate::shell::turn::apply_row_arrival(column::thread_row::<S>(k, mail, t, look, state), arriving))
             };
             column::set_joined(false, false);
             split_row::set_ahead(None);
+            crate::parts::rows::set_bottom_divider(false);
             // The step in is the row: it is what's pressed and what the cursor is on, so it is what a
             // screen reader hears, and the row inside it is only how it looks.
             if inside {
@@ -240,21 +290,30 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
         }
         // Newsletters isn't bundled in the default layout (see Mail::bundle_route_open): its
         // bundle row stays out and its conversations show as the list's own.
-        Row::Stack(st) if st.id == "newsletters" => return col().h(0.0).a11y_hidden(),
+        Row::Stack(st) if st.id == "newsletters" => {
+            crate::parts::rows::set_bottom_divider(false);
+            return col().h(0.0).a11y_hidden();
+        }
         Row::Stack(st) => {
             let open = mail.route().open.contains(&st.id);
-            let memo_key = (st.count.total, st.count.unread, st.newest, st.senders.len(), state, look, style, open);
-            memo(key, memo_key, || column::stack_row(k, st, look.density, state))
+            let memo_key = (st.count.total, st.count.unread, st.newest, st.senders.len(), state, look, style, open, bottom_divider);
+            let r = memo(key, memo_key, || column::stack_row(k, st, look.density, state));
+            crate::parts::rows::set_bottom_divider(false);
+            r
         }
         Row::Sender(st) => {
             let split_step = (split_row::pane_width() / 24.0).round() as i32;
             let arriving = crate::shell::turn::is_arriving(&key);
-            let memo_key = (st.count.total, st.count.unread, st.newest, st.open, (st.name.clone(), st.subject.clone(), st.preview.len(), st.next_ahead().map(|c| (c.when, c.subject.clone())), st.rest().len(), mail.clock().today()), state, look, style, (mail.sender_picked(&st.id), split_step, crate::mail::faces::revision(), arriving));
-            memo(key, memo_key, || crate::shell::turn::apply_row_arrival(sender_row::sender_row::<S>(k, mail, st, look, state), arriving))
+            let memo_key = (st.count.total, st.count.unread, st.newest, st.open, (st.name.clone(), st.subject.clone(), st.preview.len(), st.next_ahead().map(|c| (c.when, c.subject.clone())), st.rest().len(), mail.clock().today()), state, look, style, (mail.sender_picked(&st.id), split_step, crate::mail::faces::revision(), arriving, bottom_divider));
+            let r = memo(key, memo_key, || crate::shell::turn::apply_row_arrival(sender_row::sender_row::<S>(k, mail, st, look, state), arriving));
+            crate::parts::rows::set_bottom_divider(false);
+            r
         }
         Row::More { hidden, .. } => {
             let (n, unread) = (hidden.total, hidden.unread);
-            memo(key, (n, unread, state, look.density, style), || column::more_row(k, n, unread, look.density, state))
+            let r = memo(key, (n, unread, state, look.density, style, bottom_divider), || column::more_row(k, n, unread, look.density, state));
+            crate::parts::rows::set_bottom_divider(false);
+            r
         }
     };
     // Under an open conversation it sinks behind it, and slots back up into its place when the
@@ -1635,7 +1694,24 @@ fn build_receipt_row<S: Host>(
             } else {
                 (frame::text_x().to_bits(), column::sender_width().to_bits())
             };
-            let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame_sig.0, frame_sig.1, crate::shell::turn::reduced());
+            let dividers_on = mail.settings().list_dividers;
+            crate::parts::rows::set_list_dividers(dividers_on);
+            let div_px = frame::pixel_scale().to_bits();
+            let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame_sig.0, frame_sig.1, crate::shell::turn::reduced(), dividers_on, div_px);
+            let next_record_at_rest = snap
+                .rows
+                .get(i + 1)
+                .is_some_and(|next| match *next {
+                    VirtualReceiptRow::Record { summary_index: nsi, .. } => {
+                        snap.summaries.get(nsi).is_some_and(|nt| {
+                            let nitem = Item::Thread(nt.key.clone());
+                            let nbeside = look.split && mail.split_key() == Some(&nt.key);
+                            !nbeside && state_of(mail, Some(&nitem)) == RowState::Rest
+                        })
+                    }
+                    VirtualReceiptRow::Month { .. } => false,
+                });
+            let bottom_divider = dividers_on && state == RowState::Rest && !beside && next_record_at_rest;
             let room = (column::one_line_room_for(look.avatars) / 24.0).round() as i32;
             let split_step = (split_row::pane_width() / 24.0).round() as i32;
             let signin = mail.signin_row_state(&t.key);
@@ -1650,6 +1726,7 @@ fn build_receipt_row<S: Host>(
                 column::hold_words(mail, &t.key),
                 mail.ai.sorts_new_mail(),
                 mail.clock().hour12,
+                bottom_divider,
             );
             let memo_key = (
                 snap.stamp_hash,
@@ -1667,11 +1744,14 @@ fn build_receipt_row<S: Host>(
             );
             let mut r = memo(vkey, memo_key, || {
                 column::set_joined(false, false);
-                if look.split {
+                crate::parts::rows::set_bottom_divider(bottom_divider);
+                let built = if look.split {
                     split_row::thread_row::<S>(k, mail, t, look, state, beside)
                 } else {
                     column::thread_row::<S>(k, mail, t, look, state)
-                }
+                };
+                crate::parts::rows::set_bottom_divider(false);
+                built
             })
             .focus_selected(selected_a11y)
             .position_in_set(pos_in_set, visible_count);
@@ -1863,6 +1943,7 @@ fn receipts_message_list<S: Host>(k: &Kit, mail: &Mail, look: RowLook) -> El {
             crate::mail::faces::revision(),
             crate::shell::turn::rows_version(),
             crate::shell::turn::arrivals_version(),
+            (mail.settings().list_dividers, frame::pixel_scale().to_bits()),
         ))
         .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {
             let cur = s.mail().receipts_snapshot();
@@ -2106,6 +2187,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             crate::mail::faces::revision(),
             crate::shell::turn::rows_version(),
             crate::shell::turn::arrivals_version(),
+            (mail.settings().list_dividers, frame::pixel_scale().to_bits()),
         ))
         .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {
             let before = s.mail().list().version;
@@ -2832,5 +2914,88 @@ mod tests {
         let dn_back = find(&rt, "band-do-now");
         assert!((dn_back.rect[1] - 0.0).abs() < 1e-3);
         assert_eq!(dn_back.stuck, 0.0);
+    }
+
+    #[test]
+    fn list_dividers_skip_group_edges_and_hovered_or_picked_rows_and_toggle_live() {
+        use inbox_api::{Count, ListPage, Row};
+        use inbox_core::LocalClock;
+
+        let mk_summary = |id: &str| {
+            let mut s = crate::parts::rows::tests::summary_with_treatment(inbox_api::Treatment::Full, None);
+            s.key = inbox_api::Key::new("work", id);
+            s.facts.unread = true;
+            s
+        };
+        let rows = vec![
+            Row::Heading { key: "h0".into(), label: "Today".into(), count: 3 },
+            Row::Thread(mk_summary("t1")),
+            Row::Thread(mk_summary("t2")),
+            Row::Thread(mk_summary("t3")),
+            Row::Heading { key: "h1".into(), label: "Yesterday".into(), count: 1 },
+            Row::Thread(mk_summary("t4")),
+        ];
+        let page = ListPage {
+            first_ordinal: 0,
+            first_conversation: 0,
+            revision: 1,
+            epoch: 1,
+            clock: LocalClock::new(1_000, 0),
+            title: String::new(),
+            rows_total: rows.len(),
+            count: Count { total: 4, unread: 4 },
+            rows,
+            next: None,
+            sections: vec![],
+            tabs: vec![],
+            active_tab: None,
+        };
+
+        let mut mail = Mail::new(inbox_core::Settings::default(), LocalClock::new(1_000, 0), &std::collections::HashMap::new());
+        mail.engine_ready();
+        let view_req = mail
+            .pump()
+            .into_iter()
+            .find(|r| matches!(r, crate::mail::Req::View { .. }))
+            .expect("pump issues initial Req::View");
+        let _ = mail.answer(view_req, Ok(inbox_api::Answer::View(page)), 0.0);
+        assert!(mail.settings().list_dividers, "Lines between emails starts on");
+
+        // At rest: t1 (idx 1) -> true (followed by t2), t2 (idx 2) -> true (followed by t3),
+        // t3 (idx 3) -> false (last in Today before Yesterday heading),
+        // t4 (idx 5) -> false (last in list).
+        assert!(next_content_at_rest(&mail, 1));
+        assert!(next_content_at_rest(&mail, 2));
+        assert!(!next_content_at_rest(&mail, 3));
+        assert!(!next_content_at_rest(&mail, 5));
+
+        // Hover t2: t2 itself is not at rest (drops line below t2), AND t1 sees next_content_at_rest == false
+        // (drops line above t2) so the soft hover pill stands free.
+        let t2_item = Item::Thread(inbox_api::Key::new("work", "t2"));
+        let _ = mail.step(Event::Hover(t2_item.clone(), [500.0, 200.0]), 1.0);
+        assert_ne!(state_of(&mail, Some(&t2_item)), RowState::Rest);
+        assert!(!next_content_at_rest(&mail, 1), "line above hovered row must vanish");
+        assert!(next_content_at_rest(&mail, 2), "t2 drops its own bottom line via state != Rest");
+
+        // Unhover restores t1's divider cleanly.
+        let _ = mail.step(Event::Unhover, 2.0);
+        assert!(next_content_at_rest(&mail, 1));
+
+        // Toggling Lines between emails off and back on updates settings, rows_key, and estimate live.
+        let look_on = look(&mail);
+        let key_on = rows_key(&mail);
+        let est_on = estimate(look_on);
+        assert_eq!(est_on, split_row::row_height(look_on.density));
+
+        let _ = mail.step(Event::SetListDividers(false), 3.0);
+        let look_off = look(&mail);
+        let key_off = rows_key(&mail);
+        let est_off = estimate(look_off);
+        assert_eq!(est_off, est_on + 5.0, "off must restore exact original row height (+5pt over tuned 2-line)");
+        assert_ne!(key_on, key_off);
+
+        let _ = mail.step(Event::SetListDividers(true), 4.0);
+        assert_eq!(estimate(look(&mail)), est_on);
+        assert_eq!(rows_key(&mail), key_on);
     }
 }

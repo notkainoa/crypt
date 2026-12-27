@@ -972,6 +972,7 @@ pub fn build_for(s: &Mail, typed: Typed) -> Vec<Command> {
     for r in inbox_core::settings::RowLines::ALL {
         out.push(choice(Group::Appearance, format!("Row layout: {}", r.name()), Event::SetRowLines(r), settings.row_lines == r));
     }
+    out.push(choice(Group::Appearance, "Lines between emails", Event::SetListDividers(!settings.list_dividers), settings.list_dividers));
     if *s.overlay() != Overlay::Settings {
         out.push(cmd(Group::Settings, "Open settings", Event::OpenSettings, SETTINGS));
     }
@@ -1588,6 +1589,7 @@ pub(crate) fn alias(event: &Event) -> &'static str {
         Event::SetBundles(_) => "group newsletters bundle",
         Event::ToggleViewLayout | Event::SetViewLayout(_) => "layout reading pane side by side columns three pane outlook list beside full width",
         Event::SetRowLines(_) => "row layout 1 line 2 lines auto rows compact list density",
+        Event::SetListDividers(_) => "lines dividers separators rules borders list rows between emails",
         Event::SetDensity(_) => "spacing compact comfortable rows",
         Event::SetAppearance(_) => "mode theme night",
         Event::SetTheme(_) => "theme colours colors palette scheme look",
